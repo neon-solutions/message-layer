@@ -44,6 +44,10 @@ Routes mounted under `mountPath`:
 - `POST /v1/durable-streams-storage/:id/close`
 - `POST /v1/durable-streams-storage/:id/commit`
 
+Every upload gets an object name of its own (`<orgId>/dss/<streamId>/chunk-<offset>-<uuid>`), and the `dss_chunks` table says which objects are the chunks of a stream. An append that fails halfway can leave objects that no stream uses.
+
+`close` stores a JSON manifest that lists those objects in order as `chunkKeys`. `close` and `head` answer with its object name as `manifestKey`, which is `null` until the manifest is stored.
+
 ## `neon-durable-streams`
 
 Plugin import: `import { neonDurableStreamsPlugin } from "message-layer/plugins/neon-durable-streams"`

@@ -239,7 +239,11 @@ function defineTests(label: string, getServer: () => RunningServer) {
         chunks: [{ text: "goodbye" }],
       });
 
-      const { body: closed } = await http<{ status: string; chunkCount: number }>(
+      const { body: closed } = await http<{
+        status: string;
+        manifestKey: string;
+        chunkCount: number;
+      }>(
         "POST",
         `/v1/durable-streams-storage/${created.durableStreamId}/close`,
         principal,
@@ -247,13 +251,15 @@ function defineTests(label: string, getServer: () => RunningServer) {
       );
       expect(closed.status).toBe("closed");
       expect(closed.chunkCount).toBe(1);
+      expect(await getServer().service.storage.get(closed.manifestKey)).not.toBeNull();
 
-      const { body: head } = await http<{ status: string }>(
+      const { body: head } = await http<{ status: string; manifestKey: string }>(
         "GET",
         `/v1/durable-streams-storage/${created.durableStreamId}/head`,
         principal,
       );
       expect(head.status).toBe("closed");
+      expect(head.manifestKey).toBe(closed.manifestKey);
     });
 
     test("cannot append to a closed stream", async () => {

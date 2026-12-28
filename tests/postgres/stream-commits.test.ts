@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { assert, asyncProperty } from "fast-check";
 import type { Observation } from "@tanstack/oracles";
@@ -153,26 +154,27 @@ test("a commit that waits for an upload holds up nobody else in the org", async 
 });
 
 /** Storage that takes a while and counts the uploads of one object that overlap. */
-class OverlapCounter extends HoldingStorage {
-  public overlaps = 0;
-  private readonly uploading = new Set<string>();
+class BackupLog extends HoldingStorage {
+  /** The object name of every backup without its random end, which is one name per stream. */
+  public readonly backups: string[] = [];
 
   public override async put(...args: Parameters<HoldingStorage["put"]>): Promise<void> {
     const [key] = args;
 
-    this.overlaps += this.uploading.has(key) ? 1 : 0;
-    this.uploading.add(key);
+    if (!key.includes("/chunk-")) {
+      this.backups.push(key.slice(0, -randomUUID().length));
+    }
+
+    // Long enough for the other requests to come in between.
     await setTimeout(20);
-    this.uploading.delete(key);
     await super.put(...args);
   }
 }
 
 const close = { kind: "close" } as const;
 
-// Files, unlike objects, get garbled when two writers have them open at once.
-test.each(["rows", "objects"] as const)("requests at once never write one backup of %s together", async (store) => {
-  const storage = new OverlapCounter();
+test.each(["rows", "objects"] as const)("requests at once store one backup of %s", async (store) => {
+  const storage = new BackupLog();
   const counted = await openServers(db, cut, storage);
 
   try {
@@ -189,7 +191,8 @@ test.each(["rows", "objects"] as const)("requests at once never write one backup
       );
     }
 
-    expect(storage.overlaps).toBe(0);
+    expect(storage.backups).not.toEqual([]);
+    expect(new Set(storage.backups).size).toBe(storage.backups.length);
   } finally {
     await counted.close();
   }
