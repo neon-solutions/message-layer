@@ -178,7 +178,7 @@ const followTail: Follow = async ({ get }, path, got, signal) => {
 const followReads: Follow = async ({ get }, path, got, signal) => {
   let offset = 0;
 
-  while (true) {
+  while (!signal.aborted) {
     const response = await get(`${path}/read?live=true&limit=2&offset=${offset}`, signal);
     const page = decode.page(await response.json());
 
