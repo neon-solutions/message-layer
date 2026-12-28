@@ -12,6 +12,7 @@ import {
   ValidationError,
 } from "../../src/service.js";
 import { stableJson } from "../../src/core/utils.js";
+import { InMemoryStorageAdapter } from "../../src/storage.js";
 import type { AuditRow, DomainEvent, Principal } from "../../src/types.js";
 
 /** `0` is the channel whose seed message the bot wrote; `1` is the one whose seed the admin wrote. */
@@ -486,6 +487,8 @@ const SettledViewSchema = Schema.Struct({
   orgCommandRequests: Schema.Finite,
   /** Events published more or less often than audited: `<type> <published>/<audited>`. */
   unevenlyPublished: Schema.Array(Schema.String),
+  /** Stored contents without an artifact, and artifacts without a stored content. */
+  unmatchedBlobs: Schema.Finite,
   auditChainValid: Schema.Boolean,
 });
 
@@ -529,6 +532,7 @@ const settledView = (state: ModelState): SettledView => ({
   pendingOrgCommands: state.pendingOrgCommands,
   orgCommandRequests: state.pendingOrgCommands,
   unevenlyPublished: [],
+  unmatchedBlobs: 0,
   auditChainValid: true,
 });
 
@@ -702,10 +706,26 @@ export const reachedStates = (
 // Driver
 // ---------------------------------------------------------------------------
 
+/** The storage that both servers use, with the keys it holds. */
+class ListedStorage extends InMemoryStorageAdapter {
+  public readonly keys = new Set<string>();
+
+  public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
+    await super.put(...args);
+    this.keys.add(args[0]);
+  }
+
+  public override async delete(key: string): Promise<void> {
+    await super.delete(key);
+    this.keys.delete(key);
+  }
+}
+
 type World = {
   readonly service: MessageLayer;
   /** Two servers on one database. Calls of a round alternate between them. */
   readonly servers: readonly [MessageLayer, MessageLayer];
+  readonly storage: ListedStorage;
   readonly admin: Principal;
   readonly bot: Principal;
   readonly channels: readonly [string, string, string];
@@ -726,6 +746,7 @@ const messageIdOf = (result: Awaited<ReturnType<MessageLayer["appendMessage"]>>)
 
 const createWorld = async (
   servers: World["servers"],
+  storage: ListedStorage,
   published: readonly DomainEvent[],
 ): Promise<World> => {
   const [service] = servers;
@@ -771,6 +792,7 @@ const createWorld = async (
   return {
     service,
     servers,
+    storage,
     admin,
     bot,
     channels: [
@@ -1045,6 +1067,13 @@ const readSettled = async (world: World): Promise<SettledView> => {
     });
   });
 
+  const artifactRows = await db.query("SELECT storage_key FROM artifacts WHERE org_id=?", [
+    world.admin.orgId,
+  ]);
+
+  const named = new Set(artifactRows.rows.map((row) => String(row.storage_key)));
+  const { keys } = world.storage;
+
   return {
     streams,
     grants: grants.toSorted(),
@@ -1054,6 +1083,8 @@ const readSettled = async (world: World): Promise<SettledView> => {
     ),
     orgCommandRequests: await openRequests(world.admin.orgId, "command:register"),
     unevenlyPublished: unevenEvents(world.published, audit),
+    unmatchedBlobs: [...named].filter((key) => !keys.has(key)).length +
+      [...keys].filter((key) => !named.has(key)).length,
     auditChainValid: (await world.service.verifyAuditChain(world.admin.orgId)).valid,
   };
 };
@@ -1073,7 +1104,9 @@ export const driveSerialWrites =
     const bus = new InProcessEventBus();
     const published: DomainEvent[] = [];
     const db = await openDatabase();
-    const servers = [new MessageLayer(db, { bus }), new MessageLayer(db, { bus })] as const;
+    const storage = new ListedStorage();
+    const options = { bus, storage };
+    const servers = [new MessageLayer(db, options), new MessageLayer(db, options)] as const;
     let world: World;
 
     bus.subscribe((event) => {
@@ -1081,7 +1114,7 @@ export const driveSerialWrites =
     });
 
     try {
-      world = await createWorld(servers, published);
+      world = await createWorld(servers, storage, published);
       observe(SETUP, "ready");
     } catch (error) {
       observe(SETUP, refusal(error));

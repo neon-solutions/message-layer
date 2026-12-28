@@ -98,7 +98,7 @@ oracleProperty({
   id: "ml-serial-writes",
   law: {
     statement:
-      "For every set of writes sent to one org at the same time, the results the callers get and the rows, events and audit chain they leave are those of the same writes run one after the other in some order.",
+      "For every set of writes sent to one org at the same time, the results the callers get and the rows, stored contents, events and audit chain they leave are those of the same writes run one after the other in some order.",
     authority:
       "docs/spec/authorization.md (Grant consumption), docs/spec/concepts.md (Ordering guarantees, Idempotency), docs/spec/events.md (Gaps, Audit log)",
     limits:
@@ -174,6 +174,14 @@ oracleProperty({
       history: { constructed: "four appends contend for one use across two channels" },
       corrupt: corrupt(settledAt(1), (settled) =>
         Predicate.isObject(settled) ? { ...settled, auditChainValid: false } : settled,
+      ),
+    },
+    {
+      name: "rejects a stored content whose artifact is gone",
+      law: "ml-serial-writes",
+      history: { constructed: "every write to a channel overlaps its deletion" },
+      corrupt: corrupt(settledAt(0), (settled) =>
+        Predicate.isObject(settled) ? { ...settled, unmatchedBlobs: 1 } : settled,
       ),
     },
     {

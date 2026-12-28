@@ -136,8 +136,14 @@ const acquireConnection = (db: SqlDatabase): Effect.Effect<AcquiredTxClient, Dat
 const releaseConnection = (acquired: AcquiredTxClient): Effect.Effect<void> =>
   Effect.promise(async () => acquired.release());
 
+// Under a stricter server default, a transaction that waited for the org would go on reading the
+// state from before its wait.
+const WRITE = "BEGIN ISOLATION LEVEL READ COMMITTED";
+const READ_SNAPSHOT = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
 const runTransaction = <A, E>(
   db: SqlDatabase,
+  begin: typeof READ_SNAPSHOT | typeof WRITE,
   fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
 ): Effect.Effect<A, E | DatabaseError> =>
   Effect.acquireUseRelease(
@@ -145,9 +151,7 @@ const runTransaction = <A, E>(
     (acquired) => {
       const tx = wrapDbClient(acquired.client);
 
-      // Under a stricter server default, a transaction that waited for the org would go on reading
-      // the state from before its wait.
-      return tx.query("BEGIN ISOLATION LEVEL READ COMMITTED").pipe(
+      return tx.query(begin).pipe(
         Effect.andThen(fn(tx)),
         Effect.tap(() => tx.query("COMMIT")),
         Effect.onError(() =>
@@ -165,7 +169,7 @@ const runOrgTransaction = <A, E>(
   orgId: string,
   fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
 ): Effect.Effect<A, E | DatabaseError | PermissionDeniedError> =>
-  runTransaction(db, (tx) =>
+  runTransaction(db, WRITE, (tx) =>
     // NO KEY UPDATE conflicts with itself but not with the KEY SHARE lock that a foreign key to
     // the org takes, so plugin tables that reference organizations don't wait for core writes.
     Effect.gen(function* () {
@@ -234,6 +238,10 @@ export type DatabaseApi = {
   readonly tx: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
   ) => Effect.Effect<A, E | DatabaseError>;
+  /** Runs `fn` on one state of the database. It can only read, and doesn't wait for writes. */
+  readonly snapshot: <A, E>(
+    fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E | DatabaseError>;
   /**
    * Runs `fn` while no other `orgTx` of the same org runs. Every event extends the org's audit
    * hash chain, so two writes of one org can never commit side by side. What `fn` reads through
@@ -259,7 +267,10 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
         queryOne: base.queryOne,
         queryRows: base.queryRows,
         queryRowOne: base.queryRowOne,
-        tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) => runTransaction(db, fn),
+        tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+          runTransaction(db, WRITE, fn),
+        snapshot: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+          runTransaction(db, READ_SNAPSHOT, fn),
         orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
           inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)),
       };
