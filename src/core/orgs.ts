@@ -249,8 +249,8 @@ const createActorOp = (deps: OrgDeps) =>
         });
       }),
     ).pipe(
-      Effect.catchTag("PermissionDeniedError", () =>
-        Effect.fail(ResourceNotFoundError.make({ message: `org not found: ${orgId}` })),
+      Effect.catchTag("PermissionDeniedError", (cause) =>
+        Effect.fail(ResourceNotFoundError.make({ message: `org not found: ${orgId}`, cause })),
       ),
     );
 
