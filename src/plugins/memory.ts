@@ -85,7 +85,7 @@ const start = async (
     const { messageId } = event.payload;
 
     if (type === "audit.logged") {
-      await deleted(await forgetStreams(db, deletedStreams(event)));
+      await deleted(await forgetStreams(db, event.orgId, deletedStreams(event)));
     } else if (type === "memory.promoted") {
       tellChanged(await applyPromotion(db, event));
     } else if (streamId !== null && Predicate.isString(messageId)) {
@@ -93,7 +93,7 @@ const start = async (
         await addMessage(db, messageId);
         worker.wake(streamId);
       } else if (type === "message.edited" || type === "message.redacted") {
-        const forgotten = await forgetMessage(db, streamId, messageId);
+        const forgotten = await forgetMessage(db, event.orgId, streamId, messageId);
 
         await deleted(forgotten.deleted);
         tellChanged(forgotten.kept);

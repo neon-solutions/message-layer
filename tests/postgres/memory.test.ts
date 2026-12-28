@@ -191,3 +191,26 @@ test("deleting an org doesn't deadlock with storing its memories", async () => {
     expect(logs.filter((line) => line.includes("failed"))).toEqual([]);
   });
 });
+
+test("deleting an org doesn't deadlock with taking back what was made from a redacted message", async () => {
+  await inSchema(async ({ db, logs, principal, say, service, start }) => {
+    const { service: remembering } = await start({ ...sentenceMemory(), id: ENGINE.id });
+    const channel = await service.createChannel(principal, "general", "public");
+    const messageId = await say(channel, "lynx", remembering);
+    const units = async (): Promise<number> => (await db.query("SELECT 1 FROM memory_units")).rows.length;
+    await expect.poll(units, WAIT).toBe(1);
+
+    let deleting: Promise<unknown> = Promise.resolve();
+    await db.tx(async (tx) => {
+      await tx.query("SELECT message_id FROM memory_messages FOR UPDATE");
+      await remembering.redactMessage(principal, messageId);
+      await expect.poll(async () => lockWaiters(db), WAIT).toBe(1);
+      deleting = service.deleteOrg(principal, principal.orgId);
+      await expect.poll(async () => lockWaiters(db), WAIT).toBe(2);
+    });
+    await deleting;
+
+    expect(await units()).toBe(0);
+    expect(logs.filter((line) => line.includes("failed"))).toEqual([]);
+  });
+});

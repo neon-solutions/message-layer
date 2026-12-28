@@ -38,6 +38,16 @@ export const lockStreams = async (tx: DbClient, streamIds: readonly string[]): P
   );
 };
 
+/**
+ * Deleting an org locks it first and its memories last. So whoever changes memories locks their org
+ * before them, or the two can deadlock. Returns whether the org is still there.
+ */
+export const lockOrg = async (tx: DbClient, orgId: string): Promise<boolean> => {
+  const { rows } = await tx.query("SELECT id FROM organizations WHERE id = ? FOR KEY SHARE", [orgId]);
+
+  return rows.length > 0;
+};
+
 /** Whether the parameter is the engine that started last. Servers with another one stop reading. */
 const IS_ACTIVE_ENGINE = "EXISTS (SELECT 1 FROM memory_engine WHERE id = ?)";
 
@@ -101,21 +111,25 @@ export const forgetMessages = async (
 
 export const forgetMessage = async (
   db: SqlDatabase,
+  orgId: string,
   streamId: string,
   messageId: string,
 ): Promise<Forgotten> =>
   db.tx(async (tx) => {
     await lockStreams(tx, [streamId]);
+    await lockOrg(tx, orgId);
 
     return forgetMessages(tx, [messageId]);
   });
 
 export const forgetStreams = async (
   db: SqlDatabase,
+  orgId: string,
   streamIds: readonly string[],
 ): Promise<readonly string[]> =>
   db.tx(async (tx) => {
     await lockStreams(tx, streamIds);
+    await lockOrg(tx, orgId);
 
     const { rows } = await tx.query(
       `WITH streams AS (SELECT jsonb_array_elements_text(CAST(? AS JSONB)) AS id
@@ -142,6 +156,7 @@ export const dropLaterSources = async (db: DbClient): Promise<void> => {
 export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgotten> =>
   db.tx(async (tx) => {
     await tx.query(`SELECT pg_advisory_xact_lock(${ENGINE_LOCK})`);
+    await tx.query("SELECT id FROM organizations FOR KEY SHARE");
     await dropLaterSources(tx);
     await tx.query(
       "DELETE FROM memory_messages q WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = q.message_id)",
@@ -329,7 +344,7 @@ type StreamRow = typeof StreamRowSchema.Type;
 /**
  * Null if a message changed since it was read, or another engine took over. A change after this
  * waits for the lock of the stream before it takes back what is stored, and nothing returns that
- * until then. A lock on the messages could deadlock with core. The org is locked before any memory.
+ * until then. A lock on the messages could deadlock with core.
  */
 const loadStreamOfUnchanged = async (
   tx: DbClient,
@@ -351,10 +366,8 @@ const loadStreamOfUnchanged = async (
   }
 
   const { rows } = await tx.query(
-    `SELECT s.org_id, s.stream_type, s.visibility
-       FROM (SELECT org_id, 'channel' AS stream_type, visibility FROM channels WHERE id = ?
-             UNION ALL SELECT org_id, 'thread', visibility FROM threads WHERE id = ?) s
-       JOIN organizations o ON o.id = s.org_id FOR KEY SHARE OF o`,
+    `SELECT org_id, 'channel' AS stream_type, visibility FROM channels WHERE id = ?
+     UNION ALL SELECT org_id, 'thread', visibility FROM threads WHERE id = ?`,
     [batch.streamId, batch.streamId],
   );
 
@@ -443,7 +456,7 @@ export const storeMemories = async (
   db.tx(async (tx) => {
     const stream = await loadStreamOfUnchanged(tx, engineId, batch);
 
-    if (stream === null) {
+    if (stream === null || !(await lockOrg(tx, stream.org_id))) {
       return null;
     }
 

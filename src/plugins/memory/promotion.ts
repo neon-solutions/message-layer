@@ -3,7 +3,7 @@ import { Schema } from "effect";
 import type { SqlDatabase } from "../../db.js";
 import type { DomainEvent } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { lockStreams } from "./messages.js";
+import { lockOrg, lockStreams } from "./messages.js";
 
 const decodePromoted = Schema.decodeUnknownPromise(
   Schema.Struct({
@@ -32,13 +32,12 @@ export const applyPromotion = async (
 
   return db.tx(async (tx) => {
     await lockStreams(tx, [sourceStreamId]);
+    await lockOrg(tx, event.orgId);
 
     const { rows } = await tx.query(
       `SELECT s.message_id, COALESCE(s.derivation_id, s.message_id) AS derivation
          FROM memory_source_messages s JOIN memory_units u ON u.id = s.memory_id
-         JOIN organizations o ON o.id = u.org_id
-        WHERE u.id = ? AND u.org_id = ? AND u.source_stream_id = ? AND u.promoted = 0
-          FOR KEY SHARE OF o`,
+        WHERE u.id = ? AND u.org_id = ? AND u.source_stream_id = ? AND u.promoted = 0`,
       [memoryId, event.orgId, sourceStreamId],
     );
 

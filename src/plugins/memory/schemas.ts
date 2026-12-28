@@ -46,7 +46,7 @@ export const MEMORY_UNITS: SearchTable = {
 
 /**
  * No table refers to `messages`, since the locks that this takes can deadlock with core deleting a
- * channel. Whoever adds memories locks their org first, which deleting an org needs last.
+ * channel. For the one to `organizations` see `lockOrg`.
  */
 export const MEMORY_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS memory_units (
