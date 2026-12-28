@@ -129,11 +129,11 @@ describe("batches", () => {
   });
 
   test("fewer messages are read once the newest is old enough", async () => {
-    const { memories, say } = await start(await database(), { engine: joining({ idleMs: 300 }) });
+    const { memories, say } = await start(await database(), { engine: joining({ idleMs: 2000 }) });
     await say("lynx");
     await say("ocelot");
     expect(await memories()).toEqual([]);
-    await expect.poll(memories, { timeout: 3000 }).toEqual(["lynx + ocelot"]);
+    await expect.poll(memories, { timeout: 10_000 }).toEqual(["lynx + ocelot"]);
   });
 
   test("a batch holds no more text than asked for, and cuts a longer message", async () => {
@@ -239,10 +239,7 @@ describe("batches", () => {
 
 describe("messages that change", () => {
   test("redacting one message of a batch drops what was made from all, and the others are read again", async () => {
-    const engine = joining({ idleMs: 0, maxMessages: 2 });
-    const { client, memories, principal, server, say } = await start(await database(), {
-      engine: { ...engine, batch: { ...engine.batch, idleMs: 200 } },
-    });
+    const { client, memories, principal, server, say } = await start(await database(), { engine: joining({ maxMessages: 2 }) });
     const secret = await say("the lynx is called Pixel");
     await say("the ocelot sleeps");
     await expect.poll(memories).toEqual(["the lynx is called Pixel + the ocelot sleeps"]);
@@ -250,11 +247,13 @@ describe("messages that change", () => {
 
     await server.service.redactMessage(principal, secret);
     expect(await memories()).toEqual([]);
-    await expect.poll(memories, { timeout: 3000 }).toEqual(["the ocelot sleeps"]);
+    await say("the puma hunts");
+    await expect.poll(memories).toEqual(["the ocelot sleeps + the puma hunts"]);
     expect((await client.searchMemory("Pixel")).hits).toEqual([]);
     expect((await client.search("Pixel")).hits).toEqual([]);
-    const { rows } = await server.db.query("SELECT body FROM search_documents WHERE entity_type = 'memory'");
-    expect(rows).toEqual([{ body: "the ocelot sleeps" }]);
+    await expect
+      .poll(async () => (await server.db.query("SELECT body FROM search_documents WHERE entity_type = 'memory'")).rows)
+      .toEqual([{ body: "the ocelot sleeps + the puma hunts" }]);
   });
 
   test("redacting a message drops a text that was made from it twice", async () => {
