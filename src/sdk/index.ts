@@ -4,6 +4,7 @@ import {
   createPermissionRequestOp,
   deleteCommandOp,
   fetchAuditRowsOp,
+  fetchMessageVersionsOp,
   getPermissionRequestOp,
   listCommandsOp,
   listPermissionRequestsOp,
@@ -68,6 +69,7 @@ import type {
   MemoryUnit,
   MessageLayerClientOptions,
   MessageRecord,
+  MessageVersion,
   OrgMember,
   PermissionRequest,
   PermissionRequestRecord,
@@ -111,6 +113,7 @@ export type {
   MessageQueryFilter,
   MessageQueryScope,
   MessageRecord,
+  MessageVersion,
   OrgMember,
   PermissionRequest,
   PermissionRequestRecord,
@@ -345,6 +348,11 @@ export class MessageLayerClient {
     readonly limit?: number;
   }): Promise<AuditRow[]> {
     return fetchAuditRowsOp(this.transport, options);
+  }
+
+  /** What the message said before each edit, oldest first. */
+  async fetchMessageVersions(messageId: string): Promise<MessageVersion[]> {
+    return fetchMessageVersionsOp(this.transport, messageId);
   }
 
   async listMemory(streamId: string): Promise<MemoryUnit[]> {

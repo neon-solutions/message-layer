@@ -22,6 +22,10 @@ const purgeChannelStreamTables = (
       streamArgs,
     );
     yield* tx.query(
+      `DELETE FROM message_versions WHERE message_id IN (SELECT id FROM messages WHERE org_id=? AND stream_id IN (${placeholders}))`,
+      streamArgs,
+    );
+    yield* tx.query(
       `DELETE FROM messages WHERE org_id=? AND stream_id IN (${placeholders})`,
       streamArgs,
     );

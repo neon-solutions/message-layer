@@ -82,6 +82,7 @@ export type {
   MessageQueryFilter,
   MessageRecord,
   MessageRecordPart,
+  MessageVersion,
   OpenPermissionRequestRecord,
   OrgMemberSummary,
   PermissionRequestContext,

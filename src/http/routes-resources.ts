@@ -4,6 +4,7 @@ import { ArtifactService } from "../core/artifacts.js";
 import { AuditService } from "../core/audit.js";
 import { ClientService } from "../core/clients.js";
 import { CommandService } from "../core/commands.js";
+import { MessageService } from "../core/messages.js";
 import { PermissionDeniedError } from "../core/errors.js";
 import { decodeStrictBase64 } from "../core/utils.js";
 import { contentDisposition, servableContentType } from "./download-headers.js";
@@ -195,6 +196,19 @@ const registerAuditAndClientRoutes = (app: MessageLayerHttpApp): void => {
       const rows = yield* audit.auditRows(principal.orgId, { actorId, limit });
 
       return jsonResponse({ rows });
+    }),
+  );
+
+  app.addEffectRoute(
+    "GET",
+    "/v1/audit/messages/:messageId/versions",
+    Effect.gen(function* () {
+      const principal = yield* requirePrincipalEffect;
+      const messageId = yield* readPathParam("messageId");
+      const messages = yield* MessageService;
+      const versions = yield* messages.messageVersions(principal, messageId);
+
+      return jsonResponse({ versions });
     }),
   );
 

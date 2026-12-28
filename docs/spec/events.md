@@ -137,3 +137,7 @@ hash-chained entries. Authenticated principals holding the `audit:read`
 scope can export the raw log via `GET /v1/audit/rows` and recompute the
 chain via `GET /v1/audit/verify`; both endpoints are read-only and do not
 permit mutation.
+
+The log has no message text. What a message said before each edit is stored
+outside the hash chain, so a redaction can remove it, and is read with
+`GET /v1/audit/messages/:messageId/versions`.

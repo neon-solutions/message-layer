@@ -3,6 +3,7 @@ import { Predicate, Schema } from "effect";
 import {
   ArtifactRecordSchema,
   AuditRowSchema,
+  MessageVersionSchema,
   PermissionRequestRecordSchema,
   PermissionRequestSchema,
   RegisteredCommandSchema,
@@ -15,6 +16,7 @@ import type {
   AuditRow,
   CreateGrantInput,
   CreatePermissionRequestInput,
+  MessageVersion,
   PermissionRequest,
   PermissionRequestRecord,
   RegisterArtifactInput,
@@ -40,6 +42,7 @@ const CommandsResponseSchema = Schema.Struct({ commands: Schema.Array(Registered
 const ArtifactResponseSchema = Schema.Struct({ artifact: ArtifactRecordSchema });
 const ArtifactsResponseSchema = Schema.Struct({ artifacts: Schema.Array(ArtifactRecordSchema) });
 const AuditRowsResponseSchema = Schema.Struct({ rows: Schema.Array(AuditRowSchema) });
+const VersionsResponseSchema = Schema.Struct({ versions: Schema.Array(MessageVersionSchema) });
 
 export const createGrantOp = async (
   transport: SdkTransport,
@@ -263,4 +266,16 @@ export const fetchAuditRowsOp = async (
   );
 
   return [...result.rows];
+};
+
+export const fetchMessageVersionsOp = async (
+  transport: SdkTransport,
+  messageId: string,
+): Promise<MessageVersion[]> => {
+  const result = await transport.requestJson(
+    `/v1/audit/messages/${messageId}/versions`,
+    VersionsResponseSchema,
+  );
+
+  return [...result.versions];
 };

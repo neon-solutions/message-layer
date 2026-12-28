@@ -515,6 +515,7 @@ Every authenticated request carries an `x-principal` JSON header. See [`docs/spe
 | `DELETE` | `/v1/artifacts/:id` | Soft-delete an artifact |
 | `POST` | `/v1/clients` | Register a client endpoint |
 | `GET` | `/v1/audit/rows` | Export audit log (requires `audit:read`) |
+| `GET` | `/v1/audit/messages/:messageId/versions` | What a message said before each edit (requires `audit:read` and access to its stream) |
 | `GET` | `/v1/audit/verify` | Verify audit hash chain |
 | `POST` | `/v1/webhooks/subscriptions` | Create webhook subscription (`webhooks` plugin) |
 | `GET` | `/v1/webhooks/subscriptions` | List webhook subscriptions (`webhooks` plugin) |

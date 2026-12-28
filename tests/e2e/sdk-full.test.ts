@@ -163,7 +163,15 @@ describe("MessageLayerClient full SDK coverage", () => {
       editedAt: expect.any(String),
       parts: [{ payload: { text: "edited" } }],
     });
+    const [before, ...others] = await admin.fetchMessageVersions(msg2.messageId);
+    expect(others).toEqual([]);
+    expect(before).toEqual({
+      parts: [{ index: 0, type: "text", payload: { text: "temporary message to redact" } }],
+      writtenAt: expect.any(String),
+      replacedAt: expect.any(String),
+    });
     await admin.redactMessage(msg2.messageId, "cleanup");
+    expect(await admin.fetchMessageVersions(msg2.messageId)).toEqual([]);
     await admin.redactMessage(msg2.messageId);
 
     // Grants & capabilities

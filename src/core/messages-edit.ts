@@ -13,6 +13,7 @@ import {
   runGuard,
 } from "./messages-write.js";
 import type { WriteOptions } from "./messages-write.js";
+import { keepVersionInTx } from "./messages-versions.js";
 import { MessagePartTypeSchema, StreamTypeSchema } from "./schemas.js";
 import type { MessagePart, Principal } from "./schemas.js";
 import type { DomainEvent } from "./types.js";
@@ -119,6 +120,7 @@ const writeEditInTx = (deps: MessageDeps, tx: SqlTransaction, edit: Edit) =>
     const eventSeq = yield* nextSeqTx(tx, streamId);
     const editedAt = yield* deps.clockId.nowIso;
 
+    yield* keepVersionInTx(tx, messageId, { eventSeq, editedAt });
     yield* tx.query("UPDATE messages SET edited_at=?, changed_seq=? WHERE id=?", [
       editedAt,
       eventSeq,

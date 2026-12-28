@@ -451,6 +451,12 @@ export class MessageLayer {
     );
   }
 
+  public async messageVersions(principal: Principal, messageId: string) {
+    return this.runEffect(
+      Effect.flatMap(MessageService, (svc) => svc.messageVersions(principal, messageId)),
+    );
+  }
+
   public async auditRows(
     orgId: string,
     options?: { readonly actorId?: string; readonly limit?: number },
