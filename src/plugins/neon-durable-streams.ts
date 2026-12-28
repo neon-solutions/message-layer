@@ -59,6 +59,11 @@ const resolvePluginPool = (
     query_timeout: 10_000,
   });
 
+  // Unheard, the loss of an idle connection would end the process.
+  managedPool.on("error", (error) => {
+    ctx.logger(`[neon-durable-streams] lost an idle Postgres connection: ${error.message}`);
+  });
+
   return { pool: managedPool, managedPool };
 };
 
