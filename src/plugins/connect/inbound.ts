@@ -20,6 +20,7 @@ import {
 import type { ConnectDeps, Link } from "./store.js";
 
 const MAX_NAME_LENGTH = 80;
+const MAX_TEXT_BODY_BYTES = 1024 * 1024;
 
 type Target = {
   readonly streamId: string;
@@ -29,7 +30,7 @@ type Target = {
 export type InboundOptions = {
   readonly links: ReadonlyMap<string, Link>;
   readonly publicKey: string;
-  readonly maxBodyBytes: number;
+  readonly maxArtifactBytes: number;
 };
 
 /** The peer sent something this instance will never accept, so it must not retry. */
@@ -151,21 +152,35 @@ const storeAttachment = async (
     readonly actorId: string;
     readonly target: Target;
     readonly part: Extract<WirePart, { readonly type: "artifact" }>;
+    readonly remoteId: string;
   },
 ): Promise<MessagePart> => {
-  const { filename, contentType, content } = input.part;
+  const { filename, contentType } = input.part;
+  const content = Buffer.from(input.part.content, "base64");
+  const author = remotePrincipal(link, input.actorId);
 
   try {
-    const artifact = await deps.service.registerArtifact(remotePrincipal(link, input.actorId), {
-      ...input.target,
-      filename,
-      contentType,
-      content: Buffer.from(content, "base64"),
-    });
+    const artifactId = await findOrLink(
+      deps,
+      { connectionId: link.id, kind: "artifact", remoteId: input.remoteId },
+      async () => {
+        const artifact = await deps.service.registerArtifact(author, {
+          ...input.target,
+          filename,
+          contentType,
+          content,
+        });
+
+        return artifact.id;
+      },
+      async (created) => {
+        await deps.service.deleteArtifact(author, created);
+      },
+    );
 
     return {
       type: "artifact",
-      payload: { artifactId: artifact.id, filename, contentType, size: artifact.size },
+      payload: { artifactId, filename, contentType, size: content.length },
     };
   } catch (error) {
     if (error instanceof ValidationError) {
@@ -183,6 +198,7 @@ const toLocalPart = async (
     readonly actorId: string;
     readonly target: Target;
     readonly part: WirePart;
+    readonly remoteId: string;
     readonly remoteActors: ReadonlyMap<string, string>;
   },
 ): Promise<MessagePart> => {
@@ -231,8 +247,9 @@ const acceptDelivery = async (
     author: { name: message.author.name, type: message.author.type },
   };
 
-  const parts = await mapInOrder(message.parts, async (part): Promise<MessagePart> => {
-    const local = await toLocalPart(deps, link, { actorId, target, part, remoteActors });
+  const parts = await mapInOrder(message.parts, async (part, index): Promise<MessagePart> => {
+    const remoteId = `${message.id}:${index}`;
+    const local = await toLocalPart(deps, link, { actorId, target, part, remoteId, remoteActors });
 
     return { type: local.type, payload: { ...local.payload, connect: origin } };
   });
@@ -272,6 +289,42 @@ const authenticate = (
   return isValid ? { link, digest } : null;
 };
 
+const attachmentBytes = (delivery: Delivery): number =>
+  delivery.message.parts.reduce(
+    (total, part) =>
+      total + (part.type === "artifact" ? Buffer.byteLength(part.content, "base64") : 0),
+    0,
+  );
+
+const readDelivery = async (
+  request: Request,
+  digest: string,
+  maxArtifactBytes: number,
+): Promise<Delivery | Response> => {
+  const maxBodyBytes = Math.ceil((maxArtifactBytes * 4) / 3) + MAX_TEXT_BODY_BYTES;
+  const body = await readBody(request, maxBodyBytes);
+
+  if (body === null) {
+    return failure(413, "TOO_LARGE", `body is over ${maxBodyBytes} bytes`);
+  }
+
+  if (digestOf(body) !== digest) {
+    return failure(401, "UNAUTHORIZED", "body does not match the signed digest");
+  }
+
+  const decoded = Schema.decodeResult(Schema.fromJsonString(DeliverySchema))(body.toString("utf8"));
+
+  if (Result.isFailure(decoded)) {
+    return failure(422, "REJECTED", `invalid delivery: ${formatSchemaError(decoded.failure)}`);
+  }
+
+  if (attachmentBytes(decoded.success) > maxArtifactBytes) {
+    return failure(413, "TOO_LARGE", `attachments are over ${maxArtifactBytes} bytes`);
+  }
+
+  return decoded.success;
+};
+
 export const receiveDelivery = async (
   deps: ConnectDeps,
   request: Request,
@@ -287,20 +340,10 @@ export const receiveDelivery = async (
     return failure(401, "UNAUTHORIZED", "unknown connection or invalid signature");
   }
 
-  const body = await readBody(request, options.maxBodyBytes);
+  const delivery = await readDelivery(request, sender.digest, options.maxArtifactBytes);
 
-  if (body === null) {
-    return failure(413, "TOO_LARGE", `body is over ${options.maxBodyBytes} bytes`);
-  }
-
-  if (digestOf(body) !== sender.digest) {
-    return failure(401, "UNAUTHORIZED", "body does not match the signed digest");
-  }
-
-  const decoded = Schema.decodeResult(Schema.fromJsonString(DeliverySchema))(body.toString("utf8"));
-
-  if (Result.isFailure(decoded)) {
-    return failure(422, "REJECTED", `invalid delivery: ${formatSchemaError(decoded.failure)}`);
+  if (delivery instanceof Response) {
+    return delivery;
   }
 
   if (!(await isMember(deps, sender.link, sender.link.principal.actorId))) {
@@ -308,7 +351,7 @@ export const receiveDelivery = async (
   }
 
   try {
-    return Response.json({ messageId: await acceptDelivery(deps, sender.link, decoded.success) });
+    return Response.json({ messageId: await acceptDelivery(deps, sender.link, delivery) });
   } catch (error) {
     if (
       error instanceof RejectedError ||

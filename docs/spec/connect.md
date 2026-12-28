@@ -69,7 +69,7 @@ connect.status();       // pending and rejected messages and the last error per 
 Received attachments go to the service's storage adapter. `MessageLayer` keeps files in memory unless you pass one, so a serverless host needs durable storage such as `S3StorageAdapter`:
 
 ```ts
-const service = new MessageLayer(db, { storageAdapter: new S3StorageAdapter({ bucket }) });
+const service = new MessageLayer(db, { storage: new S3StorageAdapter({ bucket }) });
 ```
 
 ## What is shared
@@ -96,6 +96,7 @@ Remote text is untrusted input. An agent that acts on channel messages should ch
 
 - Order is kept per stream, and a parent message is always sent before its thread.
 - A cursor per stream records what the peer has accepted. A message is retried until the peer answers.
+- Several hosts can run the same connection. One sends at a time, and it picks up messages the others stored.
 - Deliveries are idempotent on the sender's message id, so a retry never creates a second copy.
 - Messages that arrived through Connect are never sent on.
 

@@ -45,10 +45,12 @@ const connectionPrincipal = (orgId: string, actorId: string): Principal => ({
   provider: "connect",
 });
 
+type LinkKind = "actor" | "thread" | "artifact";
+
 const findLocalId = async (
   deps: ConnectDeps,
   connectionId: string,
-  kind: "actor" | "thread",
+  kind: LinkKind,
   remoteId: string,
 ): Promise<string | null> => {
   const { rows } = await deps.db.query(
@@ -60,14 +62,14 @@ const findLocalId = async (
 };
 
 /**
- * Two requests can create the same actor or thread at once. The first to record it wins and both
- * use that one, so retried deliveries always reach the same stream under the same author.
+ * Two requests can create the same actor, thread or artifact at once. The first to record it wins
+ * and both use that one, so a retried delivery reaches the same stream under the same author.
  */
 export const findOrLink = async (
   deps: ConnectDeps,
   key: {
     readonly connectionId: string;
-    readonly kind: "actor" | "thread";
+    readonly kind: LinkKind;
     readonly remoteId: string;
   },
   create: () => Promise<string>,
@@ -183,7 +185,7 @@ export const isMember = async (deps: ConnectDeps, link: Link, actorId: string): 
   return rows.length > 0;
 };
 
-/** Local actor id -> remote actor id for everyone who posted through this connection. */
+/** Keyed by local actor id. */
 export const remoteIdsByActor = async (
   deps: ConnectDeps,
   link: Link,
@@ -198,6 +200,59 @@ export const remoteIdsByActor = async (
       row.local_id,
       row.remote_id,
     ]),
+  );
+};
+
+/** Actors that stand for remote authors, on any connection. Their messages are never sent on. */
+export const receivedActorIds = async (deps: ConnectDeps): Promise<ReadonlySet<string>> => {
+  const { rows } = await deps.db.query("SELECT local_id FROM connect_links WHERE kind='actor'");
+
+  return new Set(decodeSqlRows(LocalIdRowSchema, rows, "connect_links").map((row) => row.local_id));
+};
+
+export const isRedacted = async (deps: ConnectDeps, messageId: string): Promise<boolean> => {
+  const { rows } = await deps.db.query("SELECT id FROM messages WHERE id=? AND redacted=1", [
+    messageId,
+  ]);
+
+  return rows.length > 0;
+};
+
+/**
+ * Takes or renews the right to send for a connection. Without it, two hosts would send the same
+ * page and one could deliver a message the other already recorded as rejected.
+ */
+export const holdLease = async (
+  deps: ConnectDeps,
+  connectionId: string,
+  lease: { readonly owner: string; readonly durationMs: number },
+): Promise<boolean> => {
+  const now = Date.now();
+
+  const { rows } = await deps.db.query(
+    `UPDATE connect_connections SET lease_owner = ?, lease_until = ?
+      WHERE id = ? AND (lease_owner = ? OR lease_until IS NULL OR lease_until < ?)
+      RETURNING id`,
+    [
+      lease.owner,
+      new Date(now + lease.durationMs).toISOString(),
+      connectionId,
+      lease.owner,
+      new Date(now).toISOString(),
+    ],
+  );
+
+  return rows.length > 0;
+};
+
+export const releaseLease = async (
+  deps: ConnectDeps,
+  connectionId: string,
+  owner: string,
+): Promise<void> => {
+  await deps.db.query(
+    "UPDATE connect_connections SET lease_owner=NULL, lease_until=NULL WHERE id=? AND lease_owner=?",
+    [connectionId, owner],
   );
 };
 
@@ -242,6 +297,7 @@ export type PendingStream = {
   /** The parent message's id on the instance where it was written. */
   readonly parentMessageId: string | null;
   readonly afterSeq: number;
+  readonly lastSeq: number;
 };
 
 /** Streams with messages the peer hasn't accepted. The channel comes first so parents precede threads. */
@@ -269,7 +325,7 @@ export const pendingStreams = async (
         WHERE k.id = ?
      )
      SELECT s.stream_id, s.stream_type, s.parent_message_id,
-            COALESCE(cur.sent_seq, s.first_seq) AS after_seq
+            COALESCE(cur.sent_seq, s.first_seq) AS after_seq, n.next_seq - 1 AS last_seq
        FROM shared s
        JOIN stream_counters n ON n.stream_id = s.stream_id
        LEFT JOIN connect_cursors cur ON cur.connection_id = ? AND cur.stream_id = s.stream_id
@@ -283,6 +339,7 @@ export const pendingStreams = async (
     streamType: row.stream_type,
     parentMessageId: row.parent_message_id,
     afterSeq: row.after_seq,
+    lastSeq: row.last_seq,
   }));
 };
 

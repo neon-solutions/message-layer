@@ -10,6 +10,8 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
     rejected_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
     last_error_at TEXT,
+    lease_owner TEXT,
+    lease_until TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE,
     FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
@@ -21,10 +23,11 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
     PRIMARY KEY (connection_id, stream_id),
     FOREIGN KEY (connection_id) REFERENCES connect_connections(id) ON DELETE CASCADE
   )`,
-  // kind 'actor': remote actor id -> local actor. kind 'thread': local parent message id -> local thread.
+  // kind 'actor': remote actor id -> local actor. kind 'thread': local parent message id -> local
+  // thread. kind 'artifact': remote message id and part index -> local artifact.
   `CREATE TABLE IF NOT EXISTS connect_links (
     connection_id TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK (kind IN ('actor','thread')),
+    kind TEXT NOT NULL CHECK (kind IN ('actor','thread','artifact')),
     remote_id TEXT NOT NULL,
     local_id TEXT NOT NULL,
     PRIMARY KEY (connection_id, kind, remote_id),
@@ -103,6 +106,7 @@ export const PendingStreamRowSchema = Schema.Struct({
   stream_type: StreamTypeSchema,
   parent_message_id: Schema.NullOr(Schema.String),
   after_seq: Schema.Finite,
+  last_seq: Schema.Finite,
 });
 
 export const StatusRowSchema = Schema.Struct({

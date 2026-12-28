@@ -13,7 +13,7 @@ import {
   type ConnectKeyPair,
 } from "../../src/plugins/connect.js";
 import { digestOf, readPrivateKey, signDelivery } from "../../src/plugins/connect/signing.js";
-import { findOrLink, rejectMessage } from "../../src/plugins/connect/store.js";
+import { findOrLink, holdLease, rejectMessage, releaseLease } from "../../src/plugins/connect/store.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import { MessageLayer } from "../../src/service.js";
 import type { MessagePart, MessageRecord, Principal, Visibility } from "../../src/types.js";
@@ -141,7 +141,11 @@ async function actorNames(side: Side): Promise<Map<string, string>> {
 }
 
 /** A Connect host with no server and no timer, like a serverless function. */
-async function embed(self: Side, peer: Side, extra: { maxArtifactBytes?: number } = {}): Promise<Connect> {
+async function embed(
+  self: Side,
+  peer: Side,
+  extra: { maxArtifactBytes?: number; logger?: (line: string) => void } = {},
+): Promise<Connect> {
   await migrateConnect(self.db);
   return createConnect({
     db: self.db,
@@ -414,6 +418,29 @@ describe("embedded host", () => {
     ]);
   });
 
+  test("removing the connection's actor stops sending in a public channel", async () => {
+    const { acme, globex } = await createPair("public");
+    const acmeConnect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, globexConnect.fetch);
+    const actor = [...(await actorNames(acme))].find(([, name]) => name === "globex (connect)")![0];
+    await acme.service.removeChannelMember(acme.admin, acme.channelId, actor);
+    await acme.service.appendMessage(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "held back" } }],
+      idempotencyKey: "held",
+    });
+    await acmeConnect.flush();
+    expect(await read(globex)).toEqual([]);
+    expect(await acmeConnect.status()).toMatchObject([
+      { pendingStreams: 1, lastError: expect.stringContaining("sharing is paused") },
+    ]);
+    await acme.service.addChannelMember(acme.admin, acme.channelId, actor);
+    await acmeConnect.flush();
+    expect(texts(await read(globex))).toEqual(["held back"]);
+  });
+
   test("attachments over the limit, deleted ones and ones from other channels are not sent", async () => {
     const { acme, globex } = await createPair();
     const acmeConnect = await embed(acme, globex, { maxArtifactBytes: 100 });
@@ -460,7 +487,8 @@ describe("embedded host", () => {
 
   test("a peer with a lower limit gets the text without the attachment, and an oversized text is skipped", async () => {
     const { acme, globex } = await createPair();
-    const acmeConnect = await embed(acme, globex);
+    const logs: string[] = [];
+    const acmeConnect = await embed(acme, globex, { logger: (line) => logs.push(line) });
     const globexConnect = await embed(globex, acme, { maxArtifactBytes: 1 });
     await serve(globex, globexConnect.fetch);
     const big = await acme.service.registerArtifact(acme.admin, {
@@ -469,6 +497,13 @@ describe("embedded host", () => {
       filename: "big.bin",
       contentType: "application/octet-stream",
       content: Buffer.alloc(1_500_000),
+    });
+    const small = await acme.service.registerArtifact(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      filename: "small.bin",
+      contentType: "application/octet-stream",
+      content: Buffer.alloc(100),
     });
     const append = async (key: string, parts: MessagePart[]) =>
       acme.service.appendMessage(acme.admin, {
@@ -481,17 +516,20 @@ describe("embedded host", () => {
       { type: "text", payload: { text: "see file" } },
       { type: "artifact", payload: { artifactId: big.id } },
     ]);
+    await append("a2", [{ type: "artifact", payload: { artifactId: small.id } }]);
     await append("b", [{ type: "text", payload: { text: "x".repeat(1_200_000) } }]);
     await append("c", [{ type: "text", payload: { text: "after" } }]);
     await acmeConnect.flush();
 
     expect(texts(await read(globex))).toEqual([
       "see file|[attachment big.bin not shared: too large]",
+      "[attachment small.bin not shared: too large]",
       "after",
     ]);
     expect(await acmeConnect.status()).toMatchObject([
       { pendingStreams: 0, rejectedMessages: 1, lastError: expect.stringContaining("413") },
     ]);
+    expect(logs).toEqual([expect.stringMatching(/rejected: peer answered 413/u)]);
   });
 
   test("removing a remote author blocks them, and removing the connection's actor pauses sharing", async () => {
@@ -612,6 +650,132 @@ describe("delivery authentication", () => {
 });
 
 describe("overlapping work", () => {
+  const say = async (side: Side, text: string) =>
+    side.service.appendMessage(side.admin, {
+      streamId: side.channelId,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text } }],
+      idempotencyKey: text,
+    });
+
+  test("one host sends at a time, and it picks up what other hosts left", async () => {
+    const { acme, globex } = await createPair();
+    const [first, second] = [await embed(acme, globex), await embed(acme, globex)];
+    const globexConnect = await embed(globex, acme);
+    let deliveries = 0;
+    await serve(globex, async (request) => {
+      deliveries += 1;
+      if (deliveries === 1) {
+        await say(acme, "late");
+        await second.flush();
+      }
+      return globexConnect.fetch(request);
+    });
+    await say(acme, "early");
+    await first.flush();
+    expect(texts(await read(globex))).toEqual(["early", "late"]);
+    expect(deliveries).toBe(2);
+  });
+
+  test("a crashed host's lease runs out, and a host that lost its lease stops", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await say(acme, "one");
+    await say(acme, "two");
+    await holdLease(acme, CONNECTION_ID, { owner: "crashed", durationMs: 60_000 });
+    await connect.flush();
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 1, lastError: null }]);
+
+    await holdLease(acme, CONNECTION_ID, { owner: "crashed", durationMs: -1 });
+    await serve(globex, async (request) => {
+      const response = await globexConnect.fetch(request);
+      await acme.db.query("UPDATE connect_connections SET lease_owner='other', lease_until='9999'");
+      return response;
+    });
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["one"]);
+    expect(await connect.status()).toMatchObject([
+      { pendingStreams: 1, lastError: expect.stringContaining("another host") },
+    ]);
+
+    await releaseLease(acme, CONNECTION_ID, "other");
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["one", "two"]);
+  });
+
+  test("a message redacted while an earlier one is being sent is not sent", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await say(acme, "one");
+    const secret = await say(acme, "secret");
+    await serve(globex, async (request) => {
+      await acme.service.redactMessage(
+        { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
+        secret.messageId,
+      );
+      return globexConnect.fetch(request);
+    });
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["one"]);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0 }]);
+  });
+
+  test("a message received on one connection is not sent on another for the same channel", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    await connect.fetch(signed(globex, acme, deliveryOf("r1", "from globex")));
+    const sent: string[] = [];
+    await serve(globex, async (request) => {
+      sent.push(await request.text());
+      return Response.json({});
+    });
+    const replacement = await createConnect({
+      db: acme.db,
+      service: acme.service,
+      privateKey: acme.keys.privateKey,
+      connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
+    });
+    await connect.fetch(signed(globex, acme, deliveryOf("r2", "more from globex")));
+    await replacement.flush();
+    expect(sent).toEqual([]);
+  });
+
+  test("a retry after a failed append reuses the attachment", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(globex, acme);
+    const body = JSON.stringify({
+      message: {
+        id: "r1",
+        author: { id: "x", name: "Dana", type: "human" },
+        parts: [{ type: "artifact", filename: "a.txt", contentType: "text/plain", content: "YQ==" }],
+      },
+    });
+    await globex.db.query("ALTER TABLE message_parts RENAME TO message_parts_offline");
+    expect((await connect.fetch(signed(acme, globex, body))).status).toBe(500);
+    await globex.db.query("ALTER TABLE message_parts_offline RENAME TO message_parts");
+    expect((await connect.fetch(signed(acme, globex, body))).status).toBe(200);
+    const { rows } = await globex.db.query("SELECT id FROM artifacts");
+    expect(rows).toHaveLength(1);
+  });
+
+  test("overlapping copies of one attachment keep a single file", async () => {
+    const { acme, globex } = await createPair();
+    const hosts = [await embed(globex, acme), await embed(globex, acme)];
+    const body = JSON.stringify({
+      message: {
+        id: "r1",
+        author: { id: "x", name: "Dana", type: "human" },
+        parts: [{ type: "artifact", filename: "a.txt", contentType: "text/plain", content: "YQ==" }],
+      },
+    });
+    await hosts[0]!.fetch(signed(acme, globex, deliveryOf("r0", "hi", { authorId: "x" })));
+    await Promise.all(hosts.map(async (host) => host.fetch(signed(acme, globex, body))));
+    const { rows } = await globex.db.query("SELECT id FROM artifacts WHERE deleted_at IS NULL");
+    expect(rows).toHaveLength(1);
+  });
+
   test("the first claim on a remote author wins and the loser is discarded", async () => {
     const { acme, globex } = await createPair();
     await embed(acme, globex);

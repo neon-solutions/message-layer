@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
 import { Predicate } from "effect";
 import type { JsonObject } from "../../core/schemas.js";
@@ -8,7 +9,17 @@ import { ActorRowSchema } from "./schemas.js";
 import type { Delivery, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, signDelivery } from "./signing.js";
-import { advanceCursor, pendingStreams, rejectMessage, remoteIdsByActor } from "./store.js";
+import {
+  advanceCursor,
+  holdLease,
+  isMember,
+  isRedacted,
+  pendingStreams,
+  receivedActorIds,
+  rejectMessage,
+  releaseLease,
+  remoteIdsByActor,
+} from "./store.js";
 import type { ConnectDeps, Link, PendingStream } from "./store.js";
 
 const PAGE_SIZE = 50;
@@ -17,7 +28,10 @@ export type OutboundOptions = {
   readonly privateKey: KeyObject;
   readonly timeoutMs: number;
   readonly maxArtifactBytes: number;
+  readonly logger: (message: string) => void;
 };
+
+type Lease = { readonly owner: string; readonly durationMs: number };
 
 type Author = Delivery["message"]["author"];
 
@@ -219,8 +233,20 @@ const sendMessage = async (
     await advanceCursor(deps.db, link.id, streamId, seq);
   } else if (result.status === 413 || result.status === 422) {
     await rejectMessage(deps, link.id, { streamId, seq }, result.reason);
+    options.logger(`[connect] ${link.id}: message ${message.record.id} rejected: ${result.reason}`);
   } else {
     throw new Error(result.reason);
+  }
+};
+
+/** Things that can change while earlier messages of the page are being sent. */
+const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promise<void> => {
+  if (!(await holdLease(deps, link.id, lease))) {
+    throw new Error("another host took over sending");
+  }
+
+  if (!(await isMember(deps, link, link.principal.actorId))) {
+    throw new Error("sharing is paused: the connection's actor is not in the channel");
   }
 };
 
@@ -228,7 +254,7 @@ const flushStream = async (
   deps: ConnectDeps,
   link: Link,
   stream: PendingStream,
-  options: OutboundOptions,
+  options: OutboundOptions & { readonly lease: Lease },
 ): Promise<void> => {
   const records = await deps.service.listMessages(link.principal, stream.streamId, {
     streamType: stream.streamType,
@@ -239,12 +265,16 @@ const flushStream = async (
   const last = records.at(-1);
 
   if (last === undefined) {
+    // Skips numbers no message has anymore, so the stream doesn't stay pending forever.
+    await advanceCursor(deps.db, link.id, stream.streamId, stream.lastSeq);
+
     return;
   }
 
   // Read after the messages: an author is linked before their first message is stored, so a
   // received message is always recognised and never sent back.
   const remoteActors = await remoteIdsByActor(deps, link);
+  const received = await receivedActorIds(deps);
 
   const authors = await loadActors(deps, link.orgId, [
     ...new Set(records.map((record) => record.actorId)),
@@ -253,7 +283,13 @@ const flushStream = async (
   await mapInOrder(records, async (record) => {
     const author = authors.get(record.actorId);
 
-    if (author !== undefined && !record.redacted && !remoteActors.has(record.actorId)) {
+    if (author === undefined || received.has(record.actorId)) {
+      return;
+    }
+
+    await assertMaySend(deps, link, options.lease);
+
+    if (!(await isRedacted(deps, record.id))) {
       await sendMessage(deps, link, { record, stream, author, remoteActors }, options);
     }
   });
@@ -262,13 +298,30 @@ const flushStream = async (
   await flushStream(deps, link, { ...stream, afterSeq: last.streamSeq }, options);
 };
 
-/** Sends everything the peer hasn't accepted, in order. Throws on the first temporary failure. */
+/** Throws on the first temporary failure. Does nothing while another host is sending. */
 export const flushLink = async (
   deps: ConnectDeps,
   link: Link,
   options: OutboundOptions,
 ): Promise<void> => {
-  await mapInOrder(await pendingStreams(deps, link.id), async (stream) =>
-    flushStream(deps, link, stream, options),
-  );
+  const lease: Lease = { owner: randomUUID(), durationMs: 2 * options.timeoutMs + 30_000 };
+
+  if (!(await holdLease(deps, link.id, lease))) {
+    return;
+  }
+
+  try {
+    await mapInOrder(await pendingStreams(deps, link.id), async (stream) =>
+      flushStream(deps, link, stream, { ...options, lease }),
+    );
+  } finally {
+    await releaseLease(deps, link.id, lease.owner);
+  }
+
+  // A host that found the lease taken left its message to this one, possibly after the last read.
+  const left = await pendingStreams(deps, link.id);
+
+  if (left.length > 0) {
+    await flushLink(deps, link, options);
+  }
 };

@@ -11,7 +11,6 @@ import type { ConnectDeps, Link } from "./store.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
 const DEFAULT_MAX_ARTIFACT_BYTES = 4 * 1024 * 1024;
-const MAX_TEXT_BODY_BYTES = 1024 * 1024;
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 export type ConnectOptions = ConnectDeps & {
@@ -131,6 +130,7 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
         privateKey,
         maxArtifactBytes,
         timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        logger,
       });
     } catch (error) {
       logger(`[connect] ${link.id}: ${String(error)}`);
@@ -150,7 +150,7 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
         return await receiveDelivery(deps, request, {
           links,
           publicKey,
-          maxBodyBytes: Math.ceil((maxArtifactBytes * 4) / 3) + MAX_TEXT_BODY_BYTES,
+          maxArtifactBytes,
         });
       } catch (error) {
         logger(`[connect] delivery failed: ${String(error)}`);
