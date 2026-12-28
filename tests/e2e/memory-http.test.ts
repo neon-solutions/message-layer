@@ -178,9 +178,9 @@ test("two messages with the same text back one memory, which goes with the last 
   const first = await say(privateId, "the lynx sleeps");
   const second = await say(privateId, "the lynx sleeps");
   const sources = async () =>
-    (await ask(`?streamId=${privateId}`, admin)).body.units?.map((unit) => unit.sourceMessageIds.toSorted());
+    (await ask(`?streamId=${privateId}`, admin)).body.units?.map((unit) => unit.sourceMessageIds);
 
-  await expect.poll(sources).toEqual([[first, second].toSorted()]);
+  await expect.poll(sources).toEqual([[first, second]]);
   await server.service.redactMessage(admin, first);
   await expect.poll(sources).toEqual([[second]]);
   await server.service.redactMessage(admin, second);

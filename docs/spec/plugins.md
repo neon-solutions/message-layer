@@ -310,7 +310,8 @@ message of the batch has changed meanwhile. A unit whose source was edited, reda
 left out of every response, then deleted, and the other messages of its batch wait to be read
 again. If the engine made the same text from other messages alone, the unit stays with those. At
 start the plugin makes up for what happened while it was off. The engine that started last is the
-one that reads: servers with another `engine.id` stop. A new `engine.id` deletes
+one that reads: servers with another `engine.id` stop. A message that comes to one of those waits
+until the stream gets another message on a server that reads, or one starts. A new `engine.id` deletes
 the units that aren't promoted and reads all messages again.
 
 Source `streamId`, `streamType`, and `visibility` are snapshotted at

@@ -805,9 +805,9 @@ Date: Dec 28, 2026
       "Dec 28, 2026 10:00: Ada likes the lynx.\nPixel is its name.",
       "Dec 28, 2026: The ocelot sleeps.",
     ]);
-    expect((await units()).map((unit) => unit.sourceMessageIds.toSorted())).toEqual([
-      [first, second].toSorted(),
-      [first, second].toSorted(),
+    expect((await units()).map((unit) => unit.sourceMessageIds)).toEqual([
+      [first, second],
+      [first, second],
     ]);
     expect(chat.prompts).toHaveLength(1);
     expect(chat.prompts[0]).toMatch(/^User \(.*\): Ada: I like the lynx$/mu);

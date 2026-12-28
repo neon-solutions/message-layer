@@ -30,11 +30,10 @@ export const isCurrentMemory = (memoryId: string): string =>
         AND (m.id IS NULL OR m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq)
       OFFSET 0)`;
 
-/** The ids of a memory's messages as JSON, in the order they were read. */
+/** The ids of a memory's messages as JSON, in the order of their stream. */
 export const sourceMessageIds = (memoryId: string): string =>
-  `(SELECT jsonb_agg(s.message_id ORDER BY s.created_at, s.message_id)
-      FROM (SELECT message_id, MIN(created_at) AS created_at FROM memory_source_messages
-             WHERE memory_id = ${memoryId} GROUP BY message_id) s)`;
+  `(SELECT jsonb_agg(m.id ORDER BY m.stream_seq) FROM messages m
+     WHERE m.id = ANY(ARRAY(SELECT s.message_id FROM memory_source_messages s WHERE s.memory_id = ${memoryId})))`;
 
 const { bodyHash, searchText } = textColumns("canonical_text");
 
