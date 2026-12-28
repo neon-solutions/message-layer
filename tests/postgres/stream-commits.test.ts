@@ -5,9 +5,9 @@ import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createPostgresDatabase, createPostgresDatabaseFromPool } from "../../src/db.js";
 import type { SqlDatabase } from "../../src/db.js";
-import { InMemoryStorageAdapter } from "../../src/storage.js";
 import {
   checkStreams,
+  HoldingStorage,
   MOUNTS,
   constructedHistories,
   createWriters,
@@ -34,13 +34,23 @@ beforeAll(async () => {
   }
 
   db = await createPostgresDatabase(url);
-  servers = await openServers(db);
+  servers = await openServers(db, cut);
 });
 
 afterAll(async () => {
   await servers?.close();
   await db?.close?.();
 });
+
+/** `pg` learns of it with the next statement of that transaction, as it does after a failover. */
+const cut = async (): Promise<void> => {
+  const { rows } = await db.query(
+    `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+      WHERE datname=current_database() AND state='idle in transaction'`,
+  );
+
+  expect(rows).toHaveLength(1);
+};
 
 const expectSerial = async (history: StreamHistory, on = servers): Promise<void> => {
   const trace: Observation[] = [];
@@ -71,7 +81,7 @@ test("a database whose transactions default to REPEATABLE READ changes nothing",
   strict.searchParams.set("options", "-c default_transaction_isolation=repeatable\\ read");
 
   const strictDb = await createPostgresDatabase(strict.href);
-  const strictServers = await openServers(strictDb);
+  const strictServers = await openServers(strictDb, cut);
 
   try {
     for (const { build } of constructedHistories) {
@@ -86,11 +96,11 @@ test("a database whose transactions default to REPEATABLE READ changes nothing",
 });
 
 /** Storage whose uploads start and then wait for `finish`. */
-class SlowStorage extends InMemoryStorageAdapter {
+class SlowStorage extends HoldingStorage {
   public readonly started = Promise.withResolvers<undefined>();
   public readonly finish = Promise.withResolvers<undefined>();
 
-  public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
+  public override async put(...args: Parameters<HoldingStorage["put"]>): Promise<void> {
     this.started.resolve(undefined);
     await this.finish.promise;
     await super.put(...args);
@@ -99,7 +109,7 @@ class SlowStorage extends InMemoryStorageAdapter {
 
 test("a commit that waits for an upload holds up nobody else in the org", async () => {
   const storage = new SlowStorage();
-  const slow = await openServers(db, storage);
+  const slow = await openServers(db, cut, storage);
   const [call] = slow.calls;
 
   try {
@@ -143,11 +153,11 @@ test("a commit that waits for an upload holds up nobody else in the org", async 
 });
 
 /** Storage that takes a while and counts the uploads of one object that overlap. */
-class OverlapCounter extends InMemoryStorageAdapter {
+class OverlapCounter extends HoldingStorage {
   public overlaps = 0;
   private readonly uploading = new Set<string>();
 
-  public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
+  public override async put(...args: Parameters<HoldingStorage["put"]>): Promise<void> {
     const [key] = args;
 
     this.overlaps += this.uploading.has(key) ? 1 : 0;
@@ -163,7 +173,7 @@ const close = { kind: "close" } as const;
 // Files, unlike objects, get garbled when two writers have them open at once.
 test.each(["rows", "objects"] as const)("requests at once never write one backup of %s together", async (store) => {
   const storage = new OverlapCounter();
-  const counted = await openServers(db, storage);
+  const counted = await openServers(db, cut, storage);
 
   try {
     for (let attempt = 0; attempt < 10; attempt += 1) {
@@ -188,7 +198,7 @@ test.each(["rows", "objects"] as const)("requests at once never write one backup
 test("a commit can't overtake a close that has refused a chunk already", async () => {
   const pool = new Pool({ connectionString: url, max: 1 });
   const busyDb = await createPostgresDatabaseFromPool(pool, { closePool: true });
-  const busy = await openServers(busyDb, servers.storage);
+  const busy = await openServers(busyDb, cut, servers.storage);
   let isBusy = true;
 
   // Every statement of the close, and each step between its transactions, waits its turn.
