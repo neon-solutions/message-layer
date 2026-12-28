@@ -137,6 +137,20 @@ const resolveCommand = (
   });
 };
 
+/** Splits the long form `owner:name`. The text is trimmed already. */
+export const splitCommand = (
+  command: string,
+): { readonly ownerName: string | null; readonly commandName: string } => {
+  const colonIdx = command.indexOf(":");
+
+  return colonIdx > 0
+    ? {
+        ownerName: command.slice(0, colonIdx).trim(),
+        commandName: command.slice(colonIdx + 1).trim(),
+      }
+    : { ownerName: null, commandName: command };
+};
+
 const parseCommandPart = (payload: JsonObject, partIndex: number) =>
   Effect.gen(function* () {
     const command = Predicate.isString(payload.command) ? payload.command.trim() : "";
@@ -147,9 +161,7 @@ const parseCommandPart = (payload: JsonObject, partIndex: number) =>
       });
     }
 
-    const colonIdx = command.indexOf(":");
-    const ownerName = colonIdx > 0 ? command.slice(0, colonIdx).trim() : null;
-    const commandName = colonIdx > 0 ? command.slice(colonIdx + 1).trim() : command;
+    const { ownerName, commandName } = splitCommand(command);
 
     if (ownerName?.length === 0 || commandName.length === 0) {
       return yield* ValidationFailedError.make({

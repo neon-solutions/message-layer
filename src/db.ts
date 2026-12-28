@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import { listenToBusyConnections } from "./busy-connections.js";
 import { formatSchemaError } from "./core/schemas.js";
 import { CORE_SCHEMA_SQL } from "./db-schema.js";
+import { backfillMessageTargets } from "./message-targets-backfill.js";
 
 export type SqlValue = string | number | null;
 
@@ -263,20 +264,25 @@ export const createPostgresDatabaseFromPool = async (
   pool: Pool,
   options?: PostgresPoolDatabaseOptions,
 ): Promise<SqlDatabase> => {
+  const db = new PostgresClient(pool, options?.closePool ?? false);
+
   if (options?.initializeSchema ?? true) {
     await pool.query(CORE_SCHEMA_SQL);
+    await backfillMessageTargets(db);
   }
 
-  return new PostgresClient(pool, options?.closePool ?? false);
+  return db;
 };
 
 export const createPgliteDatabase = async (path = "memory://"): Promise<SqlDatabase> => {
   const { PGlite } = await import("@electric-sql/pglite");
-  const db = new PGlite(path);
+  const pglite = new PGlite(path);
+  const db = new PgliteClient(pglite);
 
-  await db.exec(CORE_SCHEMA_SQL);
+  await pglite.exec(CORE_SCHEMA_SQL);
+  await backfillMessageTargets(db);
 
-  return new PgliteClient(db);
+  return db;
 };
 
 export const createPostgresDatabase = async (connectionString: string): Promise<SqlDatabase> => {
