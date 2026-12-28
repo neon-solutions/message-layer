@@ -17,7 +17,7 @@ const RANK_BY_WORDS = `
       WHERE $where
    ), documents AS (
      SELECT COUNT(*) AS count, AVG(length) AS length FROM (SELECT DISTINCT id, length FROM found) f
-   ), rarity AS (
+   ), rarity AS MATERIALIZED (
      SELECT f.word, ln(1 + (n.count - COUNT(*) + 0.5) / (COUNT(*) + 0.5)) AS weight
        FROM found f, documents n GROUP BY f.word, n.count
    )

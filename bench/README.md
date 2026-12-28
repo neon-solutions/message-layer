@@ -38,6 +38,6 @@ The search of version 0.5 and `postgresSearch()` on 120 questions, 64,939 docume
 | Search | message any@10 | message ndcg@10 | session all@10 | Indexing | p50 | p95 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0.5 | 0.683 | 0.419 | 0.808 | 46.6 s | 124 ms | 170 ms |
-| `postgresSearch()` | 0.883 | 0.702 | 0.917 | 14.4 s | 44 ms | 79 ms |
+| `postgresSearch()` | 0.883 | 0.702 | 0.917 | 14.4 s | 31 ms | 40 ms |
 
 The latency that the benchmark prints includes the way to the database and to the embedding provider. On Neon, the keyword and the vector query of a 500-message org take 3 to 4 ms each in the database. Over all 32,000 documents they take 25 to 55 ms and 3 to 12 ms.

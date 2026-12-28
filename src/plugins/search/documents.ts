@@ -168,6 +168,8 @@ const replaceMessages = async (db: DbClient, scope: Scope): Promise<void> => {
            SELECT m.*, ${MESSAGE_TEXT} AS body FROM messages m
             WHERE m.redacted = 0 AND ${sql} AND NOT EXISTS (
               SELECT 1 FROM search_documents x WHERE x.entity_type = 'message' AND x.entity_id = m.id)
+           -- Otherwise Postgres reads the text of every message, also of those with a document.
+           OFFSET 0
          ) m
          LEFT JOIN channels c ON m.stream_type = 'channel' AND c.id = m.stream_id
          LEFT JOIN threads t ON m.stream_type = 'thread' AND t.id = m.stream_id
