@@ -204,6 +204,7 @@ Query messages across all streams readable by the principal in the principal's o
       "createdAt": "...",
       "redacted": false,
       "redactedAt": null,
+      "editedAt": null,
       "parts": [{ "index": 0, "type": "mention", "payload": { "actorId": "..." } }]
     }
   ],
@@ -276,6 +277,27 @@ Idempotent on `(orgId, streamId, actorId, idempotencyKey)`.
 
 `idempotent` is `true` when the request replayed a prior append; in that
 case `messageId` and `streamSeq` refer to the original message.
+
+### `POST /v1/messages/:messageId/edit`
+
+Replace all parts of a message. Only the author can edit, and needs
+`message:append` on the stream. The message keeps its `streamSeq`, `createdAt`
+and place in the list, gets an `editedAt`, and does not become unread again.
+
+**Request**
+| Field | Type            | Required | Description |
+|-------|-----------------|----------|-------------|
+| parts | `MessagePart[]` | yes      | The new content; at least one part. |
+
+**Response** `200` — `{ "ok": true }`
+
+Sending the current parts again changes nothing and emits no event.
+
+| Status | When |
+|--------|------|
+| `400`  | The message is redacted, or its current or new parts contain a `command`. |
+| `403`  | The caller is not the author, can't read the stream, or lacks `message:append`. |
+| `404`  | No such message in the org. |
 
 ### `POST /v1/messages/:messageId/redact`
 

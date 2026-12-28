@@ -45,6 +45,7 @@ import {
   listMessagesOp,
   listStreamEventsOp,
   listThreadsOp,
+  editMessageOp,
   redactMessageOp,
   removeChannelMemberOp,
   revokeAllGrantsForActorOp,
@@ -252,6 +253,10 @@ export class MessageLayerClient {
     options?: { readonly fromSeq?: number },
   ): Promise<StreamEvent[]> {
     return listStreamEventsOp(this.transport, streamId, options);
+  }
+
+  async editMessage(messageId: string, parts: AppendMessageInput["parts"]): Promise<void> {
+    await editMessageOp(this.transport, messageId, parts);
   }
 
   async redactMessage(messageId: string, reason?: string): Promise<void> {

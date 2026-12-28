@@ -2,7 +2,7 @@
 
 A headless messaging and coordination layer for humans, agents, and apps.
 
-- **Messages are the center.** Actions, permissions, knowledge, and audit all flow through typed, append-only messages.
+- **Messages are the center.** Actions, permissions, knowledge, and audit all flow through typed messages in ordered streams.
 - **Minimal core, everything else is a plugin.** Core owns orgs, actors, channels, threads, messages, permissions, privacy, and audit.
 - **One system, multiple modes.** Same service boots against PGlite (local/in-process) or Postgres via the same `SqlDatabase` interface (`query`, `tx`, and `acquireTxClient`).
 - **Transport is swappable.** HTTP for commands, WebSocket for realtime push.
@@ -493,6 +493,7 @@ Every authenticated request carries an `x-principal` JSON header. See [`docs/spe
 | `POST` | `/v1/messages` | Append message (idempotent, optional `autoRequestOnDeny`) |
 | `GET` | `/v1/messages` | Query messages across readable streams with filters and keyset pagination |
 | `GET` | `/v1/unread` | Per-stream unread summary across readable streams |
+| `POST` | `/v1/messages/:id/edit` | Replace the content of your own message |
 | `POST` | `/v1/messages/:id/redact` | Redact message content |
 | `GET` | `/v1/streams/:id/messages` | List messages |
 | `GET` | `/v1/streams/:id/subscribe` | HTTP SSE replay of events |
@@ -589,7 +590,7 @@ const response = await mcp.fetch(request);
 await mcp.dispose();
 ```
 
-`createMessageLayerMcpHandler` resolves the caller's `Principal` on every request via `resolvePrincipal`, rejects unauthenticated requests with HTTP `401` before entering MCP dispatch, and exposes 12 scoped tools (`whoami`, `list_channels`, `create_channel`, `list_threads`, `create_thread`, `list_messages`, `post_message`, `update_cursor`, `get_cursor`, `list_members`, `list_permission_requests`, `resolve_permission_request`). Pass `requestScoped: true` for stateless MCP `2026-07-28` hosts.
+`createMessageLayerMcpHandler` resolves the caller's `Principal` on every request via `resolvePrincipal`, rejects unauthenticated requests with HTTP `401` before entering MCP dispatch, and exposes 14 scoped tools (`whoami`, `list_channels`, `create_channel`, `list_threads`, `create_thread`, `list_messages`, `post_message`, `edit_message`, `redact_message`, `update_cursor`, `get_cursor`, `list_members`, `list_permission_requests`, `resolve_permission_request`). Pass `requestScoped: true` for stateless MCP `2026-07-28` hosts.
 
 ---
 

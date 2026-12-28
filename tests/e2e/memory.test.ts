@@ -297,6 +297,28 @@ describe("memory plugin", () => {
     expect(after.body.units.length).toBe(0);
   });
 
+  test("editing the only source message replaces its memory unit", async () => {
+    const { admin } = await adminFor(h.service, "Edit", ["channel:create", "message:append"]);
+    const channelId = await h.service.createChannel(admin, "edit", "public");
+    const { messageId } = await h.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "the rollout starts on monday" } }],
+      idempotencyKey: "a",
+    });
+    const units = async (expected: string) =>
+      eventually(
+        () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
+        (r) => r.body.units.some((unit) => unit.canonicalText === expected),
+      );
+    await units("the rollout starts on monday");
+    await h.service.editMessage(admin, messageId, [
+      { type: "text", payload: { text: "the rollout starts on friday" } },
+    ]);
+    const after = await units("the rollout starts on friday");
+    expect(after.body.units).toHaveLength(1);
+  });
+
   test("a message that can't be indexed doesn't stop the ones after it", async () => {
     const { admin } = await adminFor(h.service, "Unindexable");
     const channelId = await h.service.createChannel(admin, "u", "public");

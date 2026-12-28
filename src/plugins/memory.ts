@@ -43,6 +43,13 @@ export const memoryPlugin = (_options?: Record<string, JsonValue>): ServerPlugin
             return;
           }
 
+          if (event.type === "message.edited") {
+            await applyMessageRedaction(ctx, event);
+            await ingestMessageAppended(ctx, event);
+
+            return;
+          }
+
           if (event.type === "memory.promoted") {
             await applyPromotion(ctx, event);
 

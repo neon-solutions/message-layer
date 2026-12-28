@@ -23,6 +23,12 @@ export type ConnectPluginOptions = Pick<
   readonly mountPath?: string;
 };
 
+const SHARED_EVENTS: ReadonlySet<string> = new Set([
+  "message.appended",
+  "message.edited",
+  "message.redacted",
+]);
+
 export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
   let connect: Connect | null = null;
   let timer: NodeJS.Timeout | undefined = undefined;
@@ -54,7 +60,7 @@ export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
       void started.flush();
     },
     onEvent: async (event) => {
-      if (event.type === "message.appended") {
+      if (SHARED_EVENTS.has(event.type)) {
         await connect?.retry();
       }
     },

@@ -205,7 +205,7 @@ export const buildQueryMessagesSql = (
   params.push(options.limit + 1);
 
   const sql = `WITH ${cte.sql}
-SELECT m.id, m.stream_id, rs.stream_type, rs.channel_id, m.stream_seq, m.actor_id, m.created_at, m.redacted, m.redacted_at
+SELECT m.id, m.stream_id, rs.stream_type, rs.channel_id, m.stream_seq, m.actor_id, m.created_at, m.redacted, m.redacted_at, m.edited_at
 FROM messages m
 INNER JOIN readable_streams rs ON rs.stream_id = m.stream_id${cursorJoin}
 WHERE ${allClauses.join(" AND ")}

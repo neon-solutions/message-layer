@@ -158,6 +158,11 @@ describe("MessageLayerClient full SDK coverage", () => {
       idempotencyKey: "sdk-msg-2",
     });
     if (!msg2.ok) throw new Error("expected ok");
+    await admin.editMessage(msg2.messageId, [{ type: "text", payload: { text: "edited" } }]);
+    expect((await admin.listMessages(channelId)).at(-1)).toMatchObject({
+      editedAt: expect.any(String),
+      parts: [{ payload: { text: "edited" } }],
+    });
     await admin.redactMessage(msg2.messageId, "cleanup");
     await admin.redactMessage(msg2.messageId);
 

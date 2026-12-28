@@ -55,7 +55,7 @@ stream.
 
 ### Message
 
-An append-only record in a stream. A message has:
+A record in a stream. A message has:
 
 - `id`
 - `streamSeq` — its position in the stream
@@ -63,11 +63,18 @@ An append-only record in a stream. A message has:
 - `createdAt`
 - `redacted` — boolean; `true` after a successful redact call
 - `redactedAt` — ISO-8601 or `null`
+- `editedAt` — ISO-8601 time of the last edit, or `null`
 - `parts[]` — ordered list of typed message parts (empty when `redacted`)
 
-Messages are **immutable** once appended. They may be marked `redacted`, but
-their slot in the stream is preserved; the `message.redacted` event carries
-the actor who performed the redaction and an optional reason string.
+Every read returns the latest version. The author can replace the parts with an
+edit, and the author or a moderator can redact the message, which removes them.
+Either way the message keeps its id, `streamSeq` and `createdAt`. Earlier
+versions are not kept.
+
+An edit and a redaction are events of their own. Each takes the next position in
+the stream, so a client that follows the stream receives `message.edited` or
+`message.redacted` after the messages it already has, and then reads the message
+again.
 
 ### Message part
 
@@ -120,7 +127,10 @@ All timestamps are ISO-8601 strings in UTC (e.g. `2026-04-20T12:34:56.789Z`).
 
 ## Ordering guarantees
 
-- Within a single stream, `streamSeq` is strictly monotonic and gap-free.
+- Within a single stream, `streamSeq` is strictly monotonic. Every position belongs
+  to one append, edit or redaction, so the positions of the stream's events are
+  gap-free. The positions of its messages skip the ones that edits and redactions
+  took.
 - Across streams, only `createdAt` provides a rough ordering.
 - Event delivery ordering per stream matches `streamSeq` ordering for events
   that carry a `streamSeq`.

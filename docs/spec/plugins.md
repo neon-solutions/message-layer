@@ -297,7 +297,8 @@ chunked, deduplicated by content hash, and tagged with extracted keywords
 so the same insight posted twice collapses into one unit (with multiple
 provenance edges in `memory_source_messages`). The plugin handles
 `message.redacted` by removing tombstoned source links and deleting the
-unit when no live messages remain.
+unit when no live messages remain, and `message.edited` by doing the same
+and then deriving units from the new version.
 
 Source `streamId`, `streamType`, and `visibility` are snapshotted at
 insertion time, matching the AGENTS.md rule that derived data must never
@@ -339,6 +340,7 @@ manages: actors (`human` / `agent` / `app`), channels, threads, messages
 | `channel.created`              | upsert `channel` document          |
 | `thread.created`               | upsert `thread` document           |
 | `message.appended`             | upsert `message` document          |
+| `message.edited`               | replace the `message` document     |
 | `message.redacted`             | delete the `message` document      |
 | `MemoryIndexEvent` (composition) | upsert / delete `memory` document |
 

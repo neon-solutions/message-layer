@@ -24,6 +24,7 @@ export type { Principal } from "../types.js";
 
 export const searchPlugin = (_options?: Record<string, JsonValue>): ServerPlugin => {
   let unsubscribeBus: (() => void) | undefined = undefined;
+  let queue: Promise<void> = Promise.resolve();
   let unregisterMemory: (() => void) | undefined = undefined;
 
   return {
@@ -34,7 +35,12 @@ export const searchPlugin = (_options?: Record<string, JsonValue>): ServerPlugin
       await backfillExisting(ctx);
 
       unsubscribeBus = ctx.bus.subscribe(async (event) => {
-        await handleSearchBusEvent(ctx, event);
+        const next = queue.then(async () => handleSearchBusEvent(ctx, event));
+
+        // Keep the chain advancing even if a previous handler rejected.
+        queue = next.catch(() => undefined);
+
+        await next;
       });
 
       unregisterMemory = registerMemoryIndexProvider(async (event: MemoryIndexEvent) => {

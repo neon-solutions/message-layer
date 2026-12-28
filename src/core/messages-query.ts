@@ -29,6 +29,7 @@ const QueriedMessageRowSchema = Schema.Struct({
   created_at: Schema.String,
   redacted: Schema.Finite,
   redacted_at: Schema.NullOr(Schema.String),
+  edited_at: Schema.NullOr(Schema.String),
 });
 
 const BatchedPartRowSchema = Schema.Struct({
@@ -112,6 +113,7 @@ export const queryMessagesOp = (deps: MessageDeps) =>
       createdAt: row.created_at,
       redacted: row.redacted === 1,
       redactedAt: row.redacted_at,
+      editedAt: row.edited_at,
       parts: partsByMessage.get(row.id) ?? [],
     }));
 

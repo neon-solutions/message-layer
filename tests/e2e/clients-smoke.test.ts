@@ -270,9 +270,10 @@ describe("clients smoke / terminal-shaped HTTP workflow", () => {
     const firstEvent = await waitForWsMessage(ws, (m) => m.type === "event");
     expect((firstEvent.event as { type: string }).type).toBe("message.appended");
 
+    // Two messages and the redaction took the first three positions.
     const livePromise = waitForWsMessage(
       ws,
-      (m) => m.type === "event" && (m.event as { streamSeq: number }).streamSeq === 3,
+      (m) => m.type === "event" && (m.event as { streamSeq: number }).streamSeq === 4,
     );
     await api("/v1/messages", {
       method: "POST",
@@ -285,7 +286,7 @@ describe("clients smoke / terminal-shaped HTTP workflow", () => {
       principal: admin,
     });
     const live = await livePromise;
-    expect((live.event as { streamSeq: number }).streamSeq).toBe(3);
+    expect(live.event).toMatchObject({ type: "message.appended", streamSeq: 4 });
     ws.close();
   });
 });

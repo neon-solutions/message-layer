@@ -83,6 +83,7 @@ export const eventTypes = [
   "channel.created",
   "thread.created",
   "message.appended",
+  "message.edited",
   "mention.recorded",
   "command.invoked",
   "command.registration_requested",

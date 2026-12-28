@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import { ActorTypeSchema, StreamTypeSchema, VisibilitySchema } from "../../core/schemas.js";
 
 export const CONNECT_SCHEMA_SQL: readonly string[] = [
@@ -25,7 +25,7 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
       ON UPDATE CASCADE ON DELETE CASCADE
   )`,
   // kind 'actor': remote actor id -> local actor. kind 'thread': local parent message id -> local
-  // thread. kind 'artifact': remote message id and part index -> local artifact.
+  // thread. kind 'artifact': remote message id and content digest -> local artifact.
   `CREATE TABLE IF NOT EXISTS connect_links (
     connection_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('actor','thread','artifact')),
@@ -79,22 +79,67 @@ export type ThreadParent = typeof ThreadParentSchema.Type;
 /** Every part is stored as a row with its origin, so a small body must not become many large rows. */
 const MAX_PARTS = 1000;
 
-export const DeliverySchema = Schema.Struct({
-  message: Schema.Struct({
+const WireMessageSchema = Schema.Struct({
+  id: Schema.NonEmptyString,
+  author: Schema.Struct({
     id: Schema.NonEmptyString,
-    author: Schema.Struct({
-      id: Schema.NonEmptyString,
-      name: Schema.NonEmptyString,
-      type: ActorTypeSchema,
-    }),
-    parts: Schema.Array(WirePartSchema).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PARTS)),
+    name: Schema.NonEmptyString,
+    type: ActorTypeSchema,
   }),
+  parts: Schema.Array(WirePartSchema).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PARTS)),
+  /** Grows with every edit. Zero for a message that was never edited. */
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(0)),
+  ),
+});
+
+export type WireMessage = typeof WireMessageSchema.Type;
+
+const PostDeliverySchema = Schema.Struct({
+  message: WireMessageSchema,
   thread: Schema.optional(ThreadParentSchema),
 });
 
+export type PostDelivery = typeof PostDeliverySchema.Type;
+
+const EditDeliverySchema = Schema.Struct({ edit: WireMessageSchema });
+
+const RedactionDeliverySchema = Schema.Struct({
+  redaction: Schema.Struct({ id: Schema.NonEmptyString }),
+});
+
+export const DeliverySchema = Schema.Union([
+  PostDeliverySchema,
+  EditDeliverySchema,
+  RedactionDeliverySchema,
+]);
+
 export type Delivery = typeof DeliverySchema.Type;
 
-export const ReceiptSchema = Schema.Struct({ messageId: Schema.NonEmptyString });
+/** Null when an edit or a redaction is for a message this instance doesn't have. */
+export const ReceiptSchema = Schema.Struct({ messageId: Schema.NullOr(Schema.NonEmptyString) });
+
+export const ChangeRowSchema = Schema.Struct({
+  seq: Schema.Finite,
+  kind: Schema.Literals(["post", "edit", "redaction"]),
+  id: Schema.String,
+  actor_id: Schema.String,
+  stream_seq: Schema.Finite,
+  revision: Schema.Finite,
+});
+
+export const ReceivedRowSchema = Schema.Struct({
+  id: Schema.String,
+  actor_id: Schema.String,
+  stream_id: Schema.String,
+  stream_type: StreamTypeSchema,
+  redacted: Schema.Finite,
+  payload_json: Schema.NullOr(Schema.String),
+});
+
+export const OriginSchema = Schema.Struct({
+  connect: Schema.Struct({ revision: Schema.optional(Schema.Finite) }),
+});
 
 export const ConnectionRowSchema = Schema.Struct({
   id: Schema.String,

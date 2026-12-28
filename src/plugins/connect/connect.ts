@@ -1,13 +1,14 @@
 import { Predicate } from "effect";
 import type { DbClient } from "../../db.js";
 import { decodeSqlRows } from "../sql-decode.js";
+import { pendingStreams } from "./changes.js";
 import { receiveDelivery } from "./inbound.js";
 import { flushLink } from "./outbound.js";
 import { CONNECT_SCHEMA_SQL, StatusRowSchema } from "./schemas.js";
 import type { ConnectConnection } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { publicKeyOf, readPrivateKey, readPublicKey } from "./signing.js";
-import { openLink, pendingStreams, recordError } from "./store.js";
+import { openLink, recordError } from "./store.js";
 import type { ConnectDeps, Link } from "./store.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;

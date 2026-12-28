@@ -302,6 +302,35 @@ describe("search plugin (standalone)", () => {
     expect(after.body.hits.find((h) => h.entityType === "message")).toBeUndefined();
   });
 
+  test("an edited message is found by its new text only, at its own position", async () => {
+    const orgId = await h.service.createOrg("Edit");
+    const actorId = await h.service.createActor(orgId, "human", "editor");
+    const admin: Principal = {
+      actorId,
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "test",
+    };
+    const ch = await h.service.createChannel(admin, "edit-ch", "public");
+    const { messageId } = await h.service.appendMessage(admin, {
+      streamId: ch,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "aubergine" } }],
+      idempotencyKey: "a",
+    });
+    const find = async (q: string) =>
+      http<{ hits: SearchHit[] }>(h.app, "GET", `/v1/search?q=${q}&entityTypes=message`, admin);
+
+    await eventually(async () => find("aubergine"), (r) => r.body.hits.length === 1);
+    await h.service.editMessage(admin, messageId, [{ type: "text", payload: { text: "courgette" } }]);
+    const found = await eventually(async () => find("courgette"), (r) => r.body.hits.length === 1);
+    expect(found.body.hits[0]).toMatchObject({ entityId: messageId, metadata: { streamSeq: 1 } });
+    expect((await find("aubergine")).body.hits).toEqual([]);
+
+    await h.service.editMessage(admin, messageId, [{ type: "ui", payload: { chart: 1 } }]);
+    await eventually(async () => find("courgette"), (r) => r.body.hits.length === 0);
+  });
+
   test("autosuggest returns actor / channel / thread labels only", async () => {
     const orgId = await h.service.createOrg("Suggest");
     const adminId = await h.service.createActor(orgId, "human", "suggest-admin");

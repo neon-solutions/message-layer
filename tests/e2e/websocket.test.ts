@@ -114,6 +114,16 @@ describe("WebSocket transport", () => {
     const live = await livePromise;
     expect((live.event as { streamSeq: number }).streamSeq).toBe(2);
 
+    const { messageId } = (live.event as { payload: { messageId: string } }).payload;
+    const nextType = async (type: string) =>
+      handle.next((m) => m.type === "event" && (m.event as { type: string }).type === type, 3000);
+    const edited = nextType("message.edited");
+    await server.service.editMessage(admin, messageId, [{ type: "text", payload: { text: "fixed" } }]);
+    expect((await edited).event).toMatchObject({ streamSeq: 3, payload: { messageId, streamSeq: 2 } });
+    const redacted = nextType("message.redacted");
+    await server.service.redactMessage(admin, messageId);
+    expect((await redacted).event).toMatchObject({ streamSeq: 4, payload: { messageId } });
+
     handle.ws.send(JSON.stringify({ type: "unsubscribe", streamId: channelId }));
     await handle.next((m) => m.type === "unsubscribed");
     handle.close();

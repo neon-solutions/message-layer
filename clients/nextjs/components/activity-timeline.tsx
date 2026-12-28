@@ -159,6 +159,12 @@ function describe(
         tone: "bg-sky-500/15 text-sky-300",
       };
     }
+    case "message.edited":
+      return {
+        icon: MessageSquare,
+        summary: `Message edited in ${channel(p.streamId) ?? "?"} by ${actor(p.actorId) ?? "?"}`,
+        tone: "bg-sky-500/15 text-sky-300",
+      };
     case "message.redacted":
       return {
         icon: Trash2,

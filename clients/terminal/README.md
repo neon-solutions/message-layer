@@ -46,6 +46,7 @@ revoke <grantId>
 grant-check <actorId> <capability>
 
 post <streamId> <channel|thread> <text> [--auto-request]
+edit <messageId> <text>
 redact <messageId> [reason]
 list <streamId> [afterSeq] [limit]
 subscribe <streamId> [fromSeq]          HTTP replay

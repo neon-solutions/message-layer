@@ -248,6 +248,13 @@ export const listStreamEventsOp = async (
   return [...result.events];
 };
 
+export const editMessageOp = async (
+  transport: SdkTransport,
+  messageId: string,
+  parts: AppendMessageInput["parts"],
+): Promise<void> =>
+  transport.requestVoid(`/v1/messages/${messageId}/edit`, { method: "POST", body: { parts } });
+
 export const redactMessageOp = async (
   transport: SdkTransport,
   messageId: string,

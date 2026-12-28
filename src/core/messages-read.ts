@@ -22,6 +22,7 @@ const ListedMessageRowSchema = Schema.Struct({
   created_at: Schema.String,
   redacted: Schema.Finite,
   redacted_at: Schema.NullOr(Schema.String),
+  edited_at: Schema.NullOr(Schema.String),
 });
 
 const ListedPartRowSchema = Schema.Struct({
@@ -76,7 +77,7 @@ export const listMessagesOp = (deps: MessageDeps) =>
     const limit = Math.min(Math.max(options.limit ?? DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
 
     const rows = yield* deps.db.queryRows(
-      `SELECT id,stream_seq,actor_id,created_at,redacted,redacted_at
+      `SELECT id,stream_seq,actor_id,created_at,redacted,redacted_at,edited_at
        FROM messages WHERE org_id=? AND stream_id=? AND stream_seq>? ORDER BY stream_seq ASC LIMIT ?`,
       [principal.orgId, streamId, afterSeq, limit],
       ListedMessageRowSchema,
@@ -107,6 +108,7 @@ export const listMessagesOp = (deps: MessageDeps) =>
             createdAt: row.created_at,
             redacted: isRedacted,
             redactedAt: row.redacted_at,
+            editedAt: row.edited_at,
             parts,
           } satisfies MessageRecord;
         }),

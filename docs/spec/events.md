@@ -35,6 +35,7 @@ driving external runtimes.
 | `command.registration_requested` | org    | An actor requested a slash command registration; opens a `command:register` permission request. |
 | `command.registered`           | org        | An admin approved a command registration; the command is now active. |
 | `command.deleted`              | org        | A registered command was disabled by its owner or an admin. |
+| `message.edited`               | stream     | The author replaced a message's parts. |
 | `message.redacted`             | stream     | A message was redacted; content is no longer readable. |
 | `membership.updated`           | org        | An actor's membership changed.                         |
 | `cursor.updated`               | stream     | An actor's read cursor moved.                          |
@@ -49,8 +50,41 @@ driving external runtimes.
 | `audit.logged`                 | org        | An audit entry was appended.                           |
 | `client.registered`            | org        | A client endpoint was registered.                      |
 
-Events whose scope is "stream" carry a non-null `streamSeq`. Org-scope events
-carry `streamSeq: null`.
+`message.appended`, `message.edited` and `message.redacted` each take the next
+`streamSeq` of their stream. `mention.recorded` and `command.invoked` share the
+`streamSeq` of the append or edit that caused them. All other events carry
+`streamSeq: null` and are not replayed.
+
+### Edits and redactions
+
+```json
+{
+  "type": "message.edited",
+  "streamId": "chn_01",
+  "streamSeq": 43,
+  "createdAt": "2026-06-15T18:31:00.000Z",
+  "payload": {
+    "orgId": "org_01",
+    "streamId": "chn_01",
+    "streamType": "channel",
+    "messageId": "msg_01",
+    "streamSeq": 42,
+    "actorId": "act_01",
+    "partCount": 1,
+    "createdAt": "2026-06-15T18:30:00.000Z",
+    "editedAt": "2026-06-15T18:31:00.000Z"
+  }
+}
+```
+
+The outer `streamSeq` is the position of the edit. `payload.streamSeq` is the
+position of the message. Events don't contain message content, so read the latest
+version with
+`GET /v1/streams/:streamId/messages?afterSeq=<payload.streamSeq - 1>&limit=1`.
+For `message.redacted`, drop the content of `payload.messageId`.
+
+An edit emits `mention.recorded` only for actors that the previous version didn't
+mention.
 
 Transport attribution note: `message.appended` payloads include `actorId`; bridge
 transports may additionally annotate message part payloads with transport
@@ -85,8 +119,10 @@ error frame (WebSocket).
 - Replayability: events are durable. Calling subscribe with the same
   `fromSeq` always returns the same prefix of events, up to events created
   after the call.
-- Gaps: `streamSeq` values are gap-free within a stream. If a client sees a
-  gap, it MUST treat that as a bug and resynchronize.
+- Gaps: the `streamSeq` values of a stream's events are gap-free. If a client
+  that follows events sees a gap, it MUST treat that as a bug and resynchronize.
+  Message lists have gaps where a message was edited or redacted. Redactions made
+  before version 0.4.0 took no position and are not replayed.
 - At-least-once vs exactly-once: replay is exactly-once from the server side
   (the same event has the same `streamSeq` forever). Clients that combine
   subscribe with push-based delivery MUST be prepared to deduplicate by

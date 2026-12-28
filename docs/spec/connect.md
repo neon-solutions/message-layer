@@ -1,6 +1,6 @@
 # Connect
 
-Connect shares one channel between two message-layer instances. Each instance keeps its own copy of the channel. Messages posted on one side are signed, sent over HTTPS and appended on the other side under an actor that stands for the remote author.
+Connect shares one channel between two message-layer instances. Each instance keeps its own copy of the channel. Messages posted on one side are signed, sent over HTTPS and appended on the other side under an actor that stands for the remote author. Edits and redactions follow the same way.
 
 Neither instance gets access to the other's database, API or other channels.
 
@@ -68,7 +68,7 @@ await migrateConnect(db); // once, with your other migrations
 const connect = await createConnect({ db, service, privateKey, connections: [connection] });
 
 connect.fetch(request); // answer deliveries on your /connect route
-connect.flush();        // send what is pending; call it after a post and from a cron job
+connect.flush();        // send what is pending; call it after a post, edit or redaction and from a cron job
 connect.retry();        // the same, but waits longer after each failure; call it from a frequent timer
 connect.status();       // [{ id, pendingStreams, rejectedMessages, lastError, lastErrorAt }]
 connect.stop();         // on shutdown, before the database closes
@@ -93,7 +93,11 @@ const service = new MessageLayer(db, { storage: new S3StorageAdapter({ bucket })
 - Every other part type arrives as the text `[<type> not shared]`.
 - An attachment over the size limit arrives as `[attachment <filename> not shared: too large]`. A deleted attachment, or one that belongs to another channel or thread, arrives as `[attachment not shared]`. One the recipient's own limits refuse arrives as `[attachment <filename> refused]`.
 - Private threads in a public channel stay local.
-- Redacted messages and replies in their threads are not sent. Redacting a message after it was delivered does not redact the peer's copy.
+- An edit replaces the peer's copy, including its attachments. Edits made while the peer is unreachable arrive as the latest version.
+- A redaction redacts the peer's copy and deletes the attachments that came with it. The reason stays local.
+- Messages redacted before they were sent, and new replies in their threads, are not sent.
+- Redacting a received message only affects your own copy, and later edits by its author don't bring it back.
+- Both instances need version 0.4.0. An older peer rejects edits and redactions, keeps its copy as it was, and they count in the sender's `status()`.
 
 Threads are matched by their parent message. If one side has several threads on the same message, they arrive in one thread.
 
@@ -102,8 +106,8 @@ Threads are matched by their parent message. If one side has several threads on 
 - Each connection has an `app` actor named `<peer name> (connect)`. It is a member of the channel, so the member list shows that the channel is shared. Removing it pauses sharing in both directions until it is added back.
 - Each remote author gets a local actor of the same type, created on their first message and added to the channel.
 - Both keep the name they were created with. Changing `peer.name` or the remote author's name later doesn't rename them.
-- Removing a remote author from the channel blocks them. Their next messages are rejected and counted in the sender's `status()`.
-- Received parts carry `payload.connect = { id, peer, author }`, so a reader of the message can tell where it came from.
+- Removing a remote author from the channel blocks them. Their next messages and edits are rejected and counted in the sender's `status()`. Redactions still apply.
+- Received parts carry `payload.connect = { id, peer, author }`, plus `revision` once edited, so a reader of the message can tell where it came from.
 
 Remote text is untrusted input. An agent that acts on channel messages should check `payload.connect`:
 
@@ -116,6 +120,7 @@ Remote text is untrusted input. An agent that acts on channel messages should ch
 - A cursor per stream records what the peer has accepted. A message is retried until the peer accepts it or answers that it never will.
 - Several hosts can run the same connection. One sends at a time, and it picks up messages the others stored.
 - Deliveries are idempotent on the sender's message id, so a retry never creates a second copy.
+- An edit or redaction applies only to messages that came from the same peer. For a message the recipient doesn't have, it is accepted and ignored.
 - Messages that arrived through Connect are never sent on.
 
 ## Protocol
@@ -146,11 +151,21 @@ The signature covers `message-layer-connect:v1`, the connection id, the recipien
 }
 ```
 
+An edit has the same fields under `edit` and no `thread`. `revision` grows with every edit, and the recipient ignores one that isn't higher than what it has. A message that was edited before it was first sent also carries its `revision`.
+
+```json
+{ "edit": { "id": "…", "author": { "id": "…", "name": "Dana", "type": "human" }, "parts": [{ "type": "text", "text": "Which plan covers SAML?" }], "revision": 43 } }
+```
+
+```json
+{ "redaction": { "id": "…" } }
+```
+
 `parentMessageId` is the id the parent message has on the instance where it was written, and `parentFrom` says whether that is the `sender` or the `recipient` of this delivery.
 
 | Status | Meaning | Sender |
 |---|---|---|
-| `200` with `{ "messageId": "…" }` | Stored, or stored earlier | moves on |
+| `200` with `{ "messageId": "…" }` | Applied, or applied earlier. `null` when an edit or redaction is for a message the recipient doesn't have | moves on |
 | `401` | Unknown connection, bad signature or stale timestamp | retries |
 | `403` | The recipient paused sharing | retries |
 | `413` | Body over the recipient's limit | resends without attachments, then counts it as rejected |

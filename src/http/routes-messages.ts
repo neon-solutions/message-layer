@@ -16,6 +16,7 @@ import {
 } from "./query-messages-params.js";
 import {
   AppendMessageBodySchema,
+  EditMessageBodySchema,
   RedactMessageBodySchema,
   UpdateCursorBodySchema,
 } from "./schemas.js";
@@ -66,6 +67,21 @@ const registerMessageQueryRoutes = (app: MessageLayerHttpApp): void => {
       });
 
       return jsonResponse(result);
+    }),
+  );
+
+  app.addEffectRoute(
+    "POST",
+    "/v1/messages/:messageId/edit",
+    Effect.gen(function* () {
+      const principal = yield* requirePrincipalEffect;
+      const messageId = yield* readPathParam("messageId");
+      const body = yield* decodeJsonBody(EditMessageBodySchema);
+      const messages = yield* MessageService;
+
+      yield* messages.editMessage(principal, messageId, body.parts);
+
+      return jsonResponse({ ok: true });
     }),
   );
 

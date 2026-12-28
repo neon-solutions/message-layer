@@ -32,6 +32,8 @@ import type {
   UnreadSummaryOptions,
 } from "./types.js";
 
+type MessageParts = AppendMessageInput["parts"];
+
 export class MessageLayer {
   public readonly db: SqlDatabase;
 
@@ -204,6 +206,12 @@ export class MessageLayer {
   ): Promise<AppendMessageResult> {
     return this.runEffect(
       Effect.flatMap(MessageService, (svc) => svc.appendMessage(principal, input)),
+    );
+  }
+
+  public async editMessage(principal: Principal, messageId: string, parts: MessageParts) {
+    return this.runEffect(
+      Effect.flatMap(MessageService, (svc) => svc.editMessage(principal, messageId, parts)),
     );
   }
 

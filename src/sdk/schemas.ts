@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import {
   ActorTypeSchema,
   EventTypeSchema,
@@ -131,6 +131,8 @@ export const MessageRecordSchema = Schema.Struct({
   createdAt: Schema.String,
   redacted: Schema.Boolean,
   redactedAt: NullableString,
+  // Servers before 0.4.0 don't send it.
+  editedAt: NullableString.pipe(Schema.withDecodingDefaultKey(Effect.succeed(null))),
   parts: Schema.Array(MessageRecordPartSchema).pipe(Schema.mutable),
 });
 

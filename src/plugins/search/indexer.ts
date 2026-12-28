@@ -270,8 +270,9 @@ export const indexMessage = async (
       actorId,
       streamId,
       streamType,
-      streamSeq: event.streamSeq,
-      createdAt: event.createdAt,
+      // The message's own, which differ from the event's for an edit.
+      streamSeq: event.payload.streamSeq,
+      createdAt: event.payload.createdAt,
     },
   });
 };
@@ -303,6 +304,14 @@ export const handleSearchBusEvent = async (
   }
 
   if (event.type === "message.appended") {
+    await indexMessage(ctx, event);
+
+    return;
+  }
+
+  if (event.type === "message.edited" && Predicate.isString(event.payload.messageId)) {
+    // The new version may have no text to index.
+    await deleteDocument(ctx, event.orgId, "message", event.payload.messageId);
     await indexMessage(ctx, event);
 
     return;
@@ -360,6 +369,8 @@ export const backfillExisting = async (ctx: PluginRuntimeContext): Promise<void>
         messageId: m.id,
         actorId: m.actor_id,
         streamType: m.stream_type,
+        streamSeq: m.stream_seq,
+        createdAt: m.created_at,
       },
     });
   }

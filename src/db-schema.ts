@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS messages (
   UNIQUE (stream_id, stream_seq)
 );
 
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TEXT;
+-- The position in the stream of the last edit or redaction.
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS changed_seq INTEGER;
+
 CREATE TABLE IF NOT EXISTS message_parts (
   id TEXT PRIMARY KEY,
   message_id TEXT NOT NULL,
@@ -205,6 +209,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_commands_active_unique
   WHERE status IN ('pending', 'active');
 
 CREATE INDEX IF NOT EXISTS idx_messages_stream ON messages(stream_id, stream_seq);
+CREATE INDEX IF NOT EXISTS idx_messages_changed ON messages(stream_id, changed_seq) WHERE changed_seq IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_org_created ON messages(org_id, created_at, stream_id, stream_seq);
 CREATE INDEX IF NOT EXISTS idx_message_targets_actor ON message_targets(org_id, target_actor_id, target_kind, message_id);
 CREATE INDEX IF NOT EXISTS idx_message_targets_command ON message_targets(org_id, command_name, message_id);

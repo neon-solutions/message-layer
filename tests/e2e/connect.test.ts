@@ -382,6 +382,242 @@ describe("two servers sharing a channel", () => {
   });
 });
 
+describe("edits and redactions", () => {
+  const text = (value: string): MessagePart[] => [{ type: "text", payload: { text: value } }];
+
+  test("cross in both directions, in the channel and in threads", async () => {
+    const { acme, globex } = await createPair();
+    const acmeServer = await start(acme, globex, {});
+    const globexServer = await start(globex, acme, {});
+    const question = await post(acmeServer, acme.admin, acme.channelId, "Which plna?");
+    const doomed = await post(acmeServer, acme.admin, acme.channelId, "our token is hunter2");
+    await eventually(async () => expect(await read(globex)).toHaveLength(2));
+
+    await acmeServer.service.editMessage(acme.admin, question, text("Which plan?"));
+    await acmeServer.service.redactMessage(acme.admin, doomed, "leaked a token");
+    await eventually(async () => {
+      expect(await read(globex)).toMatchObject([
+        { editedAt: expect.any(String), parts: [{ payload: { text: "Which plan?" } }] },
+        { redacted: true, parts: [] },
+      ]);
+    });
+    expect(JSON.stringify(await globex.service.auditRows(globex.orgId))).not.toContain("leaked a token");
+
+    const [received] = await read(globex);
+    const replies = await globexServer.service.createThread(globex.admin, globex.channelId, received!.id);
+    const answer = await post(globexServer, globex.admin, replies, "Pro.", "thread");
+    await globexServer.service.editMessage(globex.admin, answer, text("Enterprise."));
+    await eventually(async () => {
+      const [thread] = await acme.service.listThreads(acme.admin, acme.channelId);
+      expect(texts(await read(acme, thread!.id))).toEqual(["Enterprise."]);
+    });
+
+    // The reply stays editable after the question it answers is gone.
+    await acmeServer.service.redactMessage(acme.admin, question);
+    await globexServer.service.editMessage(globex.admin, answer, text("Enterprise, sorry."));
+    await eventually(async () => {
+      const [thread] = await acme.service.listThreads(acme.admin, acme.channelId);
+      expect(texts(await read(acme, thread!.id))).toEqual(["Enterprise, sorry."]);
+      expect(await read(globex)).toMatchObject([{ redacted: true }, { redacted: true }]);
+    });
+
+    for (const side of [acme, globex]) {
+      expect(await side.service.verifyAuditChain(side.orgId)).toMatchObject({ valid: true });
+      const { rows } = await side.db.query("SELECT rejected_count FROM connect_connections");
+      expect(rows).toEqual([{ rejected_count: 0 }]);
+    }
+  });
+
+  test("made while the peer is down arrive as the latest version, and a redacted post never does", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    const bodies: string[] = [];
+    const say = async (value: string) =>
+      acme.service.appendMessage(acme.admin, {
+        streamId: acme.channelId,
+        streamType: "channel",
+        parts: text(value),
+        idempotencyKey: value,
+      });
+    const draft = await say("draft");
+    const secret = await say("secret");
+    for (let index = 0; index < 60; index += 1) {
+      await acme.service.editMessage(acme.admin, draft.messageId, text(`version ${index}`));
+    }
+    await acme.service.redactMessage(acme.admin, secret.messageId);
+    await connect.flush();
+    await serve(globex, async (request) => {
+      bodies.push(await request.clone().text());
+      return globexConnect.fetch(request);
+    });
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["version 59"]);
+    expect(bodies.join()).not.toContain("secret");
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+  });
+
+  test("an answer that got lost doesn't keep an old version alive", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    let isLosing = true;
+    await serve(globex, async (request) => {
+      const response = await globexConnect.fetch(request);
+      return isLosing ? new Response("gone", { status: 502 }) : response;
+    });
+    const { messageId } = await acme.service.appendMessage(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: text("old"),
+      idempotencyKey: "a",
+    });
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["old"]);
+    await acme.service.editMessage(acme.admin, messageId, text("new"));
+    isLosing = false;
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["new"]);
+  });
+
+  test("messages from before the connection stay local when they change", async () => {
+    const { acme, globex } = await createPair();
+    const { messageId } = await acme.service.appendMessage(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: text("internal"),
+      idempotencyKey: "old",
+    });
+    const connect = await embed(acme, globex);
+    let deliveries = 0;
+    await serve(globex, async () => {
+      deliveries += 1;
+      return Response.json({ messageId: null });
+    });
+    await acme.service.editMessage(acme.admin, messageId, text("still internal"));
+    await acme.service.redactMessage(acme.admin, messageId);
+    await connect.flush();
+    expect(deliveries).toBe(0);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0 }]);
+  });
+
+  test("an edit replaces the attachments, and a redaction deletes them", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, globexConnect.fetch);
+    const file = async (name: string): Promise<MessagePart> => {
+      const { id } = await acme.service.registerArtifact(acme.admin, {
+        streamId: acme.channelId,
+        streamType: "channel",
+        filename: name,
+        contentType: "text/plain",
+        content: Buffer.from(name),
+      });
+      return { type: "artifact", payload: { artifactId: id } };
+    };
+    const [first, second, third] = [await file("first"), await file("second"), await file("third")];
+    const { messageId } = await acme.service.appendMessage(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: [first, second],
+      idempotencyKey: "files",
+    });
+    await connect.flush();
+    const files = async () => {
+      const { rows } = await globex.db.query("SELECT filename FROM artifacts WHERE deleted=0 ORDER BY filename");
+      return rows.map((row) => row.filename);
+    };
+    expect(await files()).toEqual(["first", "second"]);
+
+    await acme.service.editMessage(acme.admin, messageId, [third, second]);
+    await connect.flush();
+    const [message] = await read(globex);
+    expect(message!.parts.map((part) => part.payload.filename)).toEqual(["third", "second"]);
+    expect(await files()).toEqual(["second", "third"]);
+
+    await acme.service.redactMessage(acme.admin, messageId);
+    await connect.flush();
+    expect(await files()).toEqual([]);
+    const { rows } = await globex.db.query("SELECT local_id FROM connect_links WHERE kind='artifact'");
+    expect(rows).toEqual([]);
+  });
+
+  test("a peer changes only what it sent, newer versions win, and a moderator's redaction stays", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const own = await acme.service.appendMessage(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: text("ours"),
+      idempotencyKey: `connect:${CONNECTION_ID}:r9`,
+    });
+    const author = { id: "remote-1", name: "Dana", type: "agent" };
+    const send = async (body: unknown) => {
+      const response = await connect.fetch(signed(globex, acme, JSON.stringify(body)));
+      return { status: response.status, ...((await response.json()) as { messageId?: string | null }) };
+    };
+    const edit = async (id: string, value: string, revision: number) =>
+      send({ edit: { id, author, parts: [{ type: "text", text: value }], revision } });
+
+    for (const id of [own.messageId, "r9", "unknown"]) {
+      expect(await edit(id, "theirs", 5)).toEqual({ status: 200, messageId: null });
+      expect(await send({ redaction: { id } })).toEqual({ status: 200, messageId: null });
+    }
+    expect(texts(await read(acme))).toEqual(["ours"]);
+
+    await connect.fetch(signed(globex, acme, deliveryOf("r1", "one")));
+    expect(await edit("r1", "three", 3)).toMatchObject({ status: 200 });
+    expect(await edit("r1", "two", 2)).toMatchObject({ status: 200 });
+    expect(texts(await read(acme))).toEqual(["ours", "three"]);
+
+    const [, received] = await read(acme);
+    await acme.service.removeChannelMember(acme.admin, acme.channelId, received!.actorId);
+    expect(await edit("r1", "four", 4)).toMatchObject({ status: 422 });
+    expect(await send({ redaction: { id: "r1" } })).toEqual({ status: 200, messageId: received!.id });
+    await acme.service.addChannelMember(acme.admin, acme.channelId, received!.actorId);
+
+    await connect.fetch(signed(globex, acme, deliveryOf("r2", "rude")));
+    const rude = (await read(acme)).at(-1)!;
+    await acme.service.redactMessage(
+      { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
+      rude.id,
+    );
+    expect(await edit("r2", "rude again", 9)).toMatchObject({ status: 200 });
+    expect((await read(acme)).at(-1)).toMatchObject({ redacted: true, parts: [] });
+
+    const app = [...(await actorNames(acme))].find(([, name]) => name === "globex (connect)")![0];
+    await acme.service.removeChannelMember(acme.admin, acme.channelId, app);
+    expect(await edit("r1", "five", 9)).toMatchObject({ status: 403 });
+    expect(await send({ redaction: { id: "r1" } })).toMatchObject({ status: 403 });
+  });
+
+  test("a peer that doesn't know edits counts as a rejection and doesn't hold back later messages", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, async (request) =>
+      (await request.clone().text()).startsWith('{"edit"')
+        ? Response.json({ error: "invalid delivery", code: "REJECTED" }, { status: 422 })
+        : globexConnect.fetch(request),
+    );
+    const say = async (value: string) =>
+      acme.service.appendMessage(acme.admin, {
+        streamId: acme.channelId,
+        streamType: "channel",
+        parts: text(value),
+        idempotencyKey: value,
+      });
+    const { messageId } = await say("one");
+    await connect.flush();
+    await acme.service.editMessage(acme.admin, messageId, text("uno"));
+    await say("two");
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["one", "two"]);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 1 }]);
+  });
+});
+
 describe("embedded host", () => {
   test("flush delivers, reports an unreachable peer in status, and recovers", async () => {
     const { acme, globex } = await createPair();
@@ -762,9 +998,9 @@ describe("overlapping work", () => {
       parts: [{ type: "text", payload: { text: "reply" } }],
       idempotencyKey: "reply",
     });
-    let deliveries = 0;
+    const bodies: string[] = [];
     await serve(globex, async (request) => {
-      deliveries += 1;
+      bodies.push(await request.clone().text());
       await acme.service.redactMessage(
         { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
         topic,
@@ -772,7 +1008,8 @@ describe("overlapping work", () => {
       return globexConnect.fetch(request);
     });
     await connect.flush();
-    expect(deliveries).toBe(1);
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1]).toBe(JSON.stringify({ redaction: { id: topic } }));
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 
@@ -783,6 +1020,7 @@ describe("overlapping work", () => {
     const secret = await say(acme, "secret");
     await serve(globex, async (request) => {
       bodies.push(await request.text());
+      if (bodies.length > 1) return Response.json({ messageId: null });
       await acme.service.redactMessage(
         { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
         secret.messageId,
@@ -790,7 +1028,7 @@ describe("overlapping work", () => {
       return new Response("too large", { status: 413 });
     });
     await connect.flush();
-    expect(bodies).toHaveLength(1);
+    expect(bodies.slice(1)).toEqual([JSON.stringify({ redaction: { id: secret.messageId } })]);
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 

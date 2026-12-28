@@ -244,6 +244,35 @@ describe("HTTP / end-to-end workflow", () => {
     );
     expect(cursor.body.cursor.lastSeenSeq).toBe(2);
 
+    // edit
+    const edit = await harness.http.post(
+      `/v1/messages/${firstMsg.body.messageId}/edit`,
+      { parts: [{ type: "text", payload: { text: "edited" } }] },
+      botPrincipal,
+    );
+    expect(edit).toMatchObject({ status: 200, body: { ok: true } });
+    const afterEdit = await harness.http.get<{ messages: unknown[] }>(
+      `/v1/streams/${channelId}/messages`,
+      admin,
+    );
+    expect(afterEdit.body.messages[0]).toMatchObject({
+      id: firstMsg.body.messageId,
+      editedAt: expect.any(String),
+      parts: [{ payload: { text: "edited" } }],
+    });
+    const byAdmin = await harness.http.post(
+      `/v1/messages/${firstMsg.body.messageId}/edit`,
+      { parts: [{ type: "text", payload: { text: "not mine" } }] },
+      admin,
+    );
+    expect(byAdmin.status).toBe(403);
+    const empty = await harness.http.post(
+      `/v1/messages/${firstMsg.body.messageId}/edit`,
+      { parts: [] },
+      botPrincipal,
+    );
+    expect(empty.status).toBe(400);
+
     // redaction
     const redact = await harness.http.post(
       `/v1/messages/${firstMsg.body.messageId}/redact`,

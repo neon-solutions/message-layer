@@ -254,7 +254,7 @@ oracleProperty({
   id: "ml-streams-audit-integrity",
   law: {
     statement:
-      "Stream sequences are gap-free starting at 1; redaction preserves sequence slots and clears parts; audit verification detects prevHash tampering; disabled channel-scoped commands can be re-registered; deleteChannel removes cursors/grants/permission_requests/artifacts; and deleteOrg succeeds cleanly even when plugin tables reference the org.",
+      "Appends take the positions from 1 without gaps; a redacted message keeps its position and loses its parts; audit verification detects prevHash tampering; disabled channel-scoped commands can be re-registered; deleteChannel removes cursors/grants/permission_requests/artifacts; and deleteOrg succeeds cleanly even when plugin tables reference the org.",
     authority: "docs/spec/events.md, docs/spec/concepts.md",
     limits: "In-process PGlite driver with webhooks and durable-streams plugins registered.",
   },
