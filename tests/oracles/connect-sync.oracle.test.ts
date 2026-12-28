@@ -259,12 +259,15 @@ const deliver = async (
 
   current.inFlight = (message ?? edit ?? redaction)?.id ?? null;
 
-  const post = current.messages.get(message?.id ?? "");
   const written = message ?? edit;
-  const sent = current.messages.get(written?.id ?? "");
   const text = joinText(written?.parts ?? []);
+  const sent = current.messages.get(current.inFlight ?? "");
 
-  if (sent !== undefined && !(await isAllowed(sent, post === undefined ? "edit" : "post", text))) {
+  if (sent?.origin !== peerOf(to)) {
+    throw new Error("a side sent a message that isn't its own");
+  }
+
+  if (written !== undefined && !(await isAllowed(sent, message === undefined ? "edit" : "post", text))) {
     sent.isLeaked = true;
   }
 
@@ -294,7 +297,7 @@ const deliver = async (
     new Request(`http://127.0.0.1${request.url ?? ""}`, { method: "POST", headers, body }),
   );
 
-  const accepted = answer.status === 200 ? post : undefined;
+  const accepted = answer.status === 200 && message !== undefined ? sent : undefined;
 
   if (accepted !== undefined) {
     accepted.arrivedText ??= text;
@@ -405,6 +408,7 @@ const SeenSchema = Schema.Struct({
   /** Names the message on both sides. */
   label: Schema.String,
   origin: Schema.Literals(["acme", "globex"]),
+  /** The actor's name. Another actor of that name in the channel has a number. */
   by: Schema.String,
   under: Schema.NullOr(Schema.String),
   /** Null once redacted. */
@@ -441,6 +445,17 @@ const look = async (side: Side, channelId: string, current: Run): Promise<View> 
 
   const actors = await side.service.listActorSummaries(admin);
   const names = new Map(actors.map((actor) => [actor.actorId, actor.displayName]));
+  const namesakes = new Map<string, string[]>();
+
+  const nameOf = (actorId: string): string => {
+    const name = names.get(actorId) ?? "nobody";
+    const ids = [...new Set([...(namesakes.get(name) ?? []), actorId])];
+    const index = ids.indexOf(actorId);
+
+    namesakes.set(name, ids);
+
+    return index === 0 ? name : `${name} ${index + 1}`;
+  };
 
   const originalOf = async (id: string): Promise<Pick<Seen, "label" | "origin">> => {
     const own = current.messages.get(id);
@@ -469,7 +484,7 @@ const look = async (side: Side, channelId: string, current: Run): Promise<View> 
         id: message.id,
         label,
         origin,
-        by: names.get(message.actorId) ?? "nobody",
+        by: nameOf(message.actorId),
         under,
         text:
           message.redacted && message.parts.length === 0

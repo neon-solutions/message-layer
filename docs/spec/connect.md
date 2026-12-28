@@ -95,7 +95,7 @@ const service = new MessageLayer(db, { storage: new S3StorageAdapter({ bucket })
 - Private threads in a public channel stay local.
 - An edit replaces the peer's copy, including its attachments. Edits made while the peer is unreachable arrive as the latest version.
 - A redaction redacts the peer's copy and deletes the attachments that came with it. The reason stays local.
-- Messages redacted before they were sent, and new replies in their threads, are not sent. Neither are later edits of those replies, edits of a reply whose answer from the peer got lost before the parent was redacted, or edits of any reply whose parent was redacted before version 0.4.0. Redacting such a reply still reaches the peer.
+- Messages redacted before they were sent, and new replies in their threads, are not sent. Neither are later edits of those replies, edits of a reply whose parent was redacted while it waited to be sent again, or edits of any reply whose parent was redacted before version 0.4.0. Redacting such a reply still reaches the peer.
 - Redacting a received message only affects your own copy, and later edits by its author don't bring it back.
 - Both instances need version 0.4.0. An older peer rejects edits and redactions, keeps its copy as it was, and they count in the sender's `status()`.
 
