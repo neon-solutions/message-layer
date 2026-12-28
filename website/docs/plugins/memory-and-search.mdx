@@ -63,9 +63,11 @@ await startServer({
 });
 ```
 
-The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. A new message is found by keyword at once and by meaning after it is embedded. Changing the model or its dimensions embeds everything again.
+The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. That includes private channels, and the text of each search query. A new message is found by keyword at once and by meaning after it is embedded. Changing the model or its dimensions embeds everything again.
 
 While the provider fails or takes over 3 seconds, `GET /v1/search` returns the keyword results with `"degraded": true`. Texts that the provider refuses are logged and stay findable by keyword.
+
+Every index ranks only what the principal may read. `lakebaseSearch()` weighs a word by how rare it is in the whole table, other orgs included, so the order of hits can hint at how common a word is there. `postgresSearch()` counts only what the principal may read.
 
 To run hybrid search on PGlite, pass a database with pgvector:
 

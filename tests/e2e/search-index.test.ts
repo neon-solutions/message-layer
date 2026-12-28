@@ -346,7 +346,10 @@ describe("hybrid search", () => {
 
   test("gives keyword results and says so while the provider is down, then catches up", async () => {
     const provider = await embeddings();
-    provider.intercept = () => ({ status: 429, body: "slow down" });
+    provider.intercept = (input) => ({
+      status: 429,
+      body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: `can't embed ${input.join()}` } }),
+    });
     const db = await database();
     const { logs, say, search } = await start(db, postgresSearch({ embedder: embedder(provider) }));
     const automobile = await say("the automobile is parked outside");
@@ -355,6 +358,8 @@ describe("hybrid search", () => {
     expect(await search("car")).toEqual({ found: [], degraded: true });
     expect(logs).toContainEqual(expect.stringContaining("searched by keyword only"));
     await expect.poll(() => logs).toContainEqual(expect.stringContaining("indexing failed, trying again in 1 s"));
+    expect(logs).toContainEqual(expect.stringContaining("HTTP 429 rate_limit_exceeded"));
+    expect(logs.join()).not.toContain("automobile");
 
     const asked = () => provider.requests.filter((request) => request.input.includes("the automobile is parked outside")).length;
     const before = asked();

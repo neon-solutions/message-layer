@@ -1,4 +1,4 @@
-import { Result, Schema } from "effect";
+import { Option, Result, Schema } from "effect";
 import { formatSchemaError } from "../../core/schemas.js";
 
 export type EmbeddingInput = "document" | "query";
@@ -64,6 +64,17 @@ const decodeVectors = (body: string): readonly (readonly number[])[] => {
     .map((item) => item.embedding);
 };
 
+const ErrorSchema = Schema.fromJsonString(
+  Schema.Struct({ error: Schema.Struct({ code: Schema.String }) }),
+);
+
+/** The provider's code for the error. Its message may quote the texts, which logs shouldn't have. */
+const errorCode = (body: string): string => {
+  const decoded = Schema.decodeOption(ErrorSchema)(body);
+
+  return Option.isSome(decoded) ? ` ${decoded.value.error.code.slice(0, 100)}` : "";
+};
+
 /** Uses an OpenAI-compatible `/embeddings` endpoint, such as the Neon AI Gateway or OpenAI. */
 export const openAiEmbedder = (options: OpenAiEmbedderOptions): Embedder => {
   const maxInputChars = options.maxInputChars ?? 6000;
@@ -95,7 +106,7 @@ export const openAiEmbedder = (options: OpenAiEmbedderOptions): Embedder => {
       const body = await response.text();
 
       if (!response.ok) {
-        const message = `embeddings request failed: HTTP ${response.status} ${body.slice(0, 300)}`;
+        const message = `embeddings request failed: HTTP ${response.status}${errorCode(body)}`;
 
         throw REJECTED_STATUSES.has(response.status)
           ? new EmbeddingRejectedError(message)

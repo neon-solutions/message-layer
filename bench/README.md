@@ -8,7 +8,7 @@
 pnpm bench:search                                  # PGlite, keyword search
 pnpm bench:search --questions 120                  # more questions, the same number of each type
 
-export DATABASE_URL=...                            # an empty Neon database
+export BENCH_DATABASE_URL=...                      # an empty Neon database
 pnpm bench:search --index lakebase
 
 export NEON_AI_GATEWAY_BASE_URL=... NEON_AI_GATEWAY_TOKEN=...

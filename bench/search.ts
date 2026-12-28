@@ -21,7 +21,8 @@ const { values } = parseArgs({
   },
 });
 
-const databaseUrl = process.env.DATABASE_URL;
+// Not DATABASE_URL, which may be set to the database of an app.
+const databaseUrl = process.env.BENCH_DATABASE_URL;
 const adapter = databaseUrl === undefined ? "pglite" : "postgres";
 const path = databaseUrl ?? "memory://bench";
 const db = await connect(path, adapter);
