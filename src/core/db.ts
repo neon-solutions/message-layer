@@ -184,7 +184,7 @@ const runOrgTransaction = <A, E>(
 
       return yield* fn(tx);
     }),
-  ).pipe(Effect.withSpan("db.org_tx"));
+  );
 
 /**
  * Lets one write per org past at a time. A write that waits for the org's row holds a connection,
@@ -272,7 +272,7 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
         snapshot: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
           runTransaction(db, READ_SNAPSHOT, fn),
         orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
-          inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)),
+          inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)).pipe(Effect.withSpan("db.org_tx")),
       };
     });
 
