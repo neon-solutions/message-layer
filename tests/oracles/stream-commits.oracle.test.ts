@@ -145,7 +145,7 @@ oracleProperty({
       name: "rejects a backup without an accepted chunk",
       law: LAW,
       history: { constructed: "rows: chunks arrive during a close" },
-      corrupt: corrupt(settledAt(1), settledWith({ backup: "[0.0.0][0.0.0]" })),
+      corrupt: corrupt(settledAt(1), settledWith({ backup: "closed: [0.0.0][0.0.0]" })),
     },
     {
       name: "rejects a denied commit that closes the stream",
