@@ -130,27 +130,32 @@ const readStreamWithLiveWait = async (
   query: ReturnType<typeof parseReadStreamQuery>,
   signal: AbortSignal,
 ) => {
-  const readUpTo = async (latest: DurableStreamRow) => ({
-    chunks: await readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit),
-    latest,
-  });
+  const readChunks = async () =>
+    readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit);
 
   if (!query.live) {
-    return readUpTo(row);
+    return { chunks: await readChunks(), latest: row };
   }
 
   const reload = async () => (await loadDurableStream(deps.ctx.db, row.id)) ?? row;
 
   return deps.waiters.listen(row.id, async (news) => {
-    const current = await readUpTo(await reload());
+    const chunks = await readChunks();
 
-    if (current.chunks.length > 0 || current.latest.status !== "open") {
-      return current;
+    if (chunks.length > 0) {
+      return { chunks, latest: row };
     }
 
-    await news(query.timeoutMs, signal);
+    const current = await reload();
 
-    return readUpTo(await reload());
+    if (current.status === "open") {
+      await news(query.timeoutMs, signal);
+    }
+
+    // Status first: a stream that is closed gets no more chunks.
+    const latest = await reload();
+
+    return { chunks: await readChunks(), latest };
   });
 };
 
@@ -202,10 +207,9 @@ const handleTail = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respons
     return createSseTailResponse(c.req.raw.signal, async (emit, signal) => {
       emit("ready", { durableStreamId: streamId, offset: startOffset });
       let offset = startOffset;
+      let isClosed = false;
 
       const sendNews = async (news: NextNews): Promise<boolean> => {
-        // A stream that is closed gets no more chunks, so its status is read before them.
-        const current = await loadDurableStream(deps.ctx.db, streamId);
         const chunks = await readDurableChunks(deps.ctx.db, streamId, offset, 200);
         const lastChunk = chunks.at(-1);
 
@@ -223,13 +227,20 @@ const handleTail = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respons
           return false;
         }
 
-        if (current === null || current.status !== "open") {
+        if (isClosed) {
           emit("eof", { durableStreamId: streamId, offset });
 
           return true;
         }
 
-        await news(deps.longPollTimeoutMs, signal);
+        const current = await loadDurableStream(deps.ctx.db, streamId);
+
+        // The last chunk can arrive just before the close, so a closed stream is read once more.
+        isClosed = current?.status !== "open";
+
+        if (!isClosed) {
+          await news(deps.longPollTimeoutMs, signal);
+        }
 
         return false;
       };
