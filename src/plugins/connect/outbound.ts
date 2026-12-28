@@ -232,7 +232,7 @@ const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promi
   }
 };
 
-/** Null when the message was redacted, which can happen until the moment it is sent. */
+/** Null when the message or its parent was redacted, which can happen until the moment it is sent. */
 const attemptDelivery = async (
   deps: ConnectDeps,
   link: Link,
@@ -243,7 +243,11 @@ const attemptDelivery = async (
 
   await assertMaySend(deps, link, options.lease);
 
-  return (await isRedacted(deps, message.record.id)) ? null : postDelivery(link, delivery, options);
+  const { streamId } = message.stream;
+
+  return (await isRedacted(deps, { streamId, id: message.record.id }))
+    ? null
+    : postDelivery(link, delivery, options);
 };
 
 const sendMessage = async (

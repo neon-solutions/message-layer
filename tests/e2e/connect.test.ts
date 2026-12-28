@@ -735,6 +735,32 @@ describe("overlapping work", () => {
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0 }]);
   });
 
+  test("a reply waiting while its parent is redacted is not sent", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    const { messageId: topic } = await say(acme, "topic");
+    const thread = await acme.service.createThread(acme.admin, acme.channelId, topic);
+    await acme.service.appendMessage(acme.admin, {
+      streamId: thread,
+      streamType: "thread",
+      parts: [{ type: "text", payload: { text: "reply" } }],
+      idempotencyKey: "reply",
+    });
+    let deliveries = 0;
+    await serve(globex, async (request) => {
+      deliveries += 1;
+      await acme.service.redactMessage(
+        { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
+        topic,
+      );
+      return globexConnect.fetch(request);
+    });
+    await connect.flush();
+    expect(deliveries).toBe(1);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+  });
+
   test("a message redacted while its attachment is being refused is not sent again", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);

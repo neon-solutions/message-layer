@@ -208,10 +208,17 @@ export const remoteIdsByActor = async (
   );
 };
 
-export const isRedacted = async (deps: ConnectDeps, messageId: string): Promise<boolean> => {
-  const { rows } = await deps.db.query("SELECT id FROM messages WHERE id=? AND redacted=1", [
-    messageId,
-  ]);
+/** True if the message or, in a thread, its parent was redacted. */
+export const isRedacted = async (
+  deps: ConnectDeps,
+  message: { readonly streamId: string; readonly id: string },
+): Promise<boolean> => {
+  const { rows } = await deps.db.query(
+    `SELECT id FROM messages
+      WHERE redacted = 1
+        AND (id = ? OR id = (SELECT parent_message_id FROM threads WHERE id = ?))`,
+    [message.id, message.streamId],
+  );
 
   return rows.length > 0;
 };
