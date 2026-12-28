@@ -10,7 +10,7 @@ import type { PrivacyApi } from "./privacy.js";
 import { EventTypeSchema, MessagePartTypeSchema } from "./schemas.js";
 import type { Principal, StreamType } from "./schemas.js";
 import type { CursorRecord, DomainEvent, MessageRecord } from "./types.js";
-import { parseJsonRecord } from "./utils.js";
+import { parseJsonRecord, requireStorableInteger } from "./utils.js";
 
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 500;
@@ -72,7 +72,7 @@ export const listMessagesOp = (deps: MessageDeps) =>
 
     yield* deps.privacy.assertStreamReadable(principal, streamId, streamType);
 
-    const afterSeq = options.afterSeq ?? 0;
+    const afterSeq = yield* requireStorableInteger("afterSeq", options.afterSeq ?? 0);
     const limit = Math.min(Math.max(options.limit ?? DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
 
     const rows = yield* deps.db.queryRows(
@@ -124,7 +124,7 @@ export const subscribeOp = (deps: MessageDeps) =>
       readonly limit?: number;
     } = {},
   ) {
-    const fromSeq = options.fromSeq ?? 0;
+    const fromSeq = yield* requireStorableInteger("fromSeq", options.fromSeq ?? 0);
     const limit = Math.min(Math.max(options.limit ?? 200, 1), MAX_LIST_LIMIT * 2);
 
     // One snapshot, or the events could be newer than the access check.
@@ -176,6 +176,9 @@ export const updateCursorOp = (deps: MessageDeps) =>
     if (!Number.isFinite(lastAckSeq) || lastAckSeq < 0) {
       return yield* ValidationFailedError.make({ message: "lastAckSeq must be >= 0" });
     }
+
+    yield* requireStorableInteger("lastSeenSeq", lastSeenSeq);
+    yield* requireStorableInteger("lastAckSeq", lastAckSeq);
 
     const cursorId = yield* deps.clockId.nextId;
 

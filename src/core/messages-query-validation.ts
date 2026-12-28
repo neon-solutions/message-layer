@@ -2,6 +2,7 @@ import { Effect, Schema } from "effect";
 import { ValidationFailedError } from "./errors.js";
 import {
   formatSchemaError,
+  MAX_INTEGER,
   MessagePartTypeSchema,
   MessageQueryScopeSchema,
   PositiveIntSchema,
@@ -30,7 +31,7 @@ const MAX_STREAM_IDS = 100;
 const QueryCursorPayloadSchema = Schema.Struct({
   createdAt: Schema.NonEmptyString,
   streamId: Schema.NonEmptyString,
-  streamSeq: PositiveIntSchema,
+  streamSeq: PositiveIntSchema.check(Schema.isLessThanOrEqualTo(MAX_INTEGER)),
   order: QueryMessagesOrderSchema,
 });
 

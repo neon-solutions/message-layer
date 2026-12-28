@@ -14,7 +14,7 @@ import {
 import type { PrivacyApi } from "./privacy.js";
 import type { JsonObject, Principal } from "./schemas.js";
 import type { DomainEvent, EffectiveGrantRecord } from "./types.js";
-import { normalizeGrantLimits, parseJsonRecord, stableJson } from "./utils.js";
+import { normalizeGrantLimits, parseJsonRecord, requireStorableInteger, stableJson } from "./utils.js";
 
 const IdRowSchema = Schema.Struct({ id: Schema.String });
 const OrgIdRowSchema = Schema.Struct({ org_id: Schema.String });
@@ -82,6 +82,10 @@ export type CreateGrantInput = {
 
 export const insertGrantInTxOp = (emitter: EventEmitterApi) =>
   Effect.fn("grants.insert_in_tx")(function* (tx: SqlTransaction, params: InsertGrantTxInput) {
+    if (params.maxUses !== null) {
+      yield* requireStorableInteger("maxUses", params.maxUses);
+    }
+
     yield* tx.query(
       "INSERT INTO grants(id,org_id,actor_id,resource_type,resource_id,capability,expires_at,constraints_json,max_uses,uses_count,active,created_by_actor_id,created_at) VALUES (?,?,?,?,?,?,?,?,?,0,1,?,?)",
       [

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { Effect, Predicate, Result, Schema } from "effect";
 import { ValidationFailedError } from "./errors.js";
-import { JsonRecordSchema } from "./schemas.js";
+import { JsonRecordSchema, MAX_INTEGER } from "./schemas.js";
 import type { JsonObject, JsonValue } from "./schemas.js";
 
 export type SerializableValue =
@@ -59,6 +59,17 @@ export const computeAuditEventHash = (params: {
   readonly createdAt: string;
 }): string =>
   sha256Hex(`${params.prevHash}|${params.eventType}|${params.payloadJson}|${params.createdAt}`);
+
+/** Checks a number that a caller sends for an integer column, which would refuse it with an error. */
+export const requireStorableInteger = (
+  name: string,
+  value: number,
+): Effect.Effect<number, ValidationFailedError> =>
+  Number.isInteger(value) && value >= -MAX_INTEGER - 1 && value <= MAX_INTEGER
+    ? Effect.succeed(value)
+    : Effect.fail(
+        ValidationFailedError.make({ message: `${name} must be an integer up to ${MAX_INTEGER}` }),
+      );
 
 export const normalizeGrantLimits = (params: {
   readonly expiresAt: string | null;

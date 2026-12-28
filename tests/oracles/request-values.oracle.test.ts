@@ -1,0 +1,569 @@
+/**
+ * This oracle owns what the API makes of a value that Postgres can't store: a text with the
+ * character U+0000, or a number beyond its 32-bit integers.
+ *
+ * ```ts
+ * POST /v1/channels { name: "general" }                         // 200
+ * POST /v1/channels { name: "gen\u0000eral" }                   // 400
+ * GET  /v1/streams/:streamId/messages?afterSeq=2147483648       // 400
+ * ```
+ *
+ * Both are valid JSON and valid query strings, so they pass every schema and fail in the database.
+ * A `500` for them tells a client to try again, and it will get the same answer for ever.
+ *
+ * The law: the API accepts a request or answers `400 VALIDATION`, and a refused request leaves the database as it
+ * was. What is stored as JSON, such as the payload of a text part, takes both. Each history sends a few requests that are fine but for one field. Not here: values that
+ * the schemas refuse by themselves, ids that don't exist, and the routes of plugins.
+ */
+import type { Observation, Verdict } from "@tanstack/oracles";
+import { differs, oracleProperty, pass } from "@tanstack/oracles";
+import type { Arbitrary } from "fast-check";
+import { array, constantFrom, oneof, record } from "fast-check";
+import { afterAll } from "vitest";
+import { defaultServerConfig } from "../../src/config.js";
+import type { SqlDatabase } from "../../src/db.js";
+import type { RunningServer } from "../../src/server-runtime.js";
+import { startServer } from "../../src/server-runtime.js";
+import type { Principal } from "../../src/types.js";
+
+const LAW = "ml-request-values";
+
+type World = {
+  readonly orgId: string;
+  readonly actorId: string;
+  /** A new one every time, so that no request depends on the one before it. */
+  readonly channel: () => Promise<string>;
+  readonly message: (streamId: string) => Promise<string>;
+  readonly grant: () => Promise<string>;
+  readonly permissionRequest: () => Promise<string>;
+};
+
+type Call = {
+  readonly method: "GET" | "POST" | "DELETE";
+  readonly path: string;
+  readonly body?: object;
+};
+
+/** Gives the value of a field: the ordinary one, or the bad one if it is this field's turn. */
+type Fill = (field: string, ordinary: string | number) => string | number;
+
+/** The same, encoded for a URL. */
+type FillPath = (field: string, ordinary: string | number) => string;
+
+type FieldKind = "text" | "json" | "number";
+
+type Request = {
+  readonly fields: Readonly<Record<string, FieldKind>>;
+  readonly isRead?: true;
+  readonly send: (world: World, fill: Fill, inPath: FillPath) => Promise<Call>;
+};
+
+const append = async (world: World, part: object, fill: Fill): Promise<Call> => ({
+  method: "POST",
+  path: "/v1/messages",
+  body: {
+    streamId: fill("streamId", await world.channel()),
+    streamType: "channel",
+    idempotencyKey: fill("idempotencyKey", "once"),
+    parts: [part],
+  },
+});
+
+const REQUESTS: Readonly<Record<string, Request>> = {
+  "create an org": {
+    fields: { name: "text" },
+    send: async (_, fill) => ({
+      method: "POST",
+      path: "/v1/orgs",
+      body: { name: fill("name", "Acme") },
+    }),
+  },
+  "create an actor": {
+    fields: { orgId: "text", displayName: "text" },
+    send: async ({ orgId }, fill) => ({
+      method: "POST",
+      path: "/v1/actors",
+      body: {
+        orgId: fill("orgId", orgId),
+        actorType: "agent",
+        displayName: fill("displayName", "Bot"),
+      },
+    }),
+  },
+  "create a channel": {
+    fields: { name: "text" },
+    send: async (_, fill) => ({
+      method: "POST",
+      path: "/v1/channels",
+      body: { name: fill("name", "general") },
+    }),
+  },
+  "start a thread": {
+    fields: { channelId: "text", parentMessageId: "text" },
+    send: async (world, fill) => {
+      const channelId = await world.channel();
+
+      return {
+        method: "POST",
+        path: "/v1/threads",
+        body: {
+          channelId: fill("channelId", channelId),
+          parentMessageId: fill("parentMessageId", await world.message(channelId)),
+        },
+      };
+    },
+  },
+  "post a text": {
+    fields: { streamId: "text", idempotencyKey: "text", text: "json" },
+    send: async (world, fill) =>
+      append(world, { type: "text", payload: { text: fill("text", "hi") } }, fill),
+  },
+  "post a mention": {
+    fields: { actorId: "text", label: "json" },
+    send: async (world, fill) =>
+      append(
+        world,
+        {
+          type: "mention",
+          payload: { actorId: fill("actorId", world.actorId), label: fill("label", "Ada") },
+        },
+        fill,
+      ),
+  },
+  "post a command": {
+    fields: { command: "text", args: "json" },
+    send: async (world, fill) =>
+      append(
+        world,
+        {
+          type: "command",
+          payload: { command: fill("command", "deploy"), args: { to: fill("args", "production") } },
+        },
+        fill,
+      ),
+  },
+  "register a command": {
+    fields: { name: "text", description: "text", argsSchema: "json", channelId: "text" },
+    send: async (world, fill) => ({
+      method: "POST",
+      path: "/v1/commands",
+      body: {
+        name: fill("name", "deploy"),
+        description: fill("description", "Deploys the app"),
+        argsSchema: { title: fill("argsSchema", "Deploy") },
+        channelId: fill("channelId", await world.channel()),
+      },
+    }),
+  },
+  "redact a message": {
+    fields: { messageId: "text", reason: "text" },
+    send: async (world, fill, inPath) => ({
+      method: "POST",
+      path: `/v1/messages/${inPath("messageId", await world.message(await world.channel()))}/redact`,
+      body: { reason: fill("reason", "a secret") },
+    }),
+  },
+  "move a cursor": {
+    fields: { streamId: "text", lastSeenSeq: "number", lastAckSeq: "number" },
+    send: async (world, fill) => ({
+      method: "POST",
+      path: "/v1/cursors",
+      body: {
+        streamId: fill("streamId", await world.channel()),
+        lastSeenSeq: fill("lastSeenSeq", 1),
+        lastAckSeq: fill("lastAckSeq", 1),
+      },
+    }),
+  },
+  "ask for a permission": {
+    fields: { action: "text", resourceType: "text", resourceId: "text", context: "json" },
+    send: async (_, fill) => ({
+      method: "POST",
+      path: "/v1/permission-requests",
+      body: {
+        action: fill("action", "tool:execute:deploy"),
+        resourceType: fill("resourceType", "org"),
+        resourceId: fill("resourceId", "acme"),
+        context: { why: fill("context", "a release") },
+      },
+    }),
+  },
+  "approve a permission": {
+    fields: { requestId: "text", notes: "text", maxUses: "number" },
+    send: async (world, fill, inPath) => ({
+      method: "POST",
+      path: `/v1/permission-requests/${inPath("requestId", await world.permissionRequest())}/resolve`,
+      body: { approve: true, notes: fill("notes", "go"), maxUses: fill("maxUses", 1) },
+    }),
+  },
+  "create a grant": {
+    fields: {
+      actorId: "text",
+      resourceType: "text",
+      resourceId: "text",
+      capability: "text",
+      constraints: "json",
+      maxUses: "number",
+    },
+    send: async ({ actorId }, fill) => ({
+      method: "POST",
+      path: "/v1/grants",
+      body: {
+        actorId: fill("actorId", actorId),
+        resourceType: fill("resourceType", "org"),
+        resourceId: fill("resourceId", "acme"),
+        capability: fill("capability", "tool:execute:deploy"),
+        constraints: { only: fill("constraints", "staging") },
+        maxUses: fill("maxUses", 1),
+      },
+    }),
+  },
+  "add a member": {
+    fields: { channelId: "text", actorId: "text", role: "text" },
+    send: async (world, fill, inPath) => ({
+      method: "POST",
+      path: `/v1/channels/${inPath("channelId", await world.channel())}/members`,
+      body: { actorId: fill("actorId", world.actorId), role: fill("role", "member") },
+    }),
+  },
+  "revoke every grant": {
+    fields: { actorId: "text", reason: "text" },
+    send: async (world, fill, inPath) => {
+      await world.grant();
+
+      return {
+        method: "POST",
+        path: `/v1/actors/${inPath("actorId", world.actorId)}/revoke-grants`,
+        body: { reason: fill("reason", "a leak") },
+      };
+    },
+  },
+  "revoke a grant": {
+    fields: { grantId: "text" },
+    send: async (world, _, inPath) => ({
+      method: "POST",
+      path: `/v1/grants/${inPath("grantId", await world.grant())}/revoke`,
+    }),
+  },
+  "register a client": {
+    fields: { endpoint: "text", metadata: "json" },
+    send: async (_, fill) => ({
+      method: "POST",
+      path: "/v1/clients",
+      body: { endpoint: fill("endpoint", "phone"), metadata: { os: fill("metadata", "ios") } },
+    }),
+  },
+  "upload an artifact": {
+    fields: { streamId: "text", filename: "text", contentType: "text" },
+    send: async (world, fill) => ({
+      method: "POST",
+      path: "/v1/artifacts",
+      body: {
+        streamId: fill("streamId", await world.channel()),
+        streamType: "channel",
+        filename: fill("filename", "report.txt"),
+        contentType: fill("contentType", "text/plain"),
+        contentBase64: "aGk=",
+      },
+    }),
+  },
+  "check a grant": {
+    fields: { actorId: "text", capability: "text" },
+    isRead: true,
+    send: async ({ actorId }, _, inPath) => ({
+      method: "GET",
+      path: `/v1/grants/check?actorId=${inPath("actorId", actorId)}&capability=${inPath("capability", "x")}`,
+    }),
+  },
+  "read a stream": {
+    fields: { streamId: "text", afterSeq: "number" },
+    isRead: true,
+    send: async (world, _, inPath) => ({
+      method: "GET",
+      path: `/v1/streams/${inPath("streamId", await world.channel())}/messages?afterSeq=${inPath("afterSeq", 0)}`,
+    }),
+  },
+  "follow a stream": {
+    fields: { streamId: "text", fromSeq: "number" },
+    isRead: true,
+    send: async (world, _, inPath) => ({
+      method: "GET",
+      path: `/v1/streams/${inPath("streamId", await world.channel())}/subscribe?fromSeq=${inPath("fromSeq", 0)}`,
+    }),
+  },
+  "go on with a search": {
+    fields: { streamId: "text", streamSeq: "number" },
+    isRead: true,
+    send: async (world, fill) => {
+      const cursor = {
+        createdAt: "2026-01-01T00:00:00.000Z",
+        streamId: fill("streamId", await world.channel()),
+        streamSeq: fill("streamSeq", 1),
+        order: "asc",
+      };
+
+      return {
+        method: "GET",
+        path: `/v1/messages?order=asc&cursor=${Buffer.from(JSON.stringify(cursor)).toString("base64url")}`,
+      };
+    },
+  },
+  "search messages": {
+    fields: { authorActorId: "text", commandName: "text" },
+    isRead: true,
+    send: async ({ actorId }, _, inPath) => ({
+      method: "GET",
+      path: `/v1/messages?authorActorId=${inPath("authorActorId", actorId)}&commandName=${inPath("commandName", "deploy")}`,
+    }),
+  },
+};
+
+const VALUES = ["ordinary", "U+0000", "largest", "too large"] as const;
+
+type Value = (typeof VALUES)[number];
+
+const VALUES_OF = {
+  text: ["ordinary", "U+0000"],
+  json: ["ordinary", "U+0000", "too large"],
+  number: ["ordinary", "largest", "too large"],
+} as const satisfies Record<FieldKind, readonly Value[]>;
+
+const spell = (value: Value, ordinary: string | number): string | number =>
+  ({
+    ordinary,
+    "U+0000": `${ordinary}\u0000`,
+    largest: 2_147_483_647,
+    "too large": 2_147_483_648,
+  })[value];
+
+const requestOf = (name: string): Request => {
+  const request = REQUESTS[name];
+
+  if (request === undefined) {
+    throw new TypeError(`no request ${name}`);
+  }
+
+  return request;
+};
+
+type Attempt = { readonly request: string; readonly field: string; readonly value: Value };
+type History = { readonly attempts: readonly Attempt[] };
+
+const attemptsWith = (matches: (kind: FieldKind, value: Value) => boolean): Attempt[] =>
+  Object.entries(REQUESTS).flatMap(([request, { fields }]) =>
+    Object.entries(fields).flatMap(([field, kind]) =>
+      VALUES_OF[kind]
+        .filter((value) => matches(kind, value))
+        .map((value) => ({ request, field, value })),
+    ),
+  );
+
+const everyAttempt = attemptsWith(() => true);
+
+const historyArb: Arbitrary<History> = record({
+  attempts: array(
+    oneof(
+      ...everyAttempt.map((attempt) =>
+        record({
+          request: constantFrom(attempt.request),
+          field: constantFrom(attempt.field),
+          value: constantFrom(attempt.value),
+        }),
+      ),
+    ),
+    { minLength: 1, maxLength: everyAttempt.length },
+  ),
+});
+
+type Answer = { readonly status: string; readonly hasChanged: boolean };
+
+const answersTo = ({ attempts }: History): Answer[] =>
+  attempts.map(({ request, field, value }) => {
+    const { fields, isRead } = requestOf(request);
+    const isStorable = fields[field] === "json" || (value !== "U+0000" && value !== "too large");
+
+    return isStorable
+      ? { status: "accepted", hasChanged: isRead !== true }
+      : { status: "400 VALIDATION", hasChanged: false };
+  });
+
+const reached = ({ attempts }: History): Set<string> =>
+  new Set(attempts.map(({ request, field, value }) => `${request}: ${field} is ${value}`));
+
+const LIST_TABLES = "SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public'";
+
+/** One text that is different after any change to any row. */
+const fingerprint = async (db: SqlDatabase): Promise<string> => {
+  const { rows } = await db.query(LIST_TABLES);
+
+  const hashes = rows.map(
+    ({ name }) =>
+      `(SELECT COALESCE(string_agg(md5(t::text), '' ORDER BY md5(t::text)), '') FROM ${name} t)`,
+  );
+
+  const answer = await db.query(`SELECT md5(concat_ws(',', ${hashes.join(", ")})) AS hash`);
+
+  return String(answer.rows[0]?.hash);
+};
+
+const startWorld = async () =>
+  startServer({
+    port: 0,
+    logger: () => {},
+    config: {
+      ...defaultServerConfig({}),
+      storage: { adapter: "pglite", path: "memory://request-values" },
+      artifacts: { kind: "memory" },
+      port: 0,
+      plugins: [],
+    },
+  });
+
+let running: Promise<RunningServer> | undefined;
+
+afterAll(async () => {
+  await (await running)?.close();
+});
+
+const drive = async (
+  { attempts }: History,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> => {
+  running ??= startWorld();
+
+  const { address, db, service } = await running;
+  const orgId = await service.createOrg("Values");
+
+  const caller: Principal = {
+    actorId: await service.createActor(orgId, "human", "caller"),
+    orgId,
+    scopes: [
+      "channel:create",
+      "thread:create",
+      "message:append",
+      "message:redact",
+      "command:invoke",
+      "command:register",
+      "grant:create",
+    ],
+    provider: "oracle",
+  };
+
+  const world: World = {
+    orgId,
+    actorId: caller.actorId,
+    channel: async () => service.createChannel(caller, "general", "public"),
+    message: async (streamId) => {
+      const appended = await service.appendMessage(caller, {
+        streamId,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text: "hi" } }],
+        idempotencyKey: "first",
+      });
+
+      if (!("messageId" in appended)) {
+        throw new TypeError("the append was refused");
+      }
+
+      return appended.messageId;
+    },
+    grant: async () => service.createGrant(caller, caller.actorId, "org", orgId, "x"),
+    permissionRequest: async () =>
+      service.createPermissionRequest(caller, "tool:execute:deploy", "org", orgId),
+  };
+
+  const answers: Answer[] = [];
+
+  for (const { request, field, value } of attempts) {
+    const fill = (name: string, ordinary: string | number) =>
+      name === field ? spell(value, ordinary) : ordinary;
+
+    const { method, path, body } = await requestOf(request).send(world, fill, (name, ordinary) =>
+      encodeURIComponent(fill(name, ordinary)),
+    );
+
+    const before = await fingerprint(db);
+
+    const response = await fetch(`${address}${path}`, {
+      method,
+      headers: { "x-principal": JSON.stringify(caller), "content-type": "application/json" },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+
+    const answer = await response.json();
+
+    answers.push({
+      status: response.ok ? "accepted" : `${response.status} ${answer.code}`,
+      hasChanged: (await fingerprint(db)) !== before,
+    });
+  }
+
+  observe("answers", answers);
+};
+
+const check = (_: History, trace: readonly Observation[], model: readonly Answer[]): Verdict =>
+  differs(
+    "answers",
+    LAW,
+    trace.find(({ checkpoint }) => checkpoint === "answers")?.value,
+    model,
+  ) ?? pass;
+
+const namesOf = (attempts: readonly Attempt[]): string[] => [...reached({ attempts })];
+
+const everyField = VALUES.map((value) => {
+  const attempts = attemptsWith((_, tried) => tried === value);
+
+  return {
+    name: `every field with a value that is ${value}`,
+    enters: namesOf(attempts),
+    build: (): History => ({ attempts }),
+  };
+});
+
+const replaceFirst =
+  (answer: Partial<Answer>) =>
+  (trace: readonly Observation[]): Observation[] =>
+    trace.map((observation) => ({
+      ...observation,
+      value: Array.isArray(observation.value)
+        ? observation.value.map((old, at) => (at === 0 ? { ...old, ...answer } : old))
+        : observation.value,
+    }));
+
+oracleProperty({
+  id: LAW,
+  law: {
+    statement:
+      "The API answers 400 VALIDATION to a value that Postgres can't store, and leaves the database as it was. It accepts both inside JSON, and numbers up to 2147483647.",
+    authority: "docs/spec/errors.md (status codes)",
+    limits: "Core routes over HTTP, with one bad field in each request.",
+  },
+  owns: ["src/core/db.ts", "src/core/utils.ts"],
+  histories: {
+    arbitrary: historyArb,
+    runs: 15,
+    fixedSeeds: [7, 2026],
+    states: everyField.flatMap((history) => history.enters),
+    constructed: everyField,
+    bases: 1,
+  },
+  model: answersTo,
+  reached,
+  driver: drive,
+  check,
+  calibrations: [
+    {
+      name: "rejects a 500 for a text with U+0000",
+      law: LAW,
+      history: { constructed: "every field with a value that is U+0000" },
+      corrupt: replaceFirst({ status: "500 ERROR" }),
+    },
+    {
+      name: "rejects a refused request that left something behind",
+      law: LAW,
+      history: { constructed: "every field with a value that is U+0000" },
+      corrupt: replaceFirst({ hasChanged: true }),
+    },
+  ],
+});

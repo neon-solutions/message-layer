@@ -108,6 +108,9 @@ export const EventTypeSchema = Schema.Literals(eventTypes);
 
 export type EventType = typeof EventTypeSchema.Type;
 
+/** The largest number that fits an INTEGER column of Postgres. */
+export const MAX_INTEGER = 2_147_483_647;
+
 export const PositiveIntSchema = Schema.Int.check(Schema.isGreaterThan(0));
 
 export const NonNegativeIntSchema = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));

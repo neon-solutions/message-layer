@@ -1,6 +1,6 @@
 import { Context, Effect, Exit, Layer, Predicate, Schema, Semaphore } from "effect";
 import type { AcquiredTxClient, DbClient, QueryResultRow, SqlDatabase, SqlValue } from "../db.js";
-import { DatabaseError, PermissionDeniedError } from "./errors.js";
+import { DatabaseError, PermissionDeniedError, ValidationFailedError } from "./errors.js";
 
 const toSanitizedDbCause = (cause: unknown): { readonly code?: string; readonly message: string } => {
   const message = cause instanceof Error ? cause.message : String(cause);
@@ -13,25 +13,36 @@ const toSanitizedDbCause = (cause: unknown): { readonly code?: string; readonly 
   return code === undefined ? { message } : { code, message };
 };
 
+const UNSTORABLE_TEXT = "text contains a character that can't be stored, such as U+0000";
+
+/**
+ * Postgres's codes for a character that the database's encoding or jsonb doesn't have. For UTF-8 that
+ * is U+0000. Such a text always came with the request.
+ */
+const UNSTORABLE_TEXT_CODES: ReadonlySet<string | undefined> = new Set(["22021", "22P05"]);
+
+/** A query fails with `ValidationFailedError` when one of its texts can't be stored. */
+type QueryError = DatabaseError | ValidationFailedError;
+
 export type SqlTransaction = {
   readonly query: (
     sql: string,
     params?: readonly SqlValue[],
-  ) => Effect.Effect<readonly QueryResultRow[], DatabaseError>;
+  ) => Effect.Effect<readonly QueryResultRow[], QueryError>;
   readonly queryOne: (
     sql: string,
     params?: readonly SqlValue[],
-  ) => Effect.Effect<QueryResultRow | null, DatabaseError>;
+  ) => Effect.Effect<QueryResultRow | null, QueryError>;
   readonly queryRows: <A, I>(
     sql: string,
     params: readonly SqlValue[],
     schema: Schema.Codec<A, I>,
-  ) => Effect.Effect<readonly A[], DatabaseError>;
+  ) => Effect.Effect<readonly A[], QueryError>;
   readonly queryRowOne: <A, I>(
     sql: string,
     params: readonly SqlValue[],
     schema: Schema.Codec<A, I>,
-  ) => Effect.Effect<A | null, DatabaseError>;
+  ) => Effect.Effect<A | null, QueryError>;
   readonly rawClient: DbClient;
 };
 
@@ -58,7 +69,7 @@ const makeQuery =
   (
     sql: string,
     params: readonly SqlValue[] = [],
-  ): Effect.Effect<readonly QueryResultRow[], DatabaseError> =>
+  ): Effect.Effect<readonly QueryResultRow[], QueryError> =>
     Effect.tryPromise({
       try: async () => {
         const res = await client.query(sql, [...params]);
@@ -68,11 +79,13 @@ const makeQuery =
       catch: (cause) => {
         const sanitized = toSanitizedDbCause(cause);
 
-        return DatabaseError.make({
-          operation: "db.query",
-          message: sanitized.message,
-          cause: sanitized,
-        });
+        return UNSTORABLE_TEXT_CODES.has(sanitized.code)
+          ? ValidationFailedError.make({ message: UNSTORABLE_TEXT, cause: sanitized })
+          : DatabaseError.make({
+              operation: "db.query",
+              message: sanitized.message,
+              cause: sanitized,
+            });
       },
     }).pipe(Effect.withSpan("db.query"));
 
@@ -82,7 +95,7 @@ const wrapDbClient = (client: DbClient): SqlTransaction => {
   const queryOne = (
     sql: string,
     params: readonly SqlValue[] = [],
-  ): Effect.Effect<QueryResultRow | null, DatabaseError> =>
+  ): Effect.Effect<QueryResultRow | null, QueryError> =>
     query(sql, params).pipe(
       Effect.map((rows) => rows.at(0) ?? null),
       Effect.withSpan("db.query_one"),
@@ -156,7 +169,7 @@ const runTransaction = <A, E>(
   db: SqlDatabase,
   begin: typeof READ_SNAPSHOT | typeof WRITE,
   fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
-): Effect.Effect<A, E | DatabaseError> =>
+): Effect.Effect<A, E | QueryError> =>
   Effect.acquireUseRelease(
     acquireConnection(db),
     (acquired) => {
@@ -177,7 +190,7 @@ const runOrgTransaction = <A, E>(
   db: SqlDatabase,
   orgId: string,
   fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
-): Effect.Effect<A, E | DatabaseError | PermissionDeniedError> =>
+): Effect.Effect<A, E | QueryError | PermissionDeniedError> =>
   runTransaction(db, WRITE, (tx) =>
     // NO KEY UPDATE conflicts with itself but not with the KEY SHARE lock that a foreign key to
     // the org takes, so plugin tables that reference organizations don't wait for core writes.
@@ -229,28 +242,28 @@ export type DatabaseApi = {
   readonly query: (
     sql: string,
     params?: readonly SqlValue[],
-  ) => Effect.Effect<readonly QueryResultRow[], DatabaseError>;
+  ) => Effect.Effect<readonly QueryResultRow[], QueryError>;
   readonly queryOne: (
     sql: string,
     params?: readonly SqlValue[],
-  ) => Effect.Effect<QueryResultRow | null, DatabaseError>;
+  ) => Effect.Effect<QueryResultRow | null, QueryError>;
   readonly queryRows: <A, I>(
     sql: string,
     params: readonly SqlValue[],
     schema: Schema.Codec<A, I>,
-  ) => Effect.Effect<readonly A[], DatabaseError>;
+  ) => Effect.Effect<readonly A[], QueryError>;
   readonly queryRowOne: <A, I>(
     sql: string,
     params: readonly SqlValue[],
     schema: Schema.Codec<A, I>,
-  ) => Effect.Effect<A | null, DatabaseError>;
+  ) => Effect.Effect<A | null, QueryError>;
   readonly tx: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
-  ) => Effect.Effect<A, E | DatabaseError>;
+  ) => Effect.Effect<A, E | QueryError>;
   /** Runs `fn` on one state of the database. It can only read, and doesn't take an org. */
   readonly snapshot: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
-  ) => Effect.Effect<A, E | DatabaseError>;
+  ) => Effect.Effect<A, E | QueryError>;
   /**
    * Runs `fn` while no other `orgTx` of the same org runs. Every event extends the org's audit
    * hash chain, so two writes of one org can never commit side by side. What `fn` reads through
@@ -259,7 +272,7 @@ export type DatabaseApi = {
   readonly orgTx: <A, E>(
     orgId: string,
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
-  ) => Effect.Effect<A, E | DatabaseError | PermissionDeniedError>;
+  ) => Effect.Effect<A, E | QueryError | PermissionDeniedError>;
 };
 
 export class DatabaseService extends Context.Service<DatabaseService, DatabaseApi>()(
