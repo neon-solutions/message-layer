@@ -362,7 +362,7 @@ Delivers domain events as outbound HTTP POST requests to registered subscriber U
 - Adds `PATCH /v1/webhooks/subscriptions/:id` — enable/disable
 
 #### `connect`
-Shares one channel with another message-layer instance. Each side keeps its own copy; messages, threads and attachments cross as signed HTTPS deliveries that are retried until the peer accepts them.
+Shares one channel with another message-layer instance. Each side keeps its own copy; messages, threads and attachments cross as signed HTTPS deliveries that are retried until the peer accepts or rejects them. Rejected messages are skipped and logged.
 
 ```typescript
 import { connectPlugin, generateConnectKeyPair } from "message-layer/plugins/connect";

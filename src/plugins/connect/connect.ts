@@ -1,3 +1,4 @@
+import { Predicate } from "effect";
 import type { DbClient } from "../../db.js";
 import { decodeSqlRows } from "../sql-decode.js";
 import { receiveDelivery } from "./inbound.js";
@@ -40,6 +41,11 @@ export type Connect = {
   /** Sends what is pending. Failures are logged, kept in `status()` and retried by the next flush. */
   readonly flush: () => Promise<void>;
   readonly status: () => Promise<readonly ConnectStatus[]>;
+  /**
+   * Stops sending for good. Call it before closing the database. A delivery in progress is cut off
+   * and sent again by the next start.
+   */
+  readonly stop: () => Promise<void>;
 };
 
 /** The id travels in a header and is recorded for good, so a bad one has to fail first. */
@@ -50,6 +56,10 @@ const assertId = ({ id }: ConnectConnection): void => {
 };
 
 const assertPeerUrl = ({ id, peer }: ConnectConnection): void => {
+  if (!URL.canParse(peer.url)) {
+    throw new Error(`connect: peer.url of "${id}" is not a URL`);
+  }
+
   const url = new URL(peer.url);
 
   if (url.protocol !== "https:" && !(url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname))) {
@@ -130,6 +140,8 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
   const publicKey = publicKeyOf(privateKey);
   const links = await openLinks(deps, options.connections);
 
+  const stopping = new AbortController();
+
   const flushOne = async (link: Link): Promise<void> => {
     try {
       await flushLink(deps, link, {
@@ -137,12 +149,25 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
         maxArtifactBytes,
         timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         logger,
+        signal: stopping.signal,
       });
     } catch (error) {
-      logger(`[connect] ${link.id}: ${String(error)}`);
+      if (stopping.signal.aborted) {
+        return;
+      }
+
+      // `fetch` only says "fetch failed". Its cause has the DNS, TLS or connection error code.
+      const code =
+        error instanceof Error && Predicate.hasProperty(error.cause, "code")
+          ? ` (${String(error.cause.code)})`
+          : "";
+
+      const reason = `${String(error)}${code}`;
+
+      logger(`[connect] ${link.id}: ${reason}`);
 
       try {
-        await recordError(deps, link.id, String(error));
+        await recordError(deps, link.id, reason);
       } catch (dbError) {
         logger(`[connect] ${link.id}: could not record the error: ${String(dbError)}`);
       }
@@ -151,6 +176,10 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
 
   // One queue per connection, so a busy one can't hold back the others.
   const flushes = [...links.values()].map((link) => coalesce(async () => flushOne(link)));
+
+  const flush = async (): Promise<void> => {
+    await Promise.all(flushes.map(async (flushLinkOnce) => flushLinkOnce()));
+  };
 
   return {
     publicKey,
@@ -167,8 +196,10 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
         return Response.json({ error: "delivery failed", code: "INTERNAL" }, { status: 500 });
       }
     },
-    flush: async () => {
-      await Promise.all(flushes.map(async (flush) => flush()));
+    flush,
+    stop: async () => {
+      stopping.abort();
+      await flush();
     },
     status: async () => {
       const { rows } = await db.query(

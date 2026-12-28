@@ -61,7 +61,7 @@ export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
     },
     dispose: async () => {
       clearInterval(timer);
-      await connect?.flush();
+      await connect?.stop();
     },
   };
 };

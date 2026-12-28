@@ -1,7 +1,7 @@
 import type { Server as HttpServer } from "node:http";
 import { Predicate, Result, Schema } from "effect";
 import type { ServerConfig } from "./config.js";
-import { formatSchemaError } from "./core/schemas.js";
+import { formatSchemaError, NonNegativeIntSchema, PositiveIntSchema } from "./core/schemas.js";
 import type { JsonObject } from "./core/schemas.js";
 import type { SqlDatabase } from "./db.js";
 import type { EventBus } from "./event-bus.js";
@@ -93,9 +93,9 @@ const ConnectPluginOptionsSchema = Schema.Struct({
   connections: Schema.Array(ConnectConnectionSchema),
   privateKey: Schema.optional(Schema.String),
   mountPath: Schema.optional(Schema.String),
-  retryIntervalMs: Schema.optional(Schema.Finite),
-  maxArtifactBytes: Schema.optional(Schema.Finite),
-  timeoutMs: Schema.optional(Schema.Finite),
+  retryIntervalMs: Schema.optional(PositiveIntSchema),
+  maxArtifactBytes: Schema.optional(NonNegativeIntSchema),
+  timeoutMs: Schema.optional(PositiveIntSchema),
 });
 
 const EventLoggerOptionsSchema = Schema.Struct({

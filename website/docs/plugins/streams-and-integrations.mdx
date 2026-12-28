@@ -82,7 +82,7 @@ Verify incoming signatures on the receiver with `verifyWebhookSignature` and `pa
 Import: `import { connectPlugin, generateConnectKeyPair } from "message-layer/plugins/connect"`
 Name: `"connect"`
 
-Shares one channel with another `message-layer` instance. Each side keeps its own copy and never gets access to the other's database, API or other channels. Every message is signed with the sender's Ed25519 key, delivered in order over HTTPS and retried until the peer accepts it.
+Shares one channel with another `message-layer` instance. Each side keeps its own copy and never gets access to the other's database, API or other channels. Every message is signed with the sender's Ed25519 key, delivered in order over HTTPS and retried until the peer accepts or rejects it. Rejected messages are skipped and logged. Messages from before the connection and redacted messages stay local.
 
 ```typescript
 connectPlugin({

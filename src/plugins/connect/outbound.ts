@@ -29,6 +29,8 @@ export type OutboundOptions = {
   readonly timeoutMs: number;
   readonly maxArtifactBytes: number;
   readonly logger: (message: string) => void;
+  /** Ends sending when aborted. */
+  readonly signal: AbortSignal;
 };
 
 type SendOptions = OutboundOptions & { readonly lease: Lease };
@@ -209,7 +211,7 @@ const postDelivery = async (
     },
     body,
     redirect: "error",
-    signal: AbortSignal.timeout(options.timeoutMs),
+    signal: AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)]),
   });
 
   const reply = await response.text();
@@ -321,12 +323,14 @@ const flushStream = async (
   }
 };
 
-/** Throws on the first temporary failure. Does nothing while another host is sending. */
+/** Throws on the first temporary failure or when stopped. Does nothing while another host is sending. */
 export const flushLink = async (
   deps: ConnectDeps,
   link: Link,
   options: OutboundOptions,
 ): Promise<void> => {
+  options.signal.throwIfAborted();
+
   const lease: Lease = { owner: randomUUID(), durationMs: 2 * options.timeoutMs + 30_000 };
 
   if (!(await acquireLease(deps, link.id, lease))) {

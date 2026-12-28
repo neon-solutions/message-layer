@@ -62,6 +62,7 @@ const connect = await createConnect({ db, service, privateKey, connections: [con
 connect.fetch(request); // answer deliveries on your /connect route
 connect.flush();        // send what is pending; call it after a post and from a cron job
 connect.status();       // pending and rejected messages and the last error per connection
+connect.stop();         // on shutdown, before the database closes
 ```
 
 `flush` never rejects. A failure is logged, shown in `status()` and retried by the next `flush`.
@@ -96,7 +97,7 @@ Remote text is untrusted input. An agent that acts on channel messages should ch
 ## Delivery
 
 - Order is kept per stream, and a parent message is always sent before its thread.
-- A cursor per stream records what the peer has accepted. A message is retried until the peer answers.
+- A cursor per stream records what the peer has accepted. A message is retried until the peer accepts it or answers that it never will.
 - Several hosts can run the same connection. One sends at a time, and it picks up messages the others stored.
 - Deliveries are idempotent on the sender's message id, so a retry never creates a second copy.
 - Messages that arrived through Connect are never sent on.

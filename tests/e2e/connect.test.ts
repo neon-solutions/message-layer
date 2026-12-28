@@ -395,7 +395,7 @@ describe("embedded host", () => {
     });
     await acmeConnect.flush();
     expect(await acmeConnect.status()).toMatchObject([
-      { id: CONNECTION_ID, pendingStreams: 1, rejectedMessages: 0, lastError: expect.stringContaining("fetch failed") },
+      { id: CONNECTION_ID, pendingStreams: 1, rejectedMessages: 0, lastError: expect.stringContaining("ECONNREFUSED") },
     ]);
 
     await serve(globex, globexConnect.fetch);
@@ -802,6 +802,31 @@ describe("overlapping work", () => {
     expect(order).toEqual(["topic", "reply", "later"]);
   });
 
+  test("closing the server doesn't wait for a peer that hangs, and the next start delivers", async () => {
+    const { acme, globex } = await createPair();
+    await start(acme, globex);
+    const close = cleanups.pop()!;
+    const globexConnect = await embed(globex, acme);
+    let isHanging = true;
+    let deliveries = 0;
+    await serve(globex, async (request) => {
+      deliveries += 1;
+      return isHanging ? new Promise(() => undefined) : globexConnect.fetch(request);
+    });
+    await say(acme, "one");
+    await say(acme, "two");
+    await expect.poll(() => deliveries).toBe(1);
+    const startedAt = Date.now();
+    await close();
+    expect(Date.now() - startedAt).toBeLessThan(5000);
+    expect(deliveries).toBe(1);
+    isHanging = false;
+    const next = await embed(acme, globex);
+    await next.flush();
+    expect(texts(await read(globex))).toEqual(["one", "two"]);
+    expect(await next.status()).toMatchObject([{ pendingStreams: 0, lastError: null }]);
+  });
+
   test("a failed release doesn't hide why sending failed", async () => {
     const { acme, globex } = await createPair();
     const logs: string[] = [];
@@ -1080,6 +1105,9 @@ describe("configuration", () => {
     await expect(
       create([{ ...good, peer: { ...good.peer, url: "http://globex.example/connect" } }]),
     ).rejects.toThrow("must use https");
+    await expect(create([{ ...good, peer: { ...good.peer, url: "globex" } }])).rejects.toThrow(
+      'peer.url of "acme-globex" is not a URL',
+    );
     await expect(create([{ ...good, peer: { ...good.peer, publicKey: "x" } }])).rejects.toThrow(
       'peer.publicKey of "acme-globex"',
     );
