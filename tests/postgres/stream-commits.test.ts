@@ -1,8 +1,9 @@
 import { setTimeout } from "node:timers/promises";
 import { assert, asyncProperty } from "fast-check";
 import type { Observation } from "@tanstack/oracles";
+import { Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { createPostgresDatabase } from "../../src/db.js";
+import { createPostgresDatabase, createPostgresDatabaseFromPool } from "../../src/db.js";
 import type { SqlDatabase } from "../../src/db.js";
 import { InMemoryStorageAdapter } from "../../src/storage.js";
 import {
@@ -181,5 +182,55 @@ test.each(["rows", "objects"] as const)("requests at once never write one backup
     expect(storage.overlaps).toBe(0);
   } finally {
     await counted.close();
+  }
+});
+
+test("a commit can't overtake a close that has refused a chunk already", async () => {
+  const pool = new Pool({ connectionString: url, max: 1 });
+  const busyDb = createPostgresDatabaseFromPool(pool, { closePool: true });
+  const busy = await openServers(busyDb, servers.storage);
+  let isBusy = true;
+
+  // Every statement of the close, and each step between its transactions, waits its turn.
+  const keepBusy = async (): Promise<void> => {
+    while (isBusy) {
+      await busyDb.query("SELECT pg_sleep(0.05)");
+    }
+  };
+
+  try {
+    const { owner } = await createWriters(servers.service);
+    const [call] = servers.calls;
+    const channel = await servers.service.createChannel(owner, "output", "public");
+    const target = { targetStreamId: channel, targetStreamType: "channel" };
+    const created = await call(owner, "POST", MOUNTS.rows, target);
+    const streamId = requireString(created, "durableStreamId");
+    const path = `${MOUNTS.rows}/${streamId}`;
+    const append = async () => call(owner, "POST", `${path}/chunks`, { chunks: [{ text: "a" }] });
+
+    await append();
+
+    const occupied = keepBusy();
+    const closing = busy.calls[0](owner, "POST", `${path}/close`, {});
+
+    while ((await append()).status !== 400) {
+      await setTimeout(1);
+    }
+
+    const committed = await call(owner, "POST", `${path}/commit`, {});
+    const closed = await closing;
+
+    isBusy = false;
+    await occupied;
+
+    const backup = await servers.storage.get(requireString(closed, "backupKey"));
+
+    expect(committed.body.status).toBe("committed");
+    expect(closed).toMatchObject({ status: 200, body: { status: "closed" } });
+    expect(JSON.parse(String(backup?.content))).toMatchObject({ stream: { status: "closed" } });
+  } finally {
+    isBusy = false;
+    await busy.close();
+    await busyDb.close?.();
   }
 });

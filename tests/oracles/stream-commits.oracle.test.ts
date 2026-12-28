@@ -94,10 +94,10 @@ oracleProperty({
   owns: [
     "src/core/messages.ts#appendMessageFromOp",
     "src/plugins/durable-streams/store.ts#appendDurableChunksTx",
-    "src/plugins/durable-streams/store.ts#closeDurableStreamTx",
+    "src/plugins/durable-streams/store.ts#closeDurableStream",
     "src/plugins/durable-streams/store.ts#commitDurableStream",
     "src/plugins/durable-streams-storage/store.ts#appendDssChunksTx",
-    "src/plugins/durable-streams-storage/store.ts#closeDssStreamTx",
+    "src/plugins/durable-streams-storage/store.ts#closeDssStream",
     "src/plugins/durable-streams-storage/store.ts#commitDssStream",
   ],
   histories: {

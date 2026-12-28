@@ -19,9 +19,9 @@ import {
   appendDurableChunksTx,
   assertDurableReadAccess,
   assertDurableWriteAccess,
-  closeDurableStreamTx,
+  backUpCommitted,
+  closeDurableStream,
   commitDurableStream,
-  ensureDurableBackup,
   loadDurableStream,
   readDurableChunks,
 } from "./store.js";
@@ -238,18 +238,18 @@ const handleClose = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respon
     await assertDurableWriteAccess(principal, row, deps.ctx);
     decodeOptionalBody(CloseBodySchema, await c.req.text());
 
-    const closed = await closeDurableStreamTx(deps.ctx, streamId);
+    try {
+      const closed = await closeDurableStream(deps.ctx, streamId);
 
-    deps.waiters.notify(streamId);
-
-    const backedUp = await ensureDurableBackup(closed, deps.ctx);
-
-    return c.json({
-      durableStreamId: streamId,
-      status: backedUp.status,
-      backupKey: backedUp.backup_key,
-      offset: backedUp.latest_offset,
-    });
+      return c.json({
+        durableStreamId: streamId,
+        status: closed.status,
+        backupKey: closed.backup_key,
+        offset: closed.latest_offset,
+      });
+    } finally {
+      deps.waiters.notify(streamId);
+    }
   });
 
 const handleCommit = async (c: HttpRouteContext, deps: RouteDeps): Promise<Response> =>
@@ -270,7 +270,7 @@ const handleCommit = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respo
     }
 
     const message = await commitDurableStream(deps.ctx, principal, {
-      streamId,
+      row,
       target: { streamId: row.target_stream_id, streamType: row.target_stream_type },
       idempotencyKey:
         body.idempotencyKey ?? `durable-stream-commit-${streamId}-${principal.actorId}`,
@@ -284,7 +284,7 @@ const handleCommit = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respo
       return c.json({ error: "stream not found", code: "NOT_FOUND" }, 404);
     }
 
-    const { backup_key: backupKey } = await ensureDurableBackup(committed, deps.ctx);
+    const { backup_key: backupKey } = await backUpCommitted(deps.ctx, committed);
 
     return c.json({
       durableStreamId: streamId,

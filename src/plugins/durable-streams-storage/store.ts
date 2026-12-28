@@ -206,75 +206,93 @@ export const appendDssChunksTx = async (
   });
 };
 
-/** Closes an open stream. One that is closed or committed already stays as it is. */
-export const closeDssStreamTx = async (
-  ctx: PluginRuntimeContext,
-  streamId: string,
-): Promise<DssStreamRow> =>
-  ctx.db.tx(async (tx) => {
-    const locked = await lockDssStream(tx, streamId);
-
-    if (locked.status !== "open") {
-      return locked;
-    }
-
-    const now = new Date().toISOString();
-
-    await tx.query("UPDATE dss_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?", [
-      now,
-      now,
-      streamId,
-    ]);
-
-    return { ...locked, status: "closed", updated_at: now, closed_at: now };
-  });
-
 const decodeManifest = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ closedAt: NullableString })),
 );
 
 /**
- * Stores the manifest of a closed stream, unless this close has one. The stream gets no more chunks,
- * so the next close can still do it when the storage fails. Holds the stream's lock, because two
- * closes that write the same file at once can garble it.
+ * False for the manifest of an earlier close that didn't last, which can miss chunks, and for one
+ * that a crash left half written, which can't be read.
  */
-export const ensureDssManifest = async (
+const hasManifest = async (storage: StorageAdapter, closed: DssStreamRow): Promise<boolean> => {
+  const stored = await storage.get(dssManifestKey(closed.org_id, closed.id)).catch(() => null);
+
+  return Option.exists(
+    decodeManifest(stored?.content.toString("utf8")),
+    ({ closedAt }) => closedAt === closed.closed_at,
+  );
+};
+
+const storeManifest = async (
+  storage: StorageAdapter,
   closed: DssStreamRow,
   principal: Principal,
+): Promise<void> => {
+  const manifest = {
+    streamId: closed.id,
+    orgId: closed.org_id,
+    actorId: principal.actorId,
+    contentType: closed.content_type,
+    chunkCount: closed.chunk_count,
+    byteCount: closed.byte_count,
+    targetStreamId: closed.target_stream_id,
+    targetStreamType: closed.target_stream_type,
+    metadata: safeJsonObject(closed.metadata_json),
+    closedAt: closed.closed_at,
+  };
+
+  await storage.put(
+    dssManifestKey(closed.org_id, closed.id),
+    Buffer.from(JSON.stringify(manifest), "utf8"),
+    { contentType: "application/json" },
+  );
+};
+
+const markClosed = async (tx: DbClient, row: DssStreamRow): Promise<DssStreamRow> => {
+  const now = new Date().toISOString();
+
+  await tx.query("UPDATE dss_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?", [
+    now,
+    now,
+    row.id,
+  ]);
+
+  return { ...row, status: "closed", updated_at: now, closed_at: now };
+};
+
+/**
+ * Closes an open stream and stores its manifest. A stream whose manifest fails is closed anyway: it
+ * gets no more chunks, so the next close can store the same counts. The lock is held until then,
+ * because two requests that write one file at once can garble it.
+ */
+export const closeDssStream = async (
   ctx: PluginRuntimeContext,
-): Promise<void> =>
-  ctx.db.tx(async (tx) => {
-    await lockDssStream(tx, closed.id);
+  principal: Principal,
+  streamId: string,
+): Promise<DssStreamRow> => {
+  const { storage } = ctx.service;
 
-    const { storage } = ctx.service;
-    const key = dssManifestKey(closed.org_id, closed.id);
+  const { row, upload } = await ctx.db.tx(async (tx) => {
+    const locked = await lockDssStream(tx, streamId);
+    const closed = locked.status === "open" ? await markClosed(tx, locked) : locked;
 
-    // One that a crash left half written can't be read, and is replaced.
-    const stored = await storage.get(key).catch(() => null);
-    const manifest = decodeManifest(stored?.content.toString("utf8"));
+    const isStored =
+      closed.status === "committed" ||
+      (locked.status === "closed" && (await hasManifest(storage, closed)));
 
-    // An earlier close that failed can have left a manifest with fewer chunks.
-    if (Option.exists(manifest, ({ closedAt }) => closedAt === closed.closed_at)) {
-      return;
-    }
+    const [settled] = await Promise.allSettled([
+      isStored ? undefined : storeManifest(storage, closed, principal),
+    ]);
 
-    const content = {
-      streamId: closed.id,
-      orgId: closed.org_id,
-      actorId: principal.actorId,
-      contentType: closed.content_type,
-      chunkCount: closed.chunk_count,
-      byteCount: closed.byte_count,
-      targetStreamId: closed.target_stream_id,
-      targetStreamType: closed.target_stream_type,
-      metadata: safeJsonObject(closed.metadata_json),
-      closedAt: closed.closed_at,
-    };
-
-    await storage.put(key, Buffer.from(JSON.stringify(content), "utf8"), {
-      contentType: "application/json",
-    });
+    return { row: closed, upload: settled };
   });
+
+  if (upload.status === "rejected") {
+    throw upload.reason;
+  }
+
+  return row;
+};
 
 /**
  * Posts all chunks as one message and marks the stream committed, in one transaction. Answers

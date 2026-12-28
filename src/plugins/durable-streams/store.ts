@@ -230,11 +230,16 @@ export const appendDurableChunksTx = async (
     return nextOffset;
   });
 
-const backupDurableStream = async (
-  streamRow: DurableStreamRow,
+/** Stores the backup of a stream that gets no more chunks, unless it has one. */
+const backUp = async (
   tx: DbClient,
   storage: StorageAdapter,
-): Promise<string> => {
+  streamRow: DurableStreamRow,
+): Promise<DurableStreamRow> => {
+  if (streamRow.backup_key !== null) {
+    return streamRow;
+  }
+
   const chunks = await readAllDurableChunks(tx, streamRow.id);
 
   const backupPayload = {
@@ -264,30 +269,56 @@ const backupDurableStream = async (
     contentType: "application/json",
   });
 
-  return key;
+  await tx.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [key, streamRow.id]);
+
+  return { ...streamRow, backup_key: key };
 };
 
-/** Closes an open stream. One that is closed or committed already stays as it is. */
-export const closeDurableStreamTx = async (
+const markClosed = async (tx: DbClient, row: DurableStreamRow): Promise<DurableStreamRow> => {
+  const now = new Date().toISOString();
+
+  await tx.query(
+    "UPDATE durable_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?",
+    [now, now, row.id],
+  );
+
+  return { ...row, status: "closed", updated_at: now, closed_at: now };
+};
+
+/**
+ * Closes an open stream and stores its backup. A stream whose backup fails is closed anyway: it gets
+ * no more chunks, so the next close can store the same backup. The lock is held until then, because
+ * two requests that write one file at once can garble it.
+ */
+export const closeDurableStream = async (
   ctx: PluginRuntimeContext,
   streamId: string,
-): Promise<DurableStreamRow> =>
-  ctx.db.tx(async (tx) => {
+): Promise<DurableStreamRow> => {
+  const backup = await ctx.db.tx(async (tx) => {
     const locked = await lockDurableStream(tx, streamId);
+    const closed = locked.status === "open" ? await markClosed(tx, locked) : locked;
+    const [settled] = await Promise.allSettled([backUp(tx, ctx.service.storage, closed)]);
 
-    if (locked.status !== "open") {
-      return locked;
-    }
-
-    const now = new Date().toISOString();
-
-    await tx.query(
-      "UPDATE durable_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?",
-      [now, now, streamId],
-    );
-
-    return { ...locked, status: "closed", updated_at: now, closed_at: now };
+    return settled;
   });
+
+  if (backup.status === "rejected") {
+    throw backup.reason;
+  }
+
+  return backup.value;
+};
+
+/** The upload waits until the message is posted, so that it doesn't hold up the org. */
+export const backUpCommitted = async (
+  ctx: PluginRuntimeContext,
+  committed: DurableStreamRow,
+): Promise<DurableStreamRow> =>
+  committed.backup_key === null
+    ? ctx.db.tx(async (tx) =>
+        backUp(tx, ctx.service.storage, await lockDurableStream(tx, committed.id)),
+      )
+    : committed;
 
 /**
  * Posts all chunks as one message and marks the stream committed, in one transaction. Answers
@@ -297,20 +328,26 @@ export const commitDurableStream = async (
   ctx: PluginRuntimeContext,
   principal: Principal,
   input: {
-    readonly streamId: string;
+    readonly row: DurableStreamRow;
     readonly target: { readonly streamId: string; readonly streamType: StreamType };
     readonly idempotencyKey: string;
   },
-): Promise<AppendMessageSuccess | null> =>
-  appendMessageFrom(ctx, principal, {
+): Promise<AppendMessageSuccess | null> => {
+  const { id: streamId } = input.row;
+
+  if (input.row.committed_message_id !== null) {
+    return null;
+  }
+
+  return appendMessageFrom(ctx, principal, {
     compose: async (tx) => {
-      const locked = await lockDurableStream(tx, input.streamId);
+      const locked = await lockDurableStream(tx, streamId);
 
       if (locked.committed_message_id !== null) {
         return null;
       }
 
-      const chunks = await readAllDurableChunks(tx, input.streamId);
+      const chunks = await readAllDurableChunks(tx, streamId);
       const text = chunks.map((chunk) => chunk.chunk_text).join("");
 
       return {
@@ -324,33 +361,8 @@ export const commitDurableStream = async (
 
       await tx.query(
         "UPDATE durable_streams SET status='committed', committed_message_id=?, updated_at=?, closed_at=? WHERE id=?",
-        [messageId, now, now, input.streamId],
+        [messageId, now, now, streamId],
       );
     },
   });
-
-/**
- * Stores the backup of a closed or committed stream, unless it has one. The stream gets no more
- * chunks, so the next close or commit can still do it when the storage fails. Holds the stream's
- * lock, because a close and a commit that write the same file at once can garble it. Answers the
- * stream as it is by then: a commit can overtake a close that waits here.
- */
-export const ensureDurableBackup = async (
-  row: DurableStreamRow,
-  ctx: PluginRuntimeContext,
-): Promise<DurableStreamRow> =>
-  row.backup_key === null
-    ? ctx.db.tx(async (tx) => {
-        const locked = await lockDurableStream(tx, row.id);
-
-        if (locked.backup_key !== null) {
-          return locked;
-        }
-
-        const backupKey = await backupDurableStream(locked, tx, ctx.service.storage);
-
-        await tx.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [backupKey, row.id]);
-
-        return { ...locked, backup_key: backupKey };
-      })
-    : row;
+};

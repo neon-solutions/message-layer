@@ -20,9 +20,8 @@ import {
   appendDssChunksTx,
   assertDssReadAccess,
   assertDssWriteAccess,
-  closeDssStreamTx,
+  closeDssStream,
   commitDssStream,
-  ensureDssManifest,
   loadDssStream,
   readDssChunkRange,
 } from "./store.js";
@@ -251,19 +250,17 @@ const handleClose = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Res
     await assertDssWriteAccess(row, principal, deps.ctx);
     decodeOptionalBody(CloseBodySchema, await c.req.text());
 
-    const closed = await closeDssStreamTx(deps.ctx, streamId);
+    try {
+      const closed = await closeDssStream(deps.ctx, principal, streamId);
 
-    deps.waiters.notify(streamId);
-
-    if (closed.status === "closed") {
-      await ensureDssManifest(closed, principal, deps.ctx);
+      return c.json({
+        durableStreamId: streamId,
+        status: closed.status,
+        chunkCount: closed.chunk_count,
+      });
+    } finally {
+      deps.waiters.notify(streamId);
     }
-
-    return c.json({
-      durableStreamId: streamId,
-      status: closed.status,
-      chunkCount: closed.chunk_count,
-    });
   });
 
 const handleCommit = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Response> =>
