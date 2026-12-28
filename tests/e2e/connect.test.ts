@@ -584,7 +584,8 @@ describe("embedded host", () => {
 describe("delivery authentication", () => {
   test("refuses anything the configured peer did not sign for this instance", async () => {
     const { acme, globex } = await createPair();
-    const connect = await embed(globex, acme);
+    const logs: string[] = [];
+    const connect = await embed(globex, acme, { logger: (line) => logs.push(line) });
     const body = deliveryOf("r1", "hi");
     const stranger = generateConnectKeyPair();
     const now = Math.floor(Date.now() / 1000);
@@ -604,6 +605,10 @@ describe("delivery authentication", () => {
       const unsigned = new Request("http://x/connect", { method: "POST", headers });
       expect((await connect.fetch(unsigned)).status).toBe(401);
     }
+    expect(logs).toEqual([
+      expect.stringContaining("signature doesn't match peer.publicKey"),
+      expect.stringContaining('unknown connection id "other"'),
+    ]);
     expect(await read(globex)).toEqual([]);
     expect((await connect.fetch(signed(acme, globex, body))).status).toBe(200);
   });
@@ -849,17 +854,54 @@ describe("overlapping work", () => {
     expect(logs[1]).toContain("peer answered 503");
   });
 
-  test("a channel keeps its connection, so another peer never gets what was meant for the first", async () => {
+  test("a wrong id or channel can be corrected until something crosses", async () => {
     const { acme, globex } = await createPair();
-    await embed(acme, globex);
+    await migrateConnect(acme.db);
+    const open = async (id: string, channelId = acme.channelId) =>
+      createConnect({
+        db: acme.db,
+        service: acme.service,
+        privateKey: acme.keys.privateKey,
+        connections: [{ ...connectionTo(acme, globex), id, channelId }],
+        logger: () => undefined,
+      });
+    const apps = async (channelId: string) =>
+      (await acme.service.listChannelMembers(acme.admin, channelId)).length - 1;
+    const general = await acme.service.createChannel(acme.admin, "general");
+
+    const typo = await open("acme-and-globex", general);
+    await typo.flush();
+    await open("acme-and-globex");
+    expect([await apps(general), await apps(acme.channelId)]).toEqual([0, 1]);
+    const app = (await acme.service.listChannelMembers(acme.admin, acme.channelId)).find(
+      ({ actorId }) => actorId !== acme.admin.actorId,
+    )!;
+    await acme.service.removeChannelMember(acme.admin, acme.channelId, app.actorId);
+    const connect = await open(CONNECTION_ID);
+    expect(await apps(acme.channelId)).toBe(1);
+
+    await connect.fetch(signed(globex, acme, deliveryOf("r1", "hi")));
+    await expect(open("acme-initech")).rejects.toThrow(
+      `"acme-globex" already shares channel ${acme.channelId}`,
+    );
+    await expect(open(CONNECTION_ID, general)).rejects.toThrow("already shares channel");
+    await open(CONNECTION_ID);
+  });
+
+  test("a sent message ties the channel to its connection too", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, globexConnect.fetch);
+    await say(acme, "for globex");
+    await connect.flush();
     const replace = createConnect({
       db: acme.db,
       service: acme.service,
       privateKey: acme.keys.privateKey,
       connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
     });
-    await expect(replace).rejects.toThrow(`"acme-globex" already shares channel ${acme.channelId}`);
-    await embed(acme, globex);
+    await expect(replace).rejects.toThrow("already shares channel");
   });
 
   test("a reply finds its parent when both sides use the same id for different messages", async () => {
@@ -1178,20 +1220,21 @@ describe("overlapping work", () => {
 describe("configuration", () => {
   test("refuses connections it can't run safely", async () => {
     const { acme, globex } = await createPair();
-    await migrateConnect(acme.db);
     const good = connectionTo(acme, globex);
     const create = async (connections: ConnectConnection[], privateKey = acme.keys.privateKey) =>
       createConnect({ db: acme.db, service: acme.service, privateKey, connections });
 
+    await expect(create([good])).rejects.toThrow("run migrateConnect(db) first");
+    await migrateConnect(acme.db);
     await expect(create([good], "nope")).rejects.toThrow("privateKey is not a key");
     await expect(create([good], globex.keys.publicKey)).rejects.toThrow("privateKey is not a key");
     await expect(create([good, good])).rejects.toThrow("id acme-globex is used by more than one");
-    await expect(create([good, { ...good, id: "acme\u2013globex" }])).rejects.toThrow(
+    await expect(create([good, { ...good, id: "acme\u2013globex", channelId: "x" }])).rejects.toThrow(
       "can only contain letters",
     );
     expect((await acme.db.query("SELECT id FROM connect_connections")).rows).toEqual([]);
     await expect(create([{ ...good, channelId: "missing" }])).rejects.toThrow("not found");
-    await expect(create([good, { ...good, id: "two" }])).rejects.toThrow("already shares channel");
+    await expect(create([good, { ...good, id: "two" }])).rejects.toThrow("is used by more than one");
     await expect(
       create([{ ...good, peer: { ...good.peer, url: "http://globex.example/connect" } }]),
     ).rejects.toThrow("must use https");
@@ -1202,8 +1245,6 @@ describe("configuration", () => {
       'peer.publicKey of "acme-globex"',
     );
     await create([good]);
-    const other = await acme.service.createChannel(acme.admin, "other");
-    await expect(create([{ ...good, channelId: other }])).rejects.toThrow("already shares channel");
   });
 
   test("the plugin needs connections", async () => {

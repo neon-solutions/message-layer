@@ -34,7 +34,7 @@ export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
       const privateKey = options.privateKey ?? ctx.env.CONNECT_PRIVATE_KEY;
 
       if (privateKey === undefined) {
-        throw new Error("connect requires privateKey (or CONNECT_PRIVATE_KEY)");
+        throw new Error("connect: set privateKey or CONNECT_PRIVATE_KEY, from generateConnectKeyPair()");
       }
 
       const started = await createConnect({

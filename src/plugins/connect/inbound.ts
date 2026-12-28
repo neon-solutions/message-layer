@@ -32,6 +32,8 @@ export type InboundOptions = {
   readonly links: ReadonlyMap<string, Link>;
   readonly publicKey: string;
   readonly maxArtifactBytes: number;
+  /** Tells this instance's operator, since the peer only learns that it was refused. */
+  readonly onRefused: (connectionId: string | null, reason: string) => void;
 };
 
 /** The peer sent something this instance will never accept, so it must not retry. */
@@ -296,10 +298,13 @@ const authenticate = (
   request: Request,
   options: InboundOptions,
 ): { readonly link: Link; readonly digest: string } | null => {
-  const link = options.links.get(request.headers.get("x-connect-id") ?? "");
+  const id = request.headers.get("x-connect-id") ?? "";
+  const link = options.links.get(id);
   const digest = request.headers.get("x-connect-digest") ?? "";
 
   if (link === undefined) {
+    options.onRefused(null, `unknown connection id "${toLine(id, MAX_NAME_LENGTH)}"`);
+
     return null;
   }
 
@@ -314,7 +319,16 @@ const authenticate = (
     link.peerKey,
   );
 
-  return isValid ? { link, digest } : null;
+  if (!isValid) {
+    options.onRefused(
+      link.id,
+      `the signature doesn't match peer.publicKey and this instance's key, or a clock is wrong`,
+    );
+
+    return null;
+  }
+
+  return { link, digest };
 };
 
 const attachmentBytes = (delivery: Delivery): number =>

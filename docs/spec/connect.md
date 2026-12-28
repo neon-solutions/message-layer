@@ -14,7 +14,7 @@ import { generateConnectKeyPair } from "message-layer/plugins/connect";
 const { privateKey, publicKey } = generateConnectKeyPair();
 ```
 
-A connection names a local channel and the peer. Both sides use the same `id`, made of letters, digits and `. _ : -`.
+A connection names a local channel, which has to exist, and the peer. Both sides use the same `id`, made of letters, digits and `. _ : -`.
 
 ```ts
 {
@@ -31,7 +31,7 @@ A connection names a local channel and the peer. Both sides use the same `id`, m
 - `peer.name` is chosen locally and appears after every remote author's name, as in `Dana (globex)`.
 - `peer.url` must be HTTPS. HTTP is accepted for loopback hosts only.
 - At least one connection is required.
-- A channel and a connection `id` belong together for good. Startup refuses a second connection on a channel and a different channel for an `id`. To share with another peer, create a new channel.
+- A channel and a connection `id` belong together once a message was sent or received. Until then you can correct either and restart. After that, startup refuses a second connection on the channel and a different channel for the `id`. To share with another peer, create a new channel.
 - `peer.url` and `peer.publicKey` can change when the peer moves or replaces its key. Undelivered messages then go to the new address.
 
 ### Server plugin
@@ -43,6 +43,8 @@ plugins: [
 ]
 ```
 
+The channel has to exist before the plugin starts, so keep the database in persistent storage (`STORAGE_PATH`), create the channel and then add the plugin. Failed and rejected deliveries are in the server's log.
+
 A peer needs to reach only `mountPath`. The `/v1` API trusts its `x-principal` header, so a server that a peer can reach also needs an [authentication plugin](authentication.md#server-level-api-key-gating) or a proxy that exposes only `mountPath`.
 
 | Option | Type | Default | Description |
@@ -51,7 +53,7 @@ A peer needs to reach only `mountPath`. The `/v1` API trusts its `x-principal` h
 | `privateKey` | `string` | `process.env.CONNECT_PRIVATE_KEY` | This instance's private key. |
 | `mountPath` | `string` | `"/connect"` | Route that receives deliveries. |
 | `retryIntervalMs` | `number` | `30000` | How often undelivered messages are retried. A connection that keeps failing is retried less often, down to once every ten intervals. |
-| `maxArtifactBytes` | `number` | `4194304` | Attachment bytes sent per message. |
+| `maxArtifactBytes` | `number` | `4194304` | Attachment bytes sent and accepted per message. `0` shares text only. |
 | `timeoutMs` | `number` | `15000` | Timeout for one delivery. |
 
 ### Embedded and serverless hosts
@@ -67,11 +69,13 @@ const connect = await createConnect({ db, service, privateKey, connections: [con
 connect.fetch(request); // answer deliveries on your /connect route
 connect.flush();        // send what is pending; call it after a post and from a cron job
 connect.retry();        // the same, but waits longer after each failure; call it from a frequent timer
-connect.status();       // pending and rejected messages and the last error per connection
+connect.status();       // [{ id, pendingStreams, rejectedMessages, lastError, lastErrorAt }]
 connect.stop();         // on shutdown, before the database closes
 ```
 
-`flush` never rejects. A failure is logged, shown in `status()` and retried by the next `flush`.
+`createConnect` also takes `maxArtifactBytes`, `timeoutMs` and `retryIntervalMs` from the table above and a `logger`. Set `retryIntervalMs` to how often you call `retry`.
+
+`flush` never rejects. A failure is logged, shown in `status()` and retried by the next `flush`. `lastError` stays after the connection recovers; everything was delivered when `pendingStreams` is 0.
 
 Received attachments go to the service's storage adapter. `MessageLayer` keeps files in memory unless you pass one, so a serverless host needs durable storage such as `S3StorageAdapter`:
 

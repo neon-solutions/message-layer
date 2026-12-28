@@ -76,12 +76,11 @@ const assertPeerUrl = ({ id, peer }: ConnectConnection): void => {
   }
 };
 
-const assertUniqueIds = (connections: readonly ConnectConnection[]): void => {
-  const ids = connections.map((connection) => connection.id);
-  const repeated = ids.find((id, index) => ids.indexOf(id) !== index);
+const assertUnique = (values: readonly string[], label: string): void => {
+  const repeated = values.find((value, index) => values.indexOf(value) !== index);
 
   if (repeated !== undefined) {
-    throw new Error(`connect: id ${repeated} is used by more than one connection`);
+    throw new Error(`connect: ${label} ${repeated} is used by more than one connection`);
   }
 };
 
@@ -93,7 +92,14 @@ const openLinks = async (
     throw new Error("connect: add at least one connection");
   }
 
-  assertUniqueIds(connections);
+  assertUnique(
+    connections.map((connection) => connection.id),
+    "id",
+  );
+  assertUnique(
+    connections.map((connection) => connection.channelId),
+    "channel",
+  );
 
   const checked = connections.map((connection) => {
     assertId(connection);
@@ -109,6 +115,16 @@ const openLinks = async (
   );
 
   return new Map(links.map((link) => [link.id, link]));
+};
+
+const assertMigrated = async (db: DbClient): Promise<void> => {
+  const { rows } = await db.query(
+    "SELECT 1 WHERE to_regclass('connect_connections') IS NOT NULL",
+  );
+
+  if (rows.length === 0) {
+    throw new Error("connect: tables are missing; run migrateConnect(db) first");
+  }
 };
 
 /** Creates Connect's tables. Safe to run again. */
@@ -164,6 +180,18 @@ const readStatus = async (
   );
 };
 
+/** Logs once per connection, and once for unknown ids: anyone can send a delivery that is refused. */
+const createRefusalLog = (logger: (message: string) => void) => {
+  const logged = new Set<string | null>();
+
+  return (connectionId: string | null, reason: string): void => {
+    if (!logged.has(connectionId)) {
+      logged.add(connectionId);
+      logger(`[connect] refused a delivery: ${reason}`);
+    }
+  };
+};
+
 /** `retry` decides when its pass starts, since the pass before it may have failed. */
 const createQueue = (isDue: () => boolean, send: () => Promise<void>) => {
   let isForced = false;
@@ -213,7 +241,11 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
   const maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_MAX_ARTIFACT_BYTES;
   const privateKey = readPrivateKey(options.privateKey);
   const publicKey = publicKeyOf(privateKey);
+
+  await assertMigrated(db);
+
   const links = await openLinks(deps, options.connections);
+  const onRefused = createRefusalLog(logger);
 
   const backoff = createBackoff(options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS);
   const stopping = new AbortController();
@@ -276,6 +308,7 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
           links,
           publicKey,
           maxArtifactBytes,
+          onRefused,
         });
       } catch (error) {
         logger(`[connect] delivery failed: ${String(error)}`);

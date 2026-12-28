@@ -101,6 +101,13 @@ export const ConnectionRowSchema = Schema.Struct({
   visibility: VisibilitySchema,
 });
 
+export const UnusedConnectionRowSchema = Schema.Struct({
+  id: Schema.String,
+  org_id: Schema.String,
+  channel_id: Schema.String,
+  local_id: Schema.String,
+});
+
 export const LocalIdRowSchema = Schema.Struct({ local_id: Schema.String });
 
 export const ActorLinkRowSchema = Schema.Struct({
