@@ -867,7 +867,11 @@ describe("overlapping work", () => {
         logger: () => undefined,
       });
     const globexConnect = await embed(globex, acme);
-    await serve(globex, globexConnect.fetch);
+    let posts = 0;
+    await serve(globex, async (request) => {
+      posts += 1;
+      return globexConnect.fetch(request);
+    });
 
     const typo = await open("acme-and-globex");
     await say(acme, "waiting");
@@ -885,7 +889,9 @@ describe("overlapping work", () => {
     const second = await acme.service.createChannel(acme.admin, "second", "public");
     await open(id, second);
     await say({ ...acme, channelId: second }, "for someone else");
+    posts = 0;
     await typo.flush();
+    expect(posts).toBe(0);
     expect(await deliverLate()).toBe(403);
     expect(texts(await read(globex))).toEqual(["waiting"]);
     expect(await acme.service.listChannelMembers(acme.admin, acme.channelId)).toHaveLength(2);
