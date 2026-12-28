@@ -332,22 +332,25 @@ export const commitDurableStream = async (
 /**
  * Stores the backup of a closed or committed stream, unless it has one. The stream gets no more
  * chunks, so the next close or commit can still do it when the storage fails. Holds the stream's
- * lock, because a close and a commit that write the same file at once can garble it.
+ * lock, because a close and a commit that write the same file at once can garble it. Answers the
+ * stream as it is by then: a commit can overtake a close that waits here.
  */
 export const ensureDurableBackup = async (
-  streamId: string,
+  row: DurableStreamRow,
   ctx: PluginRuntimeContext,
-): Promise<string> =>
-  ctx.db.tx(async (tx) => {
-    const locked = await lockDurableStream(tx, streamId);
+): Promise<DurableStreamRow> =>
+  row.backup_key === null
+    ? ctx.db.tx(async (tx) => {
+        const locked = await lockDurableStream(tx, row.id);
 
-    if (locked.backup_key !== null) {
-      return locked.backup_key;
-    }
+        if (locked.backup_key !== null) {
+          return locked;
+        }
 
-    const backupKey = await backupDurableStream(locked, tx, ctx.service.storage);
+        const backupKey = await backupDurableStream(locked, tx, ctx.service.storage);
 
-    await tx.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [backupKey, streamId]);
+        await tx.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [backupKey, row.id]);
 
-    return backupKey;
-  });
+        return { ...locked, backup_key: backupKey };
+      })
+    : row;
