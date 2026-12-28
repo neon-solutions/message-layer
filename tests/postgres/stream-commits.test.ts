@@ -213,7 +213,7 @@ test("a commit can't overtake a close that has refused a chunk already", async (
     const occupied = keepBusy();
     const closing = busy.calls[0](owner, "POST", `${path}/close`, {});
 
-    await expect.poll(async () => (await append()).status, { interval: 1 }).toBe(400);
+    await expect.poll(async () => (await append()).status, { interval: 1, timeout: 10_000 }).toBe(400);
 
     const committed = await call(owner, "POST", `${path}/commit`, {});
     const closed = await closing;

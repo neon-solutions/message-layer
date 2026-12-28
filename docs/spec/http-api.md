@@ -756,8 +756,8 @@ storage adapter.
 **Response** `200` — `{ "durableStreamId": "...", "status": "closed", "backupKey": "...", "offset": N }`
 
 `status` is `committed` for a stream that was committed before. If the backup
-fails, the answer is `500` and the stream is closed. Close it again to store the
-backup.
+can't be uploaded, the answer is `500` and the stream is closed. Close it again
+to store the backup.
 
 ### `POST /v1/durable-streams/:streamId/commit`
 
@@ -769,9 +769,9 @@ A stream gets one message. A chunk that arrives during a commit is either in the
 message or refused with `400`, and every other commit answers with the same
 `committedMessageId`. Only the commit that posted the message has `streamSeq`.
 
-A commit that is refused leaves the stream as it was. If the backup fails after
-the message was posted, the answer is `500` and the stream is committed. Commit
-again to get the `committedMessageId` and store the backup.
+A commit that is refused leaves the stream as it was. If the backup can't
+be uploaded after the message was posted, the answer is `500` and the stream is
+committed. Commit again to get the `committedMessageId` and store the backup.
 
 **Request**
 | Field          | Type   | Required | Description |
