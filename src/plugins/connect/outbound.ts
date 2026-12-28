@@ -1,0 +1,274 @@
+import type { KeyObject } from "node:crypto";
+import { Predicate } from "effect";
+import type { JsonObject } from "../../core/schemas.js";
+import { NotFoundError, PermissionError } from "../../types.js";
+import type { MessageRecord } from "../../types.js";
+import { decodeSqlRows } from "../sql-decode.js";
+import { ActorRowSchema } from "./schemas.js";
+import type { Delivery, WirePart } from "./schemas.js";
+import { mapInOrder } from "./sequence.js";
+import { digestOf, signDelivery } from "./signing.js";
+import { advanceCursor, pendingStreams, rejectMessage, remoteIdsByActor } from "./store.js";
+import type { ConnectDeps, Link, PendingStream } from "./store.js";
+
+const PAGE_SIZE = 50;
+
+export type OutboundOptions = {
+  readonly privateKey: KeyObject;
+  readonly timeoutMs: number;
+  readonly maxArtifactBytes: number;
+};
+
+type Author = Delivery["message"]["author"];
+
+type OutgoingMessage = {
+  readonly record: MessageRecord;
+  readonly stream: PendingStream;
+  readonly author: Author;
+  readonly remoteActors: ReadonlyMap<string, string>;
+};
+
+const textPart = (text: string): WirePart => ({ type: "text", text });
+
+const textOf = (payload: JsonObject, key: string): string => {
+  const value = payload[key];
+
+  return Predicate.isString(value) ? value : "";
+};
+
+const loadActors = async (
+  deps: ConnectDeps,
+  orgId: string,
+  ids: readonly string[],
+): Promise<ReadonlyMap<string, Author>> => {
+  const { rows } = await deps.db.query(
+    `SELECT id,type,display_name FROM actors WHERE org_id=? AND id IN (${ids.map(() => "?").join(",")})`,
+    [orgId, ...ids],
+  );
+
+  return new Map(
+    decodeSqlRows(ActorRowSchema, rows, "actors").map((row) => [
+      row.id,
+      { id: row.id, name: row.display_name, type: row.type },
+    ]),
+  );
+};
+
+const mentionPart = async (
+  deps: ConnectDeps,
+  link: Link,
+  message: OutgoingMessage,
+  payload: JsonObject,
+): Promise<WirePart> => {
+  const actorId = textOf(payload, "actorId");
+  const remoteId = message.remoteActors.get(actorId) ?? "";
+  const actors = await loadActors(deps, link.orgId, [actorId]);
+  const label = textOf(payload, "label") || textOf({ ...actors.get(actorId) }, "name");
+
+  return remoteId.length > 0
+    ? { type: "mention", actorId: remoteId, label }
+    : textPart(`@${label}`);
+};
+
+const attachmentPart = async (
+  deps: ConnectDeps,
+  link: Link,
+  input: {
+    readonly streamId: string;
+    readonly artifactId: string;
+    readonly remainingBytes: number;
+  },
+): Promise<{ readonly part: WirePart; readonly bytes: number }> => {
+  try {
+    const metadata = await deps.service.getArtifactMetadata(link.principal, input.artifactId);
+
+    // A message can name any artifact id, including one from a channel that isn't shared.
+    if (metadata.streamId !== input.streamId || metadata.deleted) {
+      return { part: textPart("[attachment not shared]"), bytes: 0 };
+    }
+
+    if (metadata.size > input.remainingBytes) {
+      return {
+        part: textPart(`[attachment ${metadata.filename} not shared: too large]`),
+        bytes: 0,
+      };
+    }
+
+    const { content } = await deps.service.downloadArtifact(link.principal, input.artifactId);
+
+    return {
+      part: {
+        type: "artifact",
+        filename: metadata.filename,
+        contentType: metadata.contentType,
+        content: content.toString("base64"),
+      },
+      bytes: metadata.size,
+    };
+  } catch (error) {
+    if (error instanceof PermissionError || error instanceof NotFoundError) {
+      return { part: textPart("[attachment not shared]"), bytes: 0 };
+    }
+
+    throw error;
+  }
+};
+
+const buildDelivery = async (
+  deps: ConnectDeps,
+  link: Link,
+  message: OutgoingMessage,
+  maxArtifactBytes: number,
+): Promise<Delivery> => {
+  let remainingBytes = maxArtifactBytes;
+
+  const parts = await mapInOrder(
+    message.record.parts,
+    async ({ type, payload }): Promise<WirePart> => {
+      if (type === "text") {
+        return textPart(textOf(payload, "text"));
+      }
+
+      if (type === "mention") {
+        return mentionPart(deps, link, message, payload);
+      }
+
+      if (type !== "artifact") {
+        return textPart(`[${type} not shared]`);
+      }
+
+      const { part, bytes } = await attachmentPart(deps, link, {
+        streamId: message.stream.streamId,
+        artifactId: textOf(payload, "artifactId"),
+        remainingBytes,
+      });
+
+      remainingBytes -= bytes;
+
+      return part;
+    },
+  );
+
+  const { parentMessageId } = message.stream;
+
+  return {
+    message: { id: message.record.id, author: message.author, parts },
+    thread: parentMessageId === null ? undefined : { parentMessageId },
+  };
+};
+
+const postDelivery = async (
+  link: Link,
+  delivery: Delivery,
+  options: OutboundOptions,
+): Promise<{ readonly status: number; readonly reason: string }> => {
+  const body = JSON.stringify(delivery);
+  const digest = digestOf(Buffer.from(body));
+  const timestamp = String(Math.floor(Date.now() / 1000));
+
+  const signature = signDelivery(
+    {
+      connectionId: link.id,
+      recipientPublicKey: link.peer.publicKey,
+      timestamp,
+      digest,
+    },
+    options.privateKey,
+  );
+
+  const response = await fetch(link.peer.url, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-connect-id": link.id,
+      "x-connect-timestamp": timestamp,
+      "x-connect-digest": digest,
+      "x-connect-signature": signature,
+    },
+    body,
+    redirect: "error",
+    signal: AbortSignal.timeout(options.timeoutMs),
+  });
+
+  const reply = await response.text();
+
+  return { status: response.status, reason: `peer answered ${response.status}: ${reply.slice(0, 300)}` };
+};
+
+const sendMessage = async (
+  deps: ConnectDeps,
+  link: Link,
+  message: OutgoingMessage,
+  options: OutboundOptions,
+): Promise<void> => {
+  const { streamId } = message.stream;
+  const { streamSeq: seq } = message.record;
+
+  const full = await postDelivery(
+    link,
+    await buildDelivery(deps, link, message, options.maxArtifactBytes),
+    options,
+  );
+
+  const result =
+    full.status === 413
+      ? await postDelivery(link, await buildDelivery(deps, link, message, 0), options)
+      : full;
+
+  if (result.status === 200) {
+    await advanceCursor(deps.db, link.id, streamId, seq);
+  } else if (result.status === 413 || result.status === 422) {
+    await rejectMessage(deps, link.id, { streamId, seq }, result.reason);
+  } else {
+    throw new Error(result.reason);
+  }
+};
+
+const flushStream = async (
+  deps: ConnectDeps,
+  link: Link,
+  stream: PendingStream,
+  options: OutboundOptions,
+): Promise<void> => {
+  const records = await deps.service.listMessages(link.principal, stream.streamId, {
+    streamType: stream.streamType,
+    afterSeq: stream.afterSeq,
+    limit: PAGE_SIZE,
+  });
+
+  const last = records.at(-1);
+
+  if (last === undefined) {
+    return;
+  }
+
+  // Read after the messages: an author is linked before their first message is stored, so a
+  // received message is always recognised and never sent back.
+  const remoteActors = await remoteIdsByActor(deps, link);
+
+  const authors = await loadActors(deps, link.orgId, [
+    ...new Set(records.map((record) => record.actorId)),
+  ]);
+
+  await mapInOrder(records, async (record) => {
+    const author = authors.get(record.actorId);
+
+    if (author !== undefined && !record.redacted && !remoteActors.has(record.actorId)) {
+      await sendMessage(deps, link, { record, stream, author, remoteActors }, options);
+    }
+  });
+
+  await advanceCursor(deps.db, link.id, stream.streamId, last.streamSeq);
+  await flushStream(deps, link, { ...stream, afterSeq: last.streamSeq }, options);
+};
+
+/** Sends everything the peer hasn't accepted, in order. Throws on the first temporary failure. */
+export const flushLink = async (
+  deps: ConnectDeps,
+  link: Link,
+  options: OutboundOptions,
+): Promise<void> => {
+  await mapInOrder(await pendingStreams(deps, link.id), async (stream) =>
+    flushStream(deps, link, stream, options),
+  );
+};

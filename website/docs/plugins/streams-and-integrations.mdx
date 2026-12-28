@@ -1,6 +1,6 @@
 ---
 title: Streams, webhooks, bridges and Generative UI
-description: Durable token streams, S3-backed chunks, @neon/durable-streams, outbound webhooks, the Telegram bridge and ui message parts.
+description: Durable token streams, S3-backed chunks, @neon/durable-streams, outbound webhooks, channels shared between instances, the Telegram bridge and ui message parts.
 ---
 
 ## `durable-streams`
@@ -76,6 +76,41 @@ Delivers matching `DomainEvent`s via outbound HTTP `POST` requests with SSRF hos
 | `PATCH` | `/v1/webhooks/subscriptions/:subscriptionId` | Enable or disable (`{ enabled: boolean }`) |
 
 Verify incoming signatures on the receiver with `verifyWebhookSignature` and `parseWebhookDeliveryEnvelope` from `message-layer/sdk`.
+
+## `connect`
+
+Import: `import { connectPlugin, generateConnectKeyPair } from "message-layer/plugins/connect"`
+Name: `"connect"`
+
+Shares one channel with another `message-layer` instance. Each side keeps its own copy and never gets access to the other's database, API or other channels. Every message is signed with the sender's Ed25519 key, delivered in order over HTTPS and retried until the peer accepts it.
+
+```typescript
+connectPlugin({
+  privateKey, // default: process.env.CONNECT_PRIVATE_KEY
+  connections: [
+    {
+      id: "acme-globex", // the same on both sides
+      channelId: "ch_...",
+      peer: {
+        name: "globex",
+        url: "https://chat.globex.example/connect",
+        publicKey: "<globex public key>",
+      },
+    },
+  ],
+});
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `connections` | required | Channels to share |
+| `privateKey` | `process.env.CONNECT_PRIVATE_KEY` | This instance's private key from `generateConnectKeyPair()` |
+| `mountPath` | `"/connect"` | Route that receives deliveries |
+| `retryIntervalMs` | `30000` | How often undelivered messages are retried |
+| `maxArtifactBytes` | `4194304` | Attachment bytes sent per message |
+| `timeoutMs` | `15000` | Timeout for one delivery |
+
+Serverless hosts call `migrateConnect` and `createConnect` from the same import. The [Connect reference](https://github.com/neon-solutions/message-layer/blob/main/docs/spec/connect.md) covers those, what is shared and the wire protocol.
 
 ## `telegram-bridge`
 

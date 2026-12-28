@@ -1,0 +1,323 @@
+import { Result, Schema } from "effect";
+import { formatSchemaError } from "../../core/schemas.js";
+import type { JsonObject } from "../../core/schemas.js";
+import { PermissionError, ValidationError } from "../../types.js";
+import type { MessagePart, StreamType } from "../../types.js";
+import { decodeFirstSqlRow } from "../sql-decode.js";
+import { DeliverySchema, IdRowSchema } from "./schemas.js";
+import type { Delivery, WirePart } from "./schemas.js";
+import { mapInOrder } from "./sequence.js";
+import { digestOf, verifyDelivery } from "./signing.js";
+import {
+  findDelivered,
+  findOrLink,
+  findSharedMessage,
+  idempotencyKey,
+  isMember,
+  remoteIdsByActor,
+  remotePrincipal,
+} from "./store.js";
+import type { ConnectDeps, Link } from "./store.js";
+
+const MAX_NAME_LENGTH = 80;
+
+type Target = {
+  readonly streamId: string;
+  readonly streamType: StreamType;
+};
+
+export type InboundOptions = {
+  readonly links: ReadonlyMap<string, Link>;
+  readonly publicKey: string;
+  readonly maxBodyBytes: number;
+};
+
+/** The peer sent something this instance will never accept, so it must not retry. */
+class RejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "RejectedError";
+  }
+}
+
+const failure = (status: number, code: string, message: string): Response =>
+  Response.json({ error: message, code }, { status });
+
+const readBody = async (request: Request, maxBytes: number): Promise<Buffer | null> => {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+
+    if (size > maxBytes) {
+      return null;
+    }
+
+    chunks.push(chunk);
+  }
+
+  return Buffer.concat(chunks);
+};
+
+const localName = (link: Link, name: string): string => {
+  const clean = name
+    .replaceAll(/[\p{C}\s]+/gu, " ")
+    .trim()
+    .slice(0, MAX_NAME_LENGTH);
+
+  return `${clean.length > 0 ? clean : "unnamed"} (${link.peer.name})`;
+};
+
+const resolveAuthor = async (
+  deps: ConnectDeps,
+  link: Link,
+  author: Delivery["message"]["author"],
+): Promise<string> => {
+  const actorId = await findOrLink(
+    deps,
+    { connectionId: link.id, kind: "actor", remoteId: author.id },
+    async () => {
+      const created = await deps.service.createActor(
+        link.orgId,
+        author.type,
+        localName(link, author.name),
+      );
+
+      await deps.service.addChannelMember(link.principal, link.channelId, created);
+
+      return created;
+    },
+    async (created) => deps.service.removeChannelMember(link.principal, link.channelId, created),
+  );
+
+  if (!(await isMember(deps, link, actorId))) {
+    throw new RejectedError("author was removed from the channel");
+  }
+
+  return actorId;
+};
+
+const findThread = async (
+  deps: ConnectDeps,
+  link: Link,
+  parentMessageId: string,
+): Promise<string | null> => {
+  const { rows } = await deps.db.query(
+    `SELECT id FROM threads WHERE org_id=? AND channel_id=? AND parent_message_id=? AND visibility=?
+     ORDER BY created_at, id LIMIT 1`,
+    [link.orgId, link.channelId, parentMessageId, link.visibility],
+  );
+
+  return decodeFirstSqlRow(IdRowSchema, rows, "threads")?.id ?? null;
+};
+
+const resolveTarget = async (
+  deps: ConnectDeps,
+  link: Link,
+  actorId: string,
+  thread: Delivery["thread"],
+): Promise<Target> => {
+  if (thread === undefined) {
+    return { streamId: link.channelId, streamType: "channel" };
+  }
+
+  const parentId = await findSharedMessage(deps, link, thread.parentMessageId);
+
+  if (parentId === null) {
+    throw new RejectedError("parent message is not shared");
+  }
+
+  const threadId = await findOrLink(
+    deps,
+    { connectionId: link.id, kind: "thread", remoteId: parentId },
+    async () =>
+      (await findThread(deps, link, parentId)) ??
+      deps.service.createThread(
+        remotePrincipal(link, actorId),
+        link.channelId,
+        parentId,
+        link.visibility,
+      ),
+  );
+
+  return { streamId: threadId, streamType: "thread" };
+};
+
+const storeAttachment = async (
+  deps: ConnectDeps,
+  link: Link,
+  input: {
+    readonly actorId: string;
+    readonly target: Target;
+    readonly part: Extract<WirePart, { readonly type: "artifact" }>;
+  },
+): Promise<MessagePart> => {
+  const { filename, contentType, content } = input.part;
+
+  try {
+    const artifact = await deps.service.registerArtifact(remotePrincipal(link, input.actorId), {
+      ...input.target,
+      filename,
+      contentType,
+      content: Buffer.from(content, "base64"),
+    });
+
+    return {
+      type: "artifact",
+      payload: { artifactId: artifact.id, filename, contentType, size: artifact.size },
+    };
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      return { type: "text", payload: { text: `[attachment ${filename} refused]` } };
+    }
+
+    throw error;
+  }
+};
+
+const toLocalPart = async (
+  deps: ConnectDeps,
+  link: Link,
+  input: {
+    readonly actorId: string;
+    readonly target: Target;
+    readonly part: WirePart;
+    readonly remoteActors: ReadonlyMap<string, string>;
+  },
+): Promise<MessagePart> => {
+  const { part } = input;
+
+  if (part.type === "text") {
+    return { type: "text", payload: { text: part.text } };
+  }
+
+  if (part.type === "artifact") {
+    return storeAttachment(deps, link, { ...input, part });
+  }
+
+  const isLocalMember =
+    !input.remoteActors.has(part.actorId) && (await isMember(deps, link, part.actorId));
+
+  return isLocalMember
+    ? { type: "mention", payload: { actorId: part.actorId, label: part.label } }
+    : { type: "text", payload: { text: `@${part.label}` } };
+};
+
+const acceptDelivery = async (
+  deps: ConnectDeps,
+  link: Link,
+  delivery: Delivery,
+): Promise<string> => {
+  const { message } = delivery;
+  const actorId = await resolveAuthor(deps, link, message.author);
+  const target = await resolveTarget(deps, link, actorId, delivery.thread);
+
+  const delivered = await findDelivered(deps, link, {
+    streamId: target.streamId,
+    actorId,
+    remoteId: message.id,
+  });
+
+  if (delivered !== null) {
+    return delivered;
+  }
+
+  const remoteActors = await remoteIdsByActor(deps, link);
+
+  const origin: JsonObject = {
+    id: link.id,
+    peer: link.peer.name,
+    author: { name: message.author.name, type: message.author.type },
+  };
+
+  const parts = await mapInOrder(message.parts, async (part): Promise<MessagePart> => {
+    const local = await toLocalPart(deps, link, { actorId, target, part, remoteActors });
+
+    return { type: local.type, payload: { ...local.payload, connect: origin } };
+  });
+
+  const appended = await deps.service.appendMessage(remotePrincipal(link, actorId), {
+    ...target,
+    parts,
+    idempotencyKey: idempotencyKey(link.id, message.id),
+    autoRequestOnDeny: false,
+  });
+
+  return appended.messageId;
+};
+
+const authenticate = (
+  request: Request,
+  options: InboundOptions,
+): { readonly link: Link; readonly digest: string } | null => {
+  const link = options.links.get(request.headers.get("x-connect-id") ?? "");
+  const digest = request.headers.get("x-connect-digest") ?? "";
+
+  if (link === undefined) {
+    return null;
+  }
+
+  const isValid = verifyDelivery(
+    {
+      connectionId: link.id,
+      recipientPublicKey: options.publicKey,
+      timestamp: request.headers.get("x-connect-timestamp") ?? "",
+      digest,
+    },
+    request.headers.get("x-connect-signature") ?? "",
+    link.peerKey,
+  );
+
+  return isValid ? { link, digest } : null;
+};
+
+export const receiveDelivery = async (
+  deps: ConnectDeps,
+  request: Request,
+  options: InboundOptions,
+): Promise<Response> => {
+  if (request.method !== "POST") {
+    return failure(405, "METHOD_NOT_ALLOWED", "use POST");
+  }
+
+  const sender = authenticate(request, options);
+
+  if (sender === null) {
+    return failure(401, "UNAUTHORIZED", "unknown connection or invalid signature");
+  }
+
+  const body = await readBody(request, options.maxBodyBytes);
+
+  if (body === null) {
+    return failure(413, "TOO_LARGE", `body is over ${options.maxBodyBytes} bytes`);
+  }
+
+  if (digestOf(body) !== sender.digest) {
+    return failure(401, "UNAUTHORIZED", "body does not match the signed digest");
+  }
+
+  const decoded = Schema.decodeResult(Schema.fromJsonString(DeliverySchema))(body.toString("utf8"));
+
+  if (Result.isFailure(decoded)) {
+    return failure(422, "REJECTED", `invalid delivery: ${formatSchemaError(decoded.failure)}`);
+  }
+
+  if (!(await isMember(deps, sender.link, sender.link.principal.actorId))) {
+    return failure(403, "PAUSED", "sharing is paused");
+  }
+
+  try {
+    return Response.json({ messageId: await acceptDelivery(deps, sender.link, decoded.success) });
+  } catch (error) {
+    if (
+      error instanceof RejectedError ||
+      error instanceof PermissionError ||
+      error instanceof ValidationError
+    ) {
+      return failure(422, "REJECTED", error.message);
+    }
+
+    throw error;
+  }
+};

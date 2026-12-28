@@ -1,0 +1,335 @@
+import type { KeyObject } from "node:crypto";
+import type { DbClient, SqlDatabase } from "../../db.js";
+import type { MessageLayerService } from "../../service.js";
+import type { Principal, StreamType, Visibility } from "../../types.js";
+import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
+import {
+  ActorLinkRowSchema,
+  ConnectionRowSchema,
+  IdRowSchema,
+  LocalIdRowSchema,
+  PendingStreamRowSchema,
+} from "./schemas.js";
+import type { ConnectConnection } from "./schemas.js";
+
+export type ConnectDeps = {
+  readonly db: SqlDatabase;
+  readonly service: MessageLayerService;
+};
+
+export type Link = ConnectConnection & {
+  readonly orgId: string;
+  readonly visibility: Visibility;
+  readonly peerKey: KeyObject;
+  /** The connection's own actor. It reads the channel for delivery and adds remote authors. */
+  readonly principal: Principal;
+};
+
+/** Remote id reserved for the connection's own actor. Deliveries can't carry an empty author id. */
+const CONNECTION_ACTOR = "";
+
+export const idempotencyKey = (connectionId: string, remoteMessageId: string): string =>
+  `connect:${connectionId}:${remoteMessageId}`;
+
+export const remotePrincipal = (link: Pick<Link, "orgId">, actorId: string): Principal => ({
+  actorId,
+  orgId: link.orgId,
+  scopes: ["message:append", "thread:create"],
+  provider: "connect",
+});
+
+const connectionPrincipal = (orgId: string, actorId: string): Principal => ({
+  actorId,
+  orgId,
+  scopes: ["channel:admin"],
+  provider: "connect",
+});
+
+const findLocalId = async (
+  deps: ConnectDeps,
+  connectionId: string,
+  kind: "actor" | "thread",
+  remoteId: string,
+): Promise<string | null> => {
+  const { rows } = await deps.db.query(
+    "SELECT local_id FROM connect_links WHERE connection_id=? AND kind=? AND remote_id=?",
+    [connectionId, kind, remoteId],
+  );
+
+  return decodeFirstSqlRow(LocalIdRowSchema, rows, "connect_links")?.local_id ?? null;
+};
+
+/**
+ * Two requests can create the same actor or thread at once. The first to record it wins and both
+ * use that one, so retried deliveries always reach the same stream under the same author.
+ */
+export const findOrLink = async (
+  deps: ConnectDeps,
+  key: {
+    readonly connectionId: string;
+    readonly kind: "actor" | "thread";
+    readonly remoteId: string;
+  },
+  create: () => Promise<string>,
+  discard?: (localId: string) => Promise<void>,
+): Promise<string> => {
+  const known = await findLocalId(deps, key.connectionId, key.kind, key.remoteId);
+
+  if (known !== null) {
+    return known;
+  }
+
+  const created = await create();
+
+  const { rows } = await deps.db.query(
+    `INSERT INTO connect_links(connection_id,kind,remote_id,local_id) VALUES (?,?,?,?)
+     ON CONFLICT (connection_id, kind, remote_id) DO NOTHING
+     RETURNING local_id`,
+    [key.connectionId, key.kind, key.remoteId, created],
+  );
+
+  if (rows.length > 0) {
+    return created;
+  }
+
+  await discard?.(created);
+
+  return findOrLink(deps, key, create, discard);
+};
+
+const recordConnection = async (
+  deps: ConnectDeps,
+  connection: ConnectConnection,
+): Promise<{ readonly orgId: string; readonly visibility: Visibility }> => {
+  await deps.db.query(
+    `INSERT INTO connect_connections(id,org_id,channel_id,shared_after_seq,created_at)
+     SELECT ?, c.org_id, c.id, COALESCE(n.next_seq - 1, 0), ?
+       FROM channels c LEFT JOIN stream_counters n ON n.stream_id = c.id
+      WHERE c.id = ?
+     ON CONFLICT (id) DO NOTHING`,
+    [connection.id, new Date().toISOString(), connection.channelId],
+  );
+
+  const { rows } = await deps.db.query(
+    `SELECT k.org_id, k.channel_id, c.visibility
+       FROM connect_connections k JOIN channels c ON c.id = k.channel_id
+      WHERE k.id = ?`,
+    [connection.id],
+  );
+
+  const row = decodeFirstSqlRow(ConnectionRowSchema, rows, "connect_connections");
+
+  if (row === null) {
+    throw new Error(`connect: channel ${connection.channelId} of "${connection.id}" not found`);
+  }
+
+  if (row.channel_id !== connection.channelId) {
+    throw new Error(
+      `connect: "${connection.id}" already shares channel ${row.channel_id}; use a new id for ${connection.channelId}`,
+    );
+  }
+
+  return { orgId: row.org_id, visibility: row.visibility };
+};
+
+export const openLink = async (
+  deps: ConnectDeps,
+  connection: ConnectConnection,
+  peerKey: KeyObject,
+): Promise<Link> => {
+  const { orgId, visibility } = await recordConnection(deps, connection);
+
+  const actorId = await findOrLink(
+    deps,
+    { connectionId: connection.id, kind: "actor", remoteId: CONNECTION_ACTOR },
+    async () => {
+      const created = await deps.service.createActor(
+        orgId,
+        "app",
+        `${connection.peer.name} (connect)`,
+      );
+
+      await deps.service.addChannelMember(
+        connectionPrincipal(orgId, created),
+        connection.channelId,
+        created,
+      );
+
+      return created;
+    },
+    async (created) =>
+      deps.service.removeChannelMember(
+        connectionPrincipal(orgId, created),
+        connection.channelId,
+        created,
+      ),
+  );
+
+  return {
+    ...connection,
+    orgId,
+    visibility,
+    peerKey,
+    principal: connectionPrincipal(orgId, actorId),
+  };
+};
+
+export const isMember = async (deps: ConnectDeps, link: Link, actorId: string): Promise<boolean> => {
+  const { rows } = await deps.db.query(
+    "SELECT actor_id FROM memberships WHERE org_id=? AND actor_id=? AND channel_id=?",
+    [link.orgId, actorId, link.channelId],
+  );
+
+  return rows.length > 0;
+};
+
+/** Local actor id -> remote actor id for everyone who posted through this connection. */
+export const remoteIdsByActor = async (
+  deps: ConnectDeps,
+  link: Link,
+): Promise<ReadonlyMap<string, string>> => {
+  const { rows } = await deps.db.query(
+    "SELECT local_id, remote_id FROM connect_links WHERE connection_id=? AND kind='actor'",
+    [link.id],
+  );
+
+  return new Map(
+    decodeSqlRows(ActorLinkRowSchema, rows, "connect_links").map((row) => [
+      row.local_id,
+      row.remote_id,
+    ]),
+  );
+};
+
+/** The channel message the peer calls `messageId`: its own id here, or the peer's id if it came from there. */
+export const findSharedMessage = async (
+  deps: ConnectDeps,
+  link: Link,
+  messageId: string,
+): Promise<string | null> => {
+  const { rows } = await deps.db.query(
+    `SELECT m.id
+       FROM messages m JOIN connect_connections k ON k.id = ? AND k.channel_id = m.stream_id
+      WHERE m.id = ? AND m.stream_seq > k.shared_after_seq
+     UNION ALL
+     SELECT m.id
+       FROM connect_links a
+       JOIN messages m
+         ON m.org_id = ? AND m.stream_id = ? AND m.actor_id = a.local_id AND m.idempotency_key = ?
+      WHERE a.connection_id = ? AND a.kind = 'actor'`,
+    [link.id, messageId, link.orgId, link.channelId, idempotencyKey(link.id, messageId), link.id],
+  );
+
+  return decodeFirstSqlRow(IdRowSchema, rows, "messages")?.id ?? null;
+};
+
+export const findDelivered = async (
+  deps: ConnectDeps,
+  link: Link,
+  input: { readonly streamId: string; readonly actorId: string; readonly remoteId: string },
+): Promise<string | null> => {
+  const { rows } = await deps.db.query(
+    "SELECT id FROM messages WHERE org_id=? AND stream_id=? AND actor_id=? AND idempotency_key=?",
+    [link.orgId, input.streamId, input.actorId, idempotencyKey(link.id, input.remoteId)],
+  );
+
+  return decodeFirstSqlRow(IdRowSchema, rows, "messages")?.id ?? null;
+};
+
+export type PendingStream = {
+  readonly streamId: string;
+  readonly streamType: StreamType;
+  /** The parent message's id on the instance where it was written. */
+  readonly parentMessageId: string | null;
+  readonly afterSeq: number;
+};
+
+/** Streams with messages the peer hasn't accepted. The channel comes first so parents precede threads. */
+export const pendingStreams = async (
+  deps: ConnectDeps,
+  connectionId: string,
+): Promise<readonly PendingStream[]> => {
+  const { rows } = await deps.db.query(
+    `WITH shared AS (
+       SELECT k.channel_id AS stream_id, 'channel' AS stream_type, NULL AS parent_message_id,
+              k.shared_after_seq AS first_seq, '' AS created_at
+         FROM connect_connections k WHERE k.id = ?
+       UNION ALL
+       SELECT t.id, 'thread',
+              CASE WHEN a.local_id IS NULL THEN p.id
+                   ELSE SUBSTR(p.idempotency_key, LENGTH('connect:' || k.id || ':') + 1) END,
+              0, t.created_at
+         FROM connect_connections k
+         JOIN channels c ON c.id = k.channel_id
+         JOIN threads t
+           ON t.org_id = c.org_id AND t.channel_id = c.id AND t.visibility = c.visibility
+         JOIN messages p ON p.id = t.parent_message_id AND p.stream_seq > k.shared_after_seq
+         LEFT JOIN connect_links a
+           ON a.connection_id = k.id AND a.kind = 'actor' AND a.local_id = p.actor_id
+        WHERE k.id = ?
+     )
+     SELECT s.stream_id, s.stream_type, s.parent_message_id,
+            COALESCE(cur.sent_seq, s.first_seq) AS after_seq
+       FROM shared s
+       JOIN stream_counters n ON n.stream_id = s.stream_id
+       LEFT JOIN connect_cursors cur ON cur.connection_id = ? AND cur.stream_id = s.stream_id
+      WHERE n.next_seq - 1 > COALESCE(cur.sent_seq, s.first_seq)
+      ORDER BY s.stream_type, s.created_at`,
+    [connectionId, connectionId, connectionId],
+  );
+
+  return decodeSqlRows(PendingStreamRowSchema, rows, "connect pending streams").map((row) => ({
+    streamId: row.stream_id,
+    streamType: row.stream_type,
+    parentMessageId: row.parent_message_id,
+    afterSeq: row.after_seq,
+  }));
+};
+
+/** Moves the cursor past `seq`. Returns false when another flush already moved it that far. */
+export const advanceCursor = async (
+  db: DbClient,
+  connectionId: string,
+  streamId: string,
+  seq: number,
+): Promise<boolean> => {
+  const { rows } = await db.query(
+    `INSERT INTO connect_cursors(connection_id,stream_id,sent_seq) VALUES (?,?,?)
+     ON CONFLICT (connection_id, stream_id) DO UPDATE SET sent_seq = EXCLUDED.sent_seq
+     WHERE connect_cursors.sent_seq < EXCLUDED.sent_seq
+     RETURNING sent_seq`,
+    [connectionId, streamId, seq],
+  );
+
+  return rows.length > 0;
+};
+
+export const rejectMessage = async (
+  deps: ConnectDeps,
+  connectionId: string,
+  message: { readonly streamId: string; readonly seq: number },
+  reason: string,
+): Promise<void> => {
+  await deps.db.tx(async (tx) => {
+    if (await advanceCursor(tx, connectionId, message.streamId, message.seq)) {
+      await tx.query(
+        `UPDATE connect_connections
+            SET rejected_count = rejected_count + 1, last_error = ?, last_error_at = ?
+          WHERE id = ?`,
+        [reason, new Date().toISOString(), connectionId],
+      );
+    }
+  });
+};
+
+export const recordError = async (
+  deps: ConnectDeps,
+  connectionId: string,
+  reason: string,
+): Promise<void> => {
+  await deps.db.query("UPDATE connect_connections SET last_error=?, last_error_at=? WHERE id=?", [
+    reason,
+    new Date().toISOString(),
+    connectionId,
+  ]);
+};

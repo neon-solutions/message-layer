@@ -7,6 +7,8 @@ import type { SqlDatabase } from "./db.js";
 import type { EventBus } from "./event-bus.js";
 import type { MessageLayerHttpApp } from "./http/app.js";
 import { apiKeyAuthPlugin } from "./plugins/api-key-auth.js";
+import { ConnectConnectionSchema } from "./plugins/connect/schemas.js";
+import { connectPlugin } from "./plugins/connect.js";
 import { durableStreamsStoragePlugin } from "./plugins/durable-streams-storage.js";
 import { durableStreamsPlugin } from "./plugins/durable-streams.js";
 import { eventLoggerPlugin } from "./plugins/event-logger.js";
@@ -85,6 +87,15 @@ const NeonDurableStreamsOptionsSchema = Schema.Struct({
   allowedOrigins: Schema.Array(Schema.String).pipe(Schema.optional),
   maxLiveSessionMs: Schema.optional(Schema.Finite),
   autoMigrate: Schema.optional(Schema.Boolean),
+});
+
+const ConnectPluginOptionsSchema = Schema.Struct({
+  connections: Schema.Array(ConnectConnectionSchema),
+  privateKey: Schema.optional(Schema.String),
+  mountPath: Schema.optional(Schema.String),
+  retryIntervalMs: Schema.optional(Schema.Finite),
+  maxArtifactBytes: Schema.optional(Schema.Finite),
+  timeoutMs: Schema.optional(Schema.Finite),
 });
 
 const EventLoggerOptionsSchema = Schema.Struct({
@@ -186,6 +197,10 @@ export const builtInPluginFactories = {
   websocket: (options?: JsonObject) =>
     websocketPlugin(decodeOptional("websocket", WebSocketOptionsSchema, options)),
   "telegram-bridge": (options?: JsonObject) => telegramBridgePlugin(options),
+  connect: (options?: JsonObject) =>
+    connectPlugin(
+      decodeOptional("connect", ConnectPluginOptionsSchema, options) ?? { connections: [] },
+    ),
 } satisfies Record<string, PluginFactory>;
 
 const builtInFactoryMap: ReadonlyMap<string, PluginFactory> = new Map(

@@ -1,0 +1,113 @@
+import { Schema } from "effect";
+import { ActorTypeSchema, StreamTypeSchema, VisibilitySchema } from "../../core/schemas.js";
+
+export const CONNECT_SCHEMA_SQL: readonly string[] = [
+  `CREATE TABLE IF NOT EXISTS connect_connections (
+    id TEXT PRIMARY KEY,
+    org_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL,
+    shared_after_seq INTEGER NOT NULL,
+    rejected_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    last_error_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE,
+    FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS connect_cursors (
+    connection_id TEXT NOT NULL,
+    stream_id TEXT NOT NULL,
+    sent_seq INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, stream_id),
+    FOREIGN KEY (connection_id) REFERENCES connect_connections(id) ON DELETE CASCADE
+  )`,
+  // kind 'actor': remote actor id -> local actor. kind 'thread': local parent message id -> local thread.
+  `CREATE TABLE IF NOT EXISTS connect_links (
+    connection_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('actor','thread')),
+    remote_id TEXT NOT NULL,
+    local_id TEXT NOT NULL,
+    PRIMARY KEY (connection_id, kind, remote_id),
+    FOREIGN KEY (connection_id) REFERENCES connect_connections(id) ON DELETE CASCADE
+  )`,
+];
+
+export const ConnectConnectionSchema = Schema.Struct({
+  id: Schema.NonEmptyString,
+  channelId: Schema.NonEmptyString,
+  peer: Schema.Struct({
+    name: Schema.NonEmptyString,
+    url: Schema.NonEmptyString,
+    publicKey: Schema.NonEmptyString,
+  }),
+});
+
+/** One shared channel. Both instances use the same `id`. */
+export type ConnectConnection = typeof ConnectConnectionSchema.Type;
+
+const WirePartSchema = Schema.Union([
+  Schema.Struct({ type: Schema.Literal("text"), text: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("mention"),
+    actorId: Schema.NonEmptyString,
+    label: Schema.String,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("artifact"),
+    filename: Schema.NonEmptyString,
+    contentType: Schema.NonEmptyString,
+    content: Schema.String,
+  }),
+]);
+
+export type WirePart = typeof WirePartSchema.Type;
+
+export const DeliverySchema = Schema.Struct({
+  message: Schema.Struct({
+    id: Schema.NonEmptyString,
+    author: Schema.Struct({
+      id: Schema.NonEmptyString,
+      name: Schema.NonEmptyString,
+      type: ActorTypeSchema,
+    }),
+    parts: Schema.Array(WirePartSchema).check(Schema.isMinLength(1)),
+  }),
+  thread: Schema.optional(Schema.Struct({ parentMessageId: Schema.NonEmptyString })),
+});
+
+export type Delivery = typeof DeliverySchema.Type;
+
+export const ConnectionRowSchema = Schema.Struct({
+  org_id: Schema.String,
+  channel_id: Schema.String,
+  visibility: VisibilitySchema,
+});
+
+export const LocalIdRowSchema = Schema.Struct({ local_id: Schema.String });
+
+export const ActorLinkRowSchema = Schema.Struct({
+  local_id: Schema.String,
+  remote_id: Schema.String,
+});
+
+export const IdRowSchema = Schema.Struct({ id: Schema.String });
+
+export const ActorRowSchema = Schema.Struct({
+  id: Schema.String,
+  type: ActorTypeSchema,
+  display_name: Schema.String,
+});
+
+export const PendingStreamRowSchema = Schema.Struct({
+  stream_id: Schema.String,
+  stream_type: StreamTypeSchema,
+  parent_message_id: Schema.NullOr(Schema.String),
+  after_seq: Schema.Finite,
+});
+
+export const StatusRowSchema = Schema.Struct({
+  id: Schema.String,
+  rejected_count: Schema.Finite,
+  last_error: Schema.NullOr(Schema.String),
+  last_error_at: Schema.NullOr(Schema.String),
+});

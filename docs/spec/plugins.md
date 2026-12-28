@@ -262,6 +262,33 @@ See [http-api.md](./http-api.md) for full request/response shapes.
 
 ---
 
+### `connect`
+
+Shares one channel with another message-layer instance. Messages are signed with Ed25519 and sent over HTTPS, and undelivered ones are retried in order.
+
+```typescript
+{
+  name: "connect",
+  options: {
+    connections: [
+      {
+        id: "acme-globex",
+        channelId: "ch_...",
+        peer: {
+          name: "globex",
+          url: "https://chat.globex.example/connect",
+          publicKey: "<globex public key>",
+        },
+      },
+    ],
+  },
+}
+```
+
+Requires `CONNECT_PRIVATE_KEY` or `privateKey`. See [connect.md](./connect.md) for options, what is shared, the protocol and serverless hosts.
+
+---
+
 ### `memory`
 
 Derives reusable **memory units** from text parts of `message.appended`
