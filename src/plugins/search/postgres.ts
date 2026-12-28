@@ -1,6 +1,6 @@
 import type { Embedder } from "./embeddings.js";
 import type { SearchIndexFactory } from "./search-index.js";
-import { createSqlSearchIndex } from "./sql-index.js";
+import { CANDIDATES, createSqlSearchIndex } from "./sql-index.js";
 
 /**
  * BM25 with two changes. How often a word occurs counts as in `ts_rank`, which is the frequency
@@ -23,7 +23,7 @@ const RANK_BY_WORDS = `
    )
    SELECT f.id, -SUM(f.frequency * r.weight / (0.25 + 0.75 * f.length / n.length)) AS score
      FROM found f JOIN rarity r ON r.word = f.word CROSS JOIN documents n
-    GROUP BY f.id ORDER BY score, f.id LIMIT 100`;
+    GROUP BY f.id ORDER BY score, f.id LIMIT ${CANDIDATES}`;
 
 /**
  * Postgres full-text search, on any Postgres and on PGlite. With an `embedder` it also searches by

@@ -30,8 +30,8 @@ export type SearchDialect = {
   readonly rebuildAsDataGrows: boolean;
 };
 
-/** How many documents each way of searching puts forward. */
-const CANDIDATES = 100;
+/** How many documents each way of searching puts forward, at least as many as a request can ask for. */
+export const CANDIDATES = 120;
 
 /** Reciprocal rank fusion, with the constant of the paper: Cormack et al., SIGIR 2009. */
 const RRF_K = 60;

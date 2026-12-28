@@ -1,6 +1,6 @@
 import type { Embedder } from "./embeddings.js";
 import type { SearchIndexFactory } from "./search-index.js";
-import { createSqlSearchIndex } from "./sql-index.js";
+import { CANDIDATES, createSqlSearchIndex } from "./sql-index.js";
 
 /**
  * Lakebase Search on Neon and Databricks Lakebase, Postgres 16 or later: BM25 keyword search with
@@ -22,7 +22,7 @@ export const lakebaseSearch =
              SELECT id, score FROM (
                SELECT d.id, d.search_text <@> to_bm25query(to_tsvector('english', ?), 'idx_search_documents_bm25') AS score
                  FROM search_documents d WHERE $where
-             ) scored WHERE score < 0 ORDER BY score LIMIT 100`,
+             ) scored WHERE score < 0 ORDER BY score LIMIT ${CANDIDATES}`,
         },
         vector: {
           extension: "lakebase_vector",
