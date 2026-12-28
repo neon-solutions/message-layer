@@ -10,10 +10,6 @@
  * commit() as a writer without message:append // → 403, and the stream still takes chunks
  * ```
  *
- * A commit reads the chunks, posts them and marks the stream. An agent that is still writing gets
- * a 200 for a chunk that arrives between those steps, and nobody ever sees that chunk in the
- * channel.
- *
  * The law: the answers to requests that one stream gets at the same time, and the stream, message
  * and backup they leave, are those of the same requests handled one after the other in some order.
  *
