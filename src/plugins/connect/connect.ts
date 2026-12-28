@@ -164,6 +164,29 @@ const readStatus = async (
   );
 };
 
+/** `retry` decides when its pass starts, since the pass before it may have failed. */
+const createQueue = (isDue: () => boolean, send: () => Promise<void>) => {
+  let isForced = false;
+
+  const run = coalesce(async () => {
+    const shouldSend = isForced || isDue();
+
+    isForced = false;
+
+    if (shouldSend) {
+      await send();
+    }
+  });
+
+  return {
+    retry: run,
+    flush: async (): Promise<void> => {
+      isForced = true;
+      await run();
+    },
+  };
+};
+
 /** Skips no interval after the first failure of a connection, then 1, 3, 7 and at most 10. */
 const createBackoff = (intervalMs: number) => {
   const failures = new Map<string, { readonly count: number; readonly retryAt: number }>();
@@ -197,14 +220,17 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
 
   const flushOne = async (link: Link): Promise<void> => {
     try {
-      await flushLink(deps, link, {
+      const hasSent = await flushLink(deps, link, {
         privateKey,
         maxArtifactBytes,
         timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         logger,
         signal: stopping.signal,
       });
-      backoff.succeed(link.id);
+
+      if (hasSent) {
+        backoff.succeed(link.id);
+      }
     } catch (error) {
       if (stopping.signal.aborted) {
         return;
@@ -231,10 +257,12 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
   };
 
   // One queue per connection, so a busy one can't hold back the others.
-  const queues = [...links.values()].map((link) => ({
-    id: link.id,
-    flush: coalesce(async () => flushOne(link)),
-  }));
+  const queues = [...links.values()].map((link) =>
+    createQueue(
+      () => backoff.isDue(link.id),
+      async () => flushOne(link),
+    ),
+  );
 
   const flush = async (): Promise<void> => {
     await Promise.all(queues.map(async (queue) => queue.flush()));
@@ -257,9 +285,7 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
     },
     flush,
     retry: async () => {
-      const due = queues.filter(({ id }) => backoff.isDue(id));
-
-      await Promise.all(due.map(async (queue) => queue.flush()));
+      await Promise.all(queues.map(async (queue) => queue.retry()));
     },
     stop: async () => {
       stopping.abort();

@@ -1032,14 +1032,24 @@ describe("overlapping work", () => {
     });
     let isPaused = true;
     let deliveries = 0;
+    let queued = Promise.resolve();
     await serve(globex, async () => {
       deliveries += 1;
+      queued = connect.retry();
       return isPaused
         ? new Response("paused", { status: 403 })
         : Response.json({ messageId: "stored" });
     });
     await say(acme, "one");
-    for (const _ of Array.from({ length: 5 })) await connect.retry();
+    await connect.retry();
+    await queued; // the second attempt, which queues a third
+    await queued;
+    await connect.retry();
+    expect(deliveries).toBe(2);
+    await acme.db.query("UPDATE connect_connections SET lease_owner='other', lease_until='9999'");
+    await connect.flush();
+    await acme.db.query("UPDATE connect_connections SET lease_owner=NULL, lease_until=NULL");
+    await connect.retry();
     expect(deliveries).toBe(2);
     isPaused = false;
     await connect.flush();

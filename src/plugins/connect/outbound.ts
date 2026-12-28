@@ -326,18 +326,18 @@ const flushStream = async (
   }
 };
 
-/** Throws on the first temporary failure or when stopped. Does nothing while another host is sending. */
+/** Throws on the first temporary failure or when stopped. False if another host is sending. */
 export const flushLink = async (
   deps: ConnectDeps,
   link: Link,
   options: OutboundOptions,
-): Promise<void> => {
+): Promise<boolean> => {
   options.signal.throwIfAborted();
 
   const lease: Lease = { owner: randomUUID(), durationMs: 2 * options.timeoutMs + 30_000 };
 
   if (!(await acquireLease(deps, link.id, lease))) {
-    return;
+    return false;
   }
 
   try {
@@ -359,4 +359,6 @@ export const flushLink = async (
   if (left.length > 0) {
     await flushLink(deps, link, options);
   }
+
+  return true;
 };
