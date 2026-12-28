@@ -51,8 +51,9 @@ const upsert = (select: string): string =>
      metadata_json=EXCLUDED.metadata_json, source_changed_seq=EXCLUDED.source_changed_seq,
      updated_at=EXCLUDED.updated_at
    WHERE COALESCE(EXCLUDED.source_changed_seq, 0) >= COALESCE(d.source_changed_seq, 0)
-     AND (d.promoted, d.title, d.body, d.metadata_json)
-         IS DISTINCT FROM (EXCLUDED.promoted, EXCLUDED.title, EXCLUDED.body, EXCLUDED.metadata_json)`;
+     AND (d.promoted, d.title, d.body, d.metadata_json, d.source_changed_seq)
+         IS DISTINCT FROM (EXCLUDED.promoted, EXCLUDED.title, EXCLUDED.body, EXCLUDED.metadata_json,
+                           EXCLUDED.source_changed_seq)`;
 
 /**
  * `payload_json` without the NULs and halves of a character that JSON can escape and JSONB refuses.

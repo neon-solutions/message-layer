@@ -183,6 +183,20 @@ describe("keyword search", () => {
     expect((await again.search("lynx")).found.toSorted()).toEqual(all);
   });
 
+  test("a thread is still found after an edit that leaves its title as it was", async () => {
+    const { channel, principal, say, search, server } = await start(await database(), postgresSearch());
+    const zoo = await channel("zoo");
+    const long = `ocelot ${"x".repeat(100)}`;
+    const messageId = await say(`${long} puffin`, zoo);
+    const thread = await server.service.createThread(principal, zoo, messageId, "public");
+    const threads = async () => (await search("ocelot", principal, { entityTypes: "thread" })).found;
+    await expect.poll(threads).toEqual([thread]);
+
+    await server.service.editMessage(principal, messageId, [{ type: "text", payload: { text: `${long} walrus` } }]);
+    await expect.poll(async () => (await search("walrus")).found).toEqual([messageId]);
+    await expect.poll(threads).toEqual([thread]);
+  });
+
   test("deleting a channel removes its text from the index", async () => {
     const db = await database();
     const { channel, search, server, principal } = await start(db, postgresSearch());
@@ -563,9 +577,11 @@ describe("index maintenance", () => {
     expect(await rows()).toHaveLength(2);
     expect((await search("lynx", principal, { entityTypes: "message,thread" })).found).toEqual([]);
     expect(await titles()).toEqual([]);
+    const other = await say("lynx that is less relevant, since this message is a longer one");
+    await expect.poll(async () => (await search("lynx", principal, { limit: "1" })).found).toEqual([other]);
 
     await db.query("DROP TRIGGER refuse ON search_documents");
-    await expect.poll(rows, { timeout: 5000 }).toEqual([]);
+    await expect.poll(rows, { timeout: 5000 }).toHaveLength(1);
   });
 
   test("a failed write is not tried again after the server stopped", async () => {

@@ -65,7 +65,8 @@ export const embedTexts = async (
 ): Promise<readonly (readonly number[])[]> => {
   signal.throwIfAborted();
 
-  // An embedder may not heed the signal.
+  // An embedder may throw at once, and may not heed the signal.
+  const embed = async () => embedder.embed(texts, input, signal);
   const aborted = Promise.withResolvers<never>();
 
   const abort = (): void => {
@@ -74,7 +75,7 @@ export const embedTexts = async (
 
   signal.addEventListener("abort", abort, { once: true });
 
-  const vectors = await Promise.race([embedder.embed(texts, input, signal), aborted.promise]);
+  const vectors = await Promise.race([embed(), aborted.promise]);
   const wrong = vectors.find((vector) => vector.length !== embedder.dimensions);
 
   if (vectors.length !== texts.length || wrong !== undefined) {

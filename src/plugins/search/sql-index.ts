@@ -70,6 +70,7 @@ const buildIndex = async (
 
   if (dialect.rebuildAsDataGrows && existing.rows.length > 0 && claimed.rows.length > 0) {
     try {
+      signal.throwIfAborted();
       await db.query(`REINDEX INDEX CONCURRENTLY ${name}`);
     } catch (error) {
       await db.query("UPDATE search_index_state SET value = '0' WHERE key = ?", [name]);
