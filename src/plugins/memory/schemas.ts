@@ -19,11 +19,11 @@ export const SOURCE_COLUMNS_SQL = `ALTER TABLE IF EXISTS memory_source_messages
  * Whether all messages of a memory are still what it was made from. If not, it is about to go, or
  * goes the next time that memory is on.
  *
- * `OFFSET 0` makes Postgres look up the sources of each memory. Without it, a table that has grown
- * since its last `ANALYZE` is read as a whole.
+ * `OFFSET 0` makes Postgres look up the sources of each memory. Without it, it may read the whole
+ * table, above all one that has grown since its last `ANALYZE`.
  */
 export const isCurrentMemory = (memoryId: string): string =>
-  `EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = ${memoryId})
+  `EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = ${memoryId} OFFSET 0)
    AND NOT EXISTS (
      SELECT 1 FROM memory_source_messages s LEFT JOIN messages m ON m.id = s.message_id
       WHERE s.memory_id = ${memoryId}

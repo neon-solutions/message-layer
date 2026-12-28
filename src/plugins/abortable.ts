@@ -16,5 +16,9 @@ export const abortable = async <T>(
   // In a function of its own, since `run` may also throw at once.
   const running = async (): Promise<T> => run();
 
-  return Promise.race([running(), aborted.promise]);
+  try {
+    return await Promise.race([running(), aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
 };

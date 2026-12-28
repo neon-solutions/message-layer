@@ -134,8 +134,9 @@ export const forgetStreams = async (
     const { rows } = await tx.query(
       `WITH streams AS (SELECT jsonb_array_elements_text(CAST(? AS JSONB)) AS id
        ), read AS (DELETE FROM memory_messages WHERE stream_id IN (SELECT id FROM streams))
-       DELETE FROM memory_units WHERE source_stream_id IN (SELECT id FROM streams) RETURNING id`,
-      [JSON.stringify(streamIds)],
+       DELETE FROM memory_units
+        WHERE org_id = ? AND source_stream_id IN (SELECT id FROM streams) RETURNING id`,
+      [JSON.stringify(streamIds), orgId],
     );
 
     return idsOf(rows, "memory_units");
