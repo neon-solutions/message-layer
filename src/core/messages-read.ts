@@ -119,15 +119,15 @@ export const subscribeOp = (deps: MessageDeps) =>
     // Events of one write share a position, so a page that ended between them would lose the rest.
     const rows = yield* deps.db.queryRows(
       `SELECT event_type,payload_json,stream_seq,created_at FROM events
-       WHERE org_id=? AND stream_id=? AND COALESCE(stream_seq,0)>?
-         AND COALESCE(stream_seq,0) <= (
-           SELECT MAX(page.seq) FROM (
-             SELECT COALESCE(stream_seq,0) AS seq FROM events
-              WHERE org_id=? AND stream_id=? AND COALESCE(stream_seq,0)>?
-              ORDER BY 1 LIMIT ?
+       WHERE org_id=? AND stream_id=? AND stream_seq>?
+         AND stream_seq <= (
+           SELECT MAX(page.stream_seq) FROM (
+             SELECT stream_seq FROM events
+              WHERE org_id=? AND stream_id=? AND stream_seq>?
+              ORDER BY stream_seq LIMIT ?
            ) page
          )
-       ORDER BY COALESCE(stream_seq,0) ASC, created_at ASC`,
+       ORDER BY stream_seq ASC, created_at ASC`,
       [principal.orgId, streamId, fromSeq, principal.orgId, streamId, fromSeq, limit],
       SubscribedEventRowSchema,
     );
