@@ -14,7 +14,7 @@ import {
   parseReadStreamQuery,
   withDurablePrincipal,
 } from "./shared.js";
-import type { StreamWaiterRegistry } from "./shared.js";
+import type { NextNews, StreamWaiterRegistry } from "./shared.js";
 import {
   appendDurableChunksTx,
   assertDurableReadAccess,
@@ -25,6 +25,7 @@ import {
   loadDurableStream,
   readDurableChunks,
 } from "./store.js";
+import type { DurableStreamRow } from "./store.js";
 
 type RouteDeps = {
   readonly ctx: PluginRuntimeContext;
@@ -125,24 +126,32 @@ const handleAppend = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respo
 
 const readStreamWithLiveWait = async (
   deps: RouteDeps,
-  row: NonNullable<Awaited<ReturnType<typeof loadDurableStream>>>,
+  row: DurableStreamRow,
   query: ReturnType<typeof parseReadStreamQuery>,
   signal: AbortSignal,
 ) => {
-  const initial = await readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit);
+  const readUpTo = async (latest: DurableStreamRow) => ({
+    chunks: await readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit),
+    latest,
+  });
 
-  if (initial.length === 0 && query.live && row.status === "open") {
-    await deps.waiters.wait(row.id, query.timeoutMs, signal);
-
-    const [chunks, latest] = await Promise.all([
-      readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit),
-      loadDurableStream(deps.ctx.db, row.id),
-    ]);
-
-    return { chunks, latest: latest ?? row };
+  if (!query.live) {
+    return readUpTo(row);
   }
 
-  return { chunks: initial, latest: row };
+  const reload = async () => (await loadDurableStream(deps.ctx.db, row.id)) ?? row;
+
+  return deps.waiters.listen(row.id, async (news) => {
+    const current = await readUpTo(await reload());
+
+    if (current.chunks.length > 0 || current.latest.status !== "open") {
+      return current;
+    }
+
+    await news(query.timeoutMs, signal);
+
+    return readUpTo(await reload());
+  });
 };
 
 const handleRead = async (c: HttpRouteContext, deps: RouteDeps): Promise<Response> =>
@@ -194,8 +203,9 @@ const handleTail = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respons
       emit("ready", { durableStreamId: streamId, offset: startOffset });
       let offset = startOffset;
 
-      while (!signal.aborted) {
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail polls sequentially in a bounded long-lived loop
+      const sendNews = async (news: NextNews): Promise<boolean> => {
+        // A stream that is closed gets no more chunks, so its status is read before them.
+        const current = await loadDurableStream(deps.ctx.db, streamId);
         const chunks = await readDurableChunks(deps.ctx.db, streamId, offset, 200);
         const lastChunk = chunks.at(-1);
 
@@ -209,19 +219,26 @@ const handleTail = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respons
               createdAt: chunk.created_at,
             })),
           });
-          continue;
-        }
 
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail checks stream close state sequentially
-        const current = await loadDurableStream(deps.ctx.db, streamId);
+          return false;
+        }
 
         if (current === null || current.status !== "open") {
           emit("eof", { durableStreamId: streamId, offset });
-          break;
+
+          return true;
         }
 
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail waits for new chunks without unbounded recursion
-        await deps.waiters.wait(streamId, deps.longPollTimeoutMs, signal);
+        await news(deps.longPollTimeoutMs, signal);
+
+        return false;
+      };
+
+      let isDone = false;
+
+      while (!isDone && !signal.aborted) {
+        // oxlint-disable-next-line no-await-in-loop -- one batch after the other, in order
+        isDone = await deps.waiters.listen(streamId, sendNews);
       }
     });
   });

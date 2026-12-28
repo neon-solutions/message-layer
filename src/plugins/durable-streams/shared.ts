@@ -153,6 +153,9 @@ export const withDurablePrincipal = async (
   }
 };
 
+/** Resolves on the next `notify`, after the timeout, or when the signal aborts. */
+export type NextNews = (timeoutMs: number, signal: AbortSignal) => Promise<void>;
+
 export class StreamWaiterRegistry {
   private readonly waiters = new Map<string, Set<() => void>>();
 
@@ -170,35 +173,46 @@ export class StreamWaiterRegistry {
     this.waiters.delete(streamId);
   }
 
-  async wait(streamId: string, timeoutMs: number, signal?: AbortSignal): Promise<void> {
+  /**
+   * Runs `check`, which reads the stream and may then wait for the next `notify`. One that came
+   * while `check` was reading ends that wait at once.
+   */
+  async listen<T>(
+    streamId: string,
+    check: (news: NextNews) => Promise<T>,
+  ): Promise<T> {
     const { promise, resolve } = Promise.withResolvers<undefined>();
 
-    const cleanup = () => {
-      clearTimeout(timer);
-      const current = this.waiters.get(streamId);
-
-      current?.delete(onWake);
-
-      if (current !== undefined && current.size === 0) {
-        this.waiters.delete(streamId);
-      }
-
-      signal?.removeEventListener("abort", onWake);
-    };
-
-    const onWake = () => {
-      cleanup();
+    const wake = () => {
       resolve(undefined);
     };
 
-    const timer = setTimeout(onWake, timeoutMs);
     const bucket = this.waiters.get(streamId) ?? new Set<() => void>();
 
     this.waiters.set(streamId, bucket);
-    bucket.add(onWake);
-    signal?.addEventListener("abort", onWake, { once: true });
+    bucket.add(wake);
 
-    await promise;
+    try {
+      return await check(async (timeoutMs, signal) => {
+        const timer = setTimeout(wake, timeoutMs);
+
+        signal.addEventListener("abort", wake, { once: true });
+
+        if (signal.aborted) {
+          wake();
+        }
+
+        await promise;
+        clearTimeout(timer);
+        signal.removeEventListener("abort", wake);
+      });
+    } finally {
+      bucket.delete(wake);
+
+      if (bucket.size === 0 && this.waiters.get(streamId) === bucket) {
+        this.waiters.delete(streamId);
+      }
+    }
   }
 }
 

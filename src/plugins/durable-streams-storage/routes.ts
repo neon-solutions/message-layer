@@ -15,7 +15,7 @@ import {
   safeJsonObject,
   withDurablePrincipal,
 } from "../durable-streams/shared.js";
-import type { StreamWaiterRegistry } from "../durable-streams/shared.js";
+import type { NextNews, StreamWaiterRegistry } from "../durable-streams/shared.js";
 import {
   appendDssChunksTx,
   assertDssReadAccess,
@@ -25,6 +25,7 @@ import {
   loadDssStream,
   readDssChunkRange,
 } from "./store.js";
+import type { DssStreamRow } from "./store.js";
 
 type DssRouteDeps = {
   readonly ctx: PluginRuntimeContext;
@@ -132,28 +133,37 @@ const handleAppend = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Re
 
 const readDssWithLiveWait = async (
   deps: DssRouteDeps,
-  row: NonNullable<Awaited<ReturnType<typeof loadDssStream>>>,
+  row: DssStreamRow,
   query: ReturnType<typeof parseReadStreamQuery>,
   signal: AbortSignal,
 ) => {
-  const readBatch = async (totalChunks: number) =>
-    readDssChunkRange(deps.ctx.service.storage, {
+  const readUpTo = async (latest: DssStreamRow) => ({
+    chunks: await readDssChunkRange(deps.ctx.service.storage, {
       orgId: row.org_id,
       streamId: row.id,
       startOffset: query.offset + 1,
-      endOffset: Math.min(query.offset + query.limit, totalChunks),
-    });
+      endOffset: Math.min(query.offset + query.limit, latest.chunk_count),
+    }),
+    latest,
+  });
 
-  const initial = await readBatch(row.chunk_count);
-
-  if (initial.length === 0 && query.live && row.status === "open") {
-    await deps.waiters.wait(row.id, query.timeoutMs, signal);
-    const latest = (await loadDssStream(deps.ctx.db, row.id)) ?? row;
-
-    return { chunks: await readBatch(latest.chunk_count), latest };
+  if (!query.live) {
+    return readUpTo(row);
   }
 
-  return { chunks: initial, latest: row };
+  const reload = async () => (await loadDssStream(deps.ctx.db, row.id)) ?? row;
+
+  return deps.waiters.listen(row.id, async (news) => {
+    const current = await readUpTo(await reload());
+
+    if (current.chunks.length > 0 || current.latest.status !== "open") {
+      return current;
+    }
+
+    await news(query.timeoutMs, signal);
+
+    return readUpTo(await reload());
+  });
 };
 
 const handleRead = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Response> =>
@@ -201,39 +211,45 @@ const handleTail = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Resp
       emit("ready", { durableStreamId: streamId, offset: startOffset });
       let offset = startOffset;
 
-      while (!signal.aborted) {
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail polls stream metadata sequentially
+      const sendNews = async (news: NextNews): Promise<boolean> => {
         const current = await loadDssStream(deps.ctx.db, streamId);
 
         if (current === null) {
-          break;
+          return true;
         }
 
-        if (offset < current.chunk_count) {
-          // oxlint-disable-next-line no-await-in-loop -- SSE tail reads storage chunks sequentially per batch
-          const batch = await readDssChunkRange(deps.ctx.service.storage, {
-            orgId: principal.orgId,
-            streamId,
-            startOffset: offset + 1,
-            endOffset: current.chunk_count,
-          });
+        const batch = await readDssChunkRange(deps.ctx.service.storage, {
+          orgId: principal.orgId,
+          streamId,
+          startOffset: offset + 1,
+          endOffset: current.chunk_count,
+        });
 
-          const lastChunk = batch.at(-1);
+        const lastChunk = batch.at(-1);
 
-          if (lastChunk !== undefined) {
-            ({ offset } = lastChunk);
-            emit("chunks", { offset, items: batch });
-            continue;
-          }
+        if (lastChunk !== undefined) {
+          ({ offset } = lastChunk);
+          emit("chunks", { offset, items: batch });
+
+          return false;
         }
 
         if (current.status !== "open") {
           emit("eof", { durableStreamId: streamId, offset });
-          break;
+
+          return true;
         }
 
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail waits for new chunks without unbounded recursion
-        await deps.waiters.wait(streamId, deps.longPollTimeoutMs, signal);
+        await news(deps.longPollTimeoutMs, signal);
+
+        return false;
+      };
+
+      let isDone = false;
+
+      while (!isDone && !signal.aborted) {
+        // oxlint-disable-next-line no-await-in-loop -- one batch after the other, in order
+        isDone = await deps.waiters.listen(streamId, sendNews);
       }
     });
   });
