@@ -329,7 +329,10 @@ export const commitDurableStream = async (
     },
   });
 
-/** The backup of a committed stream, which a commit that failed after its message has yet to store. */
+/**
+ * The backup of a closed or committed stream. A commit stores it after its message, so it is
+ * missing while that commit runs and when the storage failed it.
+ */
 export const ensureDurableBackup = async (
   row: DurableStreamRow,
   ctx: PluginRuntimeContext,

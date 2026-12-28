@@ -234,17 +234,18 @@ export const closeDssStreamTx = async (
       closedAt: now,
     };
 
-    await ctx.service.storage.put(
-      dssManifestKey(principal.orgId, streamId),
-      Buffer.from(JSON.stringify(manifest), "utf8"),
-      { contentType: "application/json" },
-    );
-
+    // The upload can't be rolled back, so it comes last.
     await tx.query("UPDATE dss_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?", [
       now,
       now,
       streamId,
     ]);
+
+    await ctx.service.storage.put(
+      dssManifestKey(principal.orgId, streamId),
+      Buffer.from(JSON.stringify(manifest), "utf8"),
+      { contentType: "application/json" },
+    );
 
     return { ...locked, status: "closed" };
   });

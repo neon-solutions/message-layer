@@ -245,7 +245,7 @@ const handleClose = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respon
     return c.json({
       durableStreamId: streamId,
       status: closed.status,
-      backupKey: closed.backup_key,
+      backupKey: await ensureDurableBackup(closed, deps.ctx),
       offset: closed.latest_offset,
     });
   });

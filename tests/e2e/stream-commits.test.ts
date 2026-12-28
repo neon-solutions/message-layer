@@ -41,22 +41,31 @@ const openStream = async (plugin: "durable-streams" | "durable-streams-storage")
 
   server = running;
 
-  const { address, service } = running;
+  const { address, db, service } = running;
   const orgId = await service.createOrg("Streams");
 
   const agent: Principal = {
     actorId: await service.createActor(orgId, "agent", "writer"),
     orgId,
-    scopes: ["channel:create", "message:append"],
+    scopes: ["channel:create", "grant:create", "message:append"],
     provider: "test",
   };
 
-  const channel = await service.createChannel(agent, "output", "public");
+  const channel = await service.createChannel(agent, "output", "private");
 
-  const call = async (method: "GET" | "POST", path: string, body?: object) => {
+  /** An agent that may write every stream of the org and isn't in the channel. */
+  const grantWrite = async (): Promise<Principal> => {
+    const actorId = await service.createActor(orgId, "agent", "guest");
+
+    await service.createGrant(agent, actorId, "org", orgId, "durable_stream:write");
+
+    return { actorId, orgId, scopes: [], provider: "test" };
+  };
+
+  const call = async (method: "GET" | "POST", path: string, body?: object, caller = agent) => {
     const response = await fetch(`${address}/v1/${plugin}${path}`, {
       method,
-      headers: { "x-principal": JSON.stringify(agent), "content-type": "application/json" },
+      headers: { "x-principal": JSON.stringify(caller), "content-type": "application/json" },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
 
@@ -74,10 +83,10 @@ const openStream = async (plugin: "durable-streams" | "durable-streams-storage")
     return messages.map(({ parts }) => parts.map(({ payload }) => payload));
   };
 
-  return { append, call, orgId, path, posted, storage };
+  return { append, call, db, grantWrite, orgId, path, posted, storage };
 };
 
-test("a commit whose backup fails is finished by the next commit", async () => {
+test.each(["commit", "close"])("a commit whose backup fails is finished by a %s", async (route) => {
   const { append, call, path, posted, storage } = await openStream("durable-streams");
 
   await append("all of it");
@@ -89,14 +98,14 @@ test("a commit whose backup fails is finished by the next commit", async () => {
   expect(head.body).toMatchObject({ status: "committed", backupKey: null });
 
   storage.isDown = false;
-  const again = await call("POST", `${path}/commit`);
+  const again = await call("POST", `${path}/${route}`);
 
-  expect(again).toMatchObject({
-    status: 200,
-    body: { status: "committed", committedMessageId: head.body.committedMessageId },
-  });
+  expect(again).toMatchObject({ status: 200, body: { status: "committed" } });
   expect(await storage.get(again.body.backupKey)).not.toBeNull();
-  expect((await call("GET", `${path}/head`)).body.backupKey).toBe(again.body.backupKey);
+  expect((await call("GET", `${path}/head`)).body).toMatchObject({
+    backupKey: again.body.backupKey,
+    committedMessageId: head.body.committedMessageId,
+  });
   expect(await posted()).toEqual([[{ text: "all of it" }]]);
 });
 
@@ -116,6 +125,15 @@ test.each(["durable-streams", "durable-streams-storage"] as const)(
   },
 );
 
+test("a close that the database refuses stores no manifest", async () => {
+  const { append, call, db, orgId, path, storage } = await openStream("durable-streams-storage");
+
+  await append("a");
+  await db.query("ALTER TABLE dss_streams ADD CONSTRAINT stays_open CHECK (status <> 'closed')");
+  expect((await call("POST", `${path}/close`)).status).toBe(500);
+  expect(await storage.get(`${orgId}/dss${path}/manifest.json`)).toBeNull();
+});
+
 test("a commit refuses to post a text with a chunk missing", async () => {
   const { append, call, orgId, path, posted, storage } = await openStream(
     "durable-streams-storage",
@@ -133,4 +151,23 @@ test("a commit refuses to post a text with a chunk missing", async () => {
   await storage.put(key, Buffer.from("nothing"), { contentType: "text/plain" });
   expect((await call("POST", `${path}/commit`)).status).toBe(200);
   expect(await posted()).toEqual([[{ text: "delete nothing" }]]);
+});
+
+test("a repeated commit doesn't tell a writer without access how long the text is", async () => {
+  const { append, call, grantWrite, path } = await openStream("durable-streams-storage");
+  const guest = await grantWrite();
+
+  await append("secret answer");
+  const { body } = await call("POST", `${path}/commit`);
+
+  expect(body).toMatchObject({ chunkCount: 1, byteCount: 13 });
+  expect((await call("GET", `${path}/head`, undefined, guest)).status).toBe(403);
+  expect(await call("POST", `${path}/commit`, {}, guest)).toEqual({
+    status: 200,
+    body: {
+      durableStreamId: path.slice(1),
+      status: "committed",
+      committedMessageId: body.committedMessageId,
+    },
+  });
 });

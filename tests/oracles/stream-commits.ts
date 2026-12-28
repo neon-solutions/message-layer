@@ -65,8 +65,8 @@ export type StreamState = {
   readonly status: "open" | "closed" | "committed";
   readonly chunks: readonly string[];
   readonly message: string | null;
-  /** How many chunks the stored backup counts. */
-  readonly backup: number | null;
+  /** The text of the backup, or the number of chunks where a manifest only counts them. */
+  readonly backup: string | number | null;
 };
 
 export const initialState = (): StreamState => ({
@@ -80,6 +80,9 @@ type Step = { readonly outcome: string; readonly state: StreamState };
 
 const chunkTexts = (label: string, count: number): string[] =>
   Array.from({ length: count }, (_, index) => `[${label}.${index}]`);
+
+const backupOf = (store: Store, chunks: readonly string[]): string | number =>
+  store === "rows" ? chunks.join("") : chunks.length;
 
 const step = (store: Store, state: StreamState, op: StreamOp, label: string): Step => {
   switch (op.kind) {
@@ -95,7 +98,7 @@ const step = (store: Store, state: StreamState, op: StreamOp, label: string): St
     case "close": {
       const closed: StreamState =
         state.status === "open"
-          ? { ...state, status: "closed", backup: state.chunks.length }
+          ? { ...state, status: "closed", backup: backupOf(store, state.chunks) }
           : state;
 
       return { outcome: `${closed.status} with ${closed.chunks.length}`, state: closed };
@@ -113,7 +116,7 @@ const step = (store: Store, state: StreamState, op: StreamOp, label: string): St
                 ...state,
                 status: "committed",
                 message: state.chunks.join(""),
-                backup: store === "rows" ? state.chunks.length : state.backup,
+                backup: store === "rows" ? backupOf(store, state.chunks) : state.backup,
               }
             : state,
       };
@@ -165,7 +168,7 @@ export type SettledStream = {
   readonly count: number;
   readonly chunks: readonly string[];
   readonly messages: readonly string[];
-  readonly backup: number | null;
+  readonly backup: string | number | null;
 };
 
 const settledView = (state: StreamState): SettledStream => ({
@@ -417,7 +420,7 @@ const readBackup = async (
   store: Store,
   orgId: string,
   streamId: string,
-): Promise<number | null> => {
+): Promise<string | number | null> => {
   const key =
     store === "rows"
       ? `${orgId}/du/durable-stream-${streamId}`
@@ -432,7 +435,9 @@ const readBackup = async (
   const parsed: unknown = JSON.parse(object.content.toString("utf8"));
 
   return store === "rows"
-    ? Schema.decodeUnknownSync(ChunksSchema)(parsed).chunks.length
+    ? Schema.decodeUnknownSync(ChunksSchema)(parsed)
+        .chunks.map(({ text }) => text)
+        .join("")
     : Schema.decodeUnknownSync(ManifestSchema)(parsed).chunkCount;
 };
 
@@ -477,7 +482,11 @@ const outcomeOf = (op: StreamOp, reply: Reply, messageIds: readonly string[]): s
       return `appended up to ${String(body.offset)}`;
     }
     case "close": {
-      return `${String(body.status)} with ${String(body.offset ?? body.chunkCount)}`;
+      const hasBackup = "chunkCount" in body || typeof body.backupKey === "string";
+
+      return hasBackup
+        ? `${String(body.status)} with ${String(body.offset ?? body.chunkCount)}`
+        : `${String(body.status)} without a backup`;
     }
     case "commit": {
       const position = messageIds.indexOf(requireString(reply, "committedMessageId")) + 1;

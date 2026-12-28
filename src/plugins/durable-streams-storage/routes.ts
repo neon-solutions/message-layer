@@ -297,8 +297,9 @@ const handleCommit = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Re
       status: committed.status,
       committedMessageId: committed.committed_message_id,
       streamSeq: message?.streamSeq,
-      chunkCount: committed.chunk_count,
-      byteCount: committed.byte_count,
+      // Whoever repeats the commit may write the stream and still not be allowed to read it.
+      chunkCount: message === null ? undefined : committed.chunk_count,
+      byteCount: message === null ? undefined : committed.byte_count,
     });
   });
 
