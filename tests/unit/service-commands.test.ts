@@ -368,6 +368,52 @@ describe("command invocation — short/long form resolution", () => {
     expect(invoked?.payload.ownerActorId).toBe(app1.actorId);
   });
 
+  test("every command of one message is resolved on its own", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel("public");
+    const bot1 = await principalFor(harness.service, orgId, "bot1", "app");
+    const bot2 = await principalFor(harness.service, orgId, "bot2", "app");
+
+    const register = async (owner: typeof bot1, name: string, scope?: string) => {
+      const { commandId, requestId } = await harness.service.registerCommand(owner, {
+        name,
+        ...(scope === undefined ? {} : { channelId: scope }),
+      });
+      await harness.service.resolvePermissionRequest(admin, requestId, true);
+      return commandId;
+    };
+
+    const orgPing = await register(bot1, "ping");
+    const channelPing = await register(bot2, "ping", channelId);
+    const deploy = await register(bot2, "deploy");
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const invoked: Array<[unknown, unknown, unknown]> = [];
+    harness.bus.subscribe((e) => {
+      if (e.type === "command.invoked") {
+        invoked.push([e.payload.command, e.payload.commandId, e.payload.ownerActorId]);
+      }
+    });
+
+    await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: ["deploy", "ping", "bot1:ping", "bot1:deploy", "missing", "deploy"].map((command) => ({
+        type: "command" as const,
+        payload: { command },
+      })),
+      idempotencyKey: "several-commands",
+    });
+
+    expect(invoked).toEqual([
+      ["deploy", deploy, bot2.actorId],
+      ["ping", channelPing, bot2.actorId],
+      ["bot1:ping", orgPing, bot1.actorId],
+      ["bot1:deploy", null, null],
+      ["missing", null, null],
+      ["deploy", deploy, bot2.actorId],
+    ]);
+  });
+
   test("unregistered command passes through with null commandId and ownerActorId (backward compat)", async () => {
     const { admin, channelId } = await bootstrapChannel();
     await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");

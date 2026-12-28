@@ -225,6 +225,29 @@ describe("service.appendMessage", () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
+  test("of several mentions, the first one that is not allowed names the refusal", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel("private");
+    const member = await principalFor(harness.service, orgId, "member");
+    await harness.service.addChannelMember(admin, channelId, member.actorId);
+    const nonMember = await principalFor(harness.service, orgId, "non-member");
+
+    const mention = (...actorIds: readonly string[]) =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: actorIds.map((actorId) => ({ type: "mention" as const, payload: { actorId } })),
+        idempotencyKey: `mentions-${actorIds.join("-")}`,
+      });
+
+    await expect(mention(member.actorId, nonMember.actorId, "missing")).rejects.toThrow(
+      `cannot mention actor without private stream access: ${nonMember.actorId}`,
+    );
+    await expect(mention(member.actorId, "missing", nonMember.actorId)).rejects.toThrow(
+      "mentioned actor is not in principal org: missing",
+    );
+    await expect(mention(member.actorId, member.actorId)).resolves.toMatchObject({ streamSeq: 1 });
+  });
+
   test("requires command:invoke for command parts", async () => {
     const { orgId, channelId, admin } = await bootstrapChannel("public");
     const bob = await principalFor(harness.service, orgId, "bob");

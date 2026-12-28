@@ -1,24 +1,21 @@
 import { Effect, Predicate, Schema } from "effect";
 import type { SqlReader } from "./db.js";
 import { ValidationFailedError } from "./errors.js";
-import type { PrivacyApi } from "./privacy.js";
 import { JsonRecordSchema } from "./schemas.js";
 import type { JsonObject, MessagePart, Principal, Visibility } from "./schemas.js";
 import type { AppendMessageInput, PermissionRequestContext } from "./types.js";
 
-const IdRowSchema = Schema.Struct({ id: Schema.String });
-const ActorOrgRowSchema = Schema.Struct({ id: Schema.String, org_id: Schema.String });
-const OwnerDisplayRowSchema = Schema.Struct({ id: Schema.String, display_name: Schema.String });
-
-const LongFormCommandRowSchema = Schema.Struct({
+const MentionedActorRowSchema = Schema.Struct({
   id: Schema.String,
-  owner_actor_id: Schema.String,
+  is_member: Schema.Boolean,
 });
 
-const ShortFormCommandRowSchema = Schema.Struct({
+const ActiveCommandRowSchema = Schema.Struct({
   id: Schema.String,
-  owner_actor_id: Schema.String,
+  name: Schema.String,
   channel_id: Schema.NullOr(Schema.String),
+  owner_actor_id: Schema.String,
+  display_name: Schema.String,
 });
 
 export type MentionPartInput = {
@@ -92,86 +89,50 @@ export const buildCommandInvokeRequestContext = (
   })),
 });
 
-const resolveLongFormCommand = (
-  db: SqlReader,
-  input: {
-    readonly orgId: string;
-    readonly channelId: string;
-    readonly ownerName: string;
-    readonly commandName: string;
-  },
-) =>
-  Effect.gen(function* () {
-    const ownerRow = yield* db.queryRowOne(
-      "SELECT id FROM actors WHERE org_id=? AND display_name=? LIMIT 1",
-      [input.orgId, input.ownerName],
-      IdRowSchema,
-    );
+type ActiveCommandRow = typeof ActiveCommandRowSchema.Type;
 
-    if (ownerRow === null) {
-      return { commandId: null, ownerActorId: null };
-    }
-
-    const cmdRow = yield* db.queryRowOne(
-      `SELECT id, owner_actor_id FROM registered_commands
-        WHERE org_id=? AND owner_actor_id=? AND name=? AND status='active'
-        ORDER BY CASE WHEN channel_id=? THEN 0 ELSE 1 END ASC
-        LIMIT 1`,
-      [input.orgId, ownerRow.id, input.commandName, input.channelId],
-      LongFormCommandRowSchema,
-    );
-
-    return cmdRow === null
-      ? { commandId: null, ownerActorId: null }
-      : { commandId: cmdRow.id, ownerActorId: cmdRow.owner_actor_id };
-  });
-
-const resolveSingleCommand = (
-  db: SqlReader,
-  orgId: string,
+/** The rows a command's name can mean, the ones of the channel before the ones of the org. */
+const commandCandidates = (
+  rows: readonly ActiveCommandRow[],
   channelId: string,
   { ownerName, commandName }: RequestedCommand,
-) =>
-  Effect.gen(function* () {
-    if (ownerName !== null) {
-      return yield* resolveLongFormCommand(db, { orgId, channelId, ownerName, commandName });
-    }
+): readonly ActiveCommandRow[] => {
+  const named = rows.filter((row) => row.name === commandName);
+  const ofChannel = named.filter((row) => row.channel_id === channelId);
 
-    const cmdRows = yield* db.queryRows(
-      `SELECT id, owner_actor_id, channel_id FROM registered_commands
-        WHERE org_id=? AND name=? AND status='active'
-          AND (channel_id=? OR channel_id IS NULL)`,
-      [orgId, commandName, channelId],
-      ShortFormCommandRowSchema,
-    );
+  if (ownerName !== null) {
+    return [...ofChannel, ...named].filter((row) => row.display_name === ownerName).slice(0, 1);
+  }
 
-    const channelScoped = cmdRows.filter((row) => row.channel_id !== null);
-    const orgScoped = cmdRows.filter((row) => row.channel_id === null);
-    const candidates = channelScoped.length > 0 ? channelScoped : orgScoped;
+  return ofChannel.length > 0 ? ofChannel : named.filter((row) => row.channel_id === null);
+};
 
-    if (candidates.length > 1) {
-      const ownerIds = candidates.map((row) => row.owner_actor_id);
-      const placeholders = ownerIds.map(() => "?").join(",");
+const resolveCommand = (
+  rows: readonly ActiveCommandRow[],
+  channelId: string,
+  requested: RequestedCommand,
+) => {
+  const candidates = commandCandidates(rows, channelId, requested);
+  const { commandName } = requested;
 
-      const ownerRows = yield* db.queryRows(
-        `SELECT id, display_name FROM actors WHERE id IN (${placeholders})`,
-        ownerIds,
-        OwnerDisplayRowSchema,
-      );
+  if (candidates.length > 1) {
+    const names = candidates.map((row) => `${row.display_name}:${commandName}`).join(", ");
 
-      const names = ownerRows.map((row) => `${row.display_name}:${commandName}`).join(", ");
-
-      return yield* ValidationFailedError.make({
+    return Effect.fail(
+      ValidationFailedError.make({
         message: `ambiguous command '${commandName}'; use long form — e.g. ${names}`,
-      });
-    }
+      }),
+    );
+  }
 
-    const single = candidates.at(0);
+  const single = candidates.at(0);
 
-    return single === undefined
-      ? { commandId: null, ownerActorId: null }
-      : { commandId: single.id, ownerActorId: single.owner_actor_id };
+  return Effect.succeed<CommandPartInput>({
+    ...requested,
+    commandId: single?.id ?? null,
+    ownerActorId: single?.owner_actor_id ?? null,
   });
+};
 
 const parseCommandPart = (payload: JsonObject, partIndex: number) =>
   Effect.gen(function* () {
@@ -306,61 +267,87 @@ export const parseMessageTargets = (
     return { mentions, commands };
   });
 
+/** One query for all commands, because the caller holds the org's lock. */
 export const resolveCommands = (
   db: SqlReader,
   principal: Principal,
   channelId: string,
   commands: readonly RequestedCommand[],
 ) =>
-  Effect.forEach(
-    commands,
-    (requested) =>
-      resolveSingleCommand(db, principal.orgId, channelId, requested).pipe(
-        Effect.map((resolved): CommandPartInput => ({ ...requested, ...resolved })),
-      ),
-    { concurrency: 1 },
-  );
+  Effect.gen(function* () {
+    if (commands.length === 0) {
+      return [];
+    }
+
+    const rows = yield* db.queryRows(
+      `SELECT c.id, c.name, c.channel_id, c.owner_actor_id, a.display_name
+         FROM registered_commands c
+         JOIN actors a ON a.id=c.owner_actor_id
+        WHERE c.org_id=? AND c.status='active'
+          AND c.name IN (SELECT jsonb_array_elements_text(?::jsonb))`,
+      [principal.orgId, JSON.stringify(commands.map(({ commandName }) => commandName))],
+      ActiveCommandRowSchema,
+    );
+
+    return yield* Effect.forEach(
+      commands,
+      (requested) => resolveCommand(rows, channelId, requested),
+      { concurrency: 1 },
+    );
+  });
 
 export type AssertMentionableInput = {
   readonly db: SqlReader;
-  readonly privacy: PrivacyApi;
   readonly principal: Principal;
   readonly resolved: { readonly channelId: string; readonly visibility: Visibility };
   readonly mentions: readonly MentionPartInput[];
 };
 
-/** A mention may only name an actor of the org who can read the stream. */
-export const assertMentionable = (input: AssertMentionableInput) =>
-  Effect.forEach(
-    input.mentions,
-    ({ actorId }) =>
-      Effect.gen(function* () {
-        const actor = yield* input.db.queryRowOne(
-          "SELECT id,org_id FROM actors WHERE id=?",
-          [actorId],
-          ActorOrgRowSchema,
-        );
+/**
+ * A mention may only name an actor of the org who can read the stream. One query for all
+ * mentions, because the caller holds the org's lock.
+ */
+export const assertMentionable = ({
+  db,
+  principal,
+  resolved,
+  mentions,
+}: AssertMentionableInput) =>
+  Effect.gen(function* () {
+    if (mentions.length === 0) {
+      return;
+    }
 
-        if (actor === null || actor.org_id !== input.principal.orgId) {
-          return yield* ValidationFailedError.make({
-            message: `mentioned actor is not in principal org: ${actorId}`,
-          });
-        }
+    const rows = yield* db.queryRows(
+      `SELECT a.id, EXISTS (
+          SELECT 1 FROM memberships m
+           WHERE m.org_id=a.org_id AND m.actor_id=a.id AND m.channel_id=?
+        ) AS is_member
+         FROM actors a
+        WHERE a.org_id=? AND a.id IN (SELECT jsonb_array_elements_text(?::jsonb))`,
+      [
+        resolved.channelId,
+        principal.orgId,
+        JSON.stringify(mentions.map(({ actorId }) => actorId)),
+      ],
+      MentionedActorRowSchema,
+    );
 
-        if (input.resolved.visibility === "private") {
-          const visible = yield* input.privacy.isChannelMember(
-            input.principal.orgId,
-            actorId,
-            input.resolved.channelId,
-            input.db,
-          );
+    const isMember = new Map(rows.map((row) => [row.id, row.is_member]));
 
-          if (!visible) {
-            return yield* ValidationFailedError.make({
-              message: `cannot mention actor without private stream access: ${actorId}`,
-            });
-          }
-        }
-      }),
-    { concurrency: 1, discard: true },
-  );
+    for (const { actorId } of mentions) {
+      const member = isMember.get(actorId);
+
+      if (member === undefined) {
+        return yield* ValidationFailedError.make({
+          message: `mentioned actor is not in principal org: ${actorId}`,
+        });
+      }
+
+      if (resolved.visibility === "private" && !member) {
+        return yield* ValidationFailedError.make({
+          message: `cannot mention actor without private stream access: ${actorId}`,
+        });
+      }
+    }
+  });

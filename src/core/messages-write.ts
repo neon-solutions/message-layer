@@ -394,7 +394,6 @@ export const appendMessageInTx = (
 
     yield* assertMentionable({
       db: tx,
-      privacy: deps.privacy,
       principal,
       resolved,
       mentions: targets.mentions,
