@@ -49,11 +49,11 @@ const LAW = "ml-stream-commits";
 const withLosableConnection = (
   db: SqlDatabase,
 ): { readonly db: SqlDatabase; readonly cut: () => Promise<void> } => {
-  let end: ((error: Error) => void) | undefined;
+  let end = (): void => undefined;
 
   return {
     cut: async () => {
-      end?.(new Error("Connection terminated unexpectedly"));
+      end();
     },
     db: {
       adapter: db.adapter,
@@ -62,14 +62,24 @@ const withLosableConnection = (
       close: async () => db.close?.(),
       tx: async (body) =>
         db.tx(async (tx) => {
-          const lost = Promise.withResolvers<never>();
+          const connection = Promise.withResolvers<never>();
+          const error = new Error("Connection terminated unexpectedly");
+          let isLost = false;
 
-          end = lost.reject;
+          end = () => {
+            isLost = true;
+            connection.reject(error);
+          };
 
-          return Promise.race([
-            lost.promise,
-            body({ query: async (...args) => Promise.race([lost.promise, tx.query(...args)]) }),
-          ]);
+          const query: SqlDatabase["query"] = async (...args) => {
+            if (isLost) {
+              throw error;
+            }
+
+            return tx.query(...args);
+          };
+
+          return Promise.race([connection.promise, body({ query })]);
         }),
     },
   };

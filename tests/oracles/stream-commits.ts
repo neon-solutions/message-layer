@@ -371,7 +371,7 @@ const shapes = [
   {
     name: "a lost close uploads after another close",
     enters: ["a lost close uploads after another close"],
-    rounds: [[append()], [lost("close"), append()], [lost("close"), close], [commit("owner")]],
+    rounds: [[append()], [lost("close"), append(), close], [close], [commit("owner")]],
   },
 ] satisfies readonly {
   readonly name: string;
