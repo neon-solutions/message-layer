@@ -22,8 +22,8 @@
  *
  * The model is the origin itself: what a side holds of its own messages after the last write. The
  * link loses requests, answers 503 for the peer, or loses the answers to requests that the peer
- * handled. The operations of a round
- * run at once, so posts, edits and redactions land in the middle of deliveries.
+ * handled. The operations of a round run at once, so posts, edits and redactions land in the middle
+ * of deliveries.
  *
  * Each side runs two hosts on one database, which send and receive in turns.
  *
@@ -757,7 +757,7 @@ oracleProperty({
       "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order, and no content that was redacted.",
     authority:
       "website/docs/plugins/streams-and-integrations.mdx (connect: delivered in order and retried until the peer accepts; edits and redactions change the peer's copy too)",
-    limits: "Text messages, one host per side, and a link that works in the end.",
+    limits: "Text messages, two hosts per side on one database, and a link that works in the end.",
   },
   owns: [
     "src/plugins/connect/outbound.ts#flushLink",
