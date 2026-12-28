@@ -13,7 +13,7 @@ import {
   type ConnectKeyPair,
 } from "../../src/plugins/connect.js";
 import { digestOf, readPrivateKey, signDelivery } from "../../src/plugins/connect/signing.js";
-import { findOrLink, holdLease, rejectMessage, releaseLease } from "../../src/plugins/connect/store.js";
+import { acquireLease, findOrLink, rejectMessage } from "../../src/plugins/connect/store.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import { MessageLayer } from "../../src/service.js";
 import type { MessagePart, MessageRecord, Principal, Visibility } from "../../src/types.js";
@@ -683,14 +683,14 @@ describe("overlapping work", () => {
     const globexConnect = await embed(globex, acme);
     await say(acme, "one");
     await say(acme, "two");
-    await holdLease(acme, CONNECTION_ID, { owner: "crashed", durationMs: 60_000 });
+    await acquireLease(acme, CONNECTION_ID, { owner: "crashed", durationMs: 60_000 });
     await connect.flush();
     expect(await connect.status()).toMatchObject([{ pendingStreams: 1, lastError: null }]);
 
-    await holdLease(acme, CONNECTION_ID, { owner: "crashed", durationMs: -1 });
+    await acme.db.query("UPDATE connect_connections SET lease_until='2000'");
     await serve(globex, async (request) => {
       const response = await globexConnect.fetch(request);
-      await acme.db.query("UPDATE connect_connections SET lease_owner='other', lease_until='9999'");
+      await acme.db.query("UPDATE connect_connections SET lease_owner=NULL, lease_until=NULL");
       return response;
     });
     await connect.flush();
@@ -699,7 +699,6 @@ describe("overlapping work", () => {
       { pendingStreams: 1, lastError: expect.stringContaining("another host") },
     ]);
 
-    await releaseLease(acme, CONNECTION_ID, "other");
     await connect.flush();
     expect(texts(await read(globex))).toEqual(["one", "two"]);
   });
@@ -722,6 +721,61 @@ describe("overlapping work", () => {
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0 }]);
   });
 
+  test("a message redacted while its attachment is being refused is not sent again", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const bodies: string[] = [];
+    const secret = await say(acme, "secret");
+    await serve(globex, async (request) => {
+      bodies.push(await request.text());
+      await acme.service.redactMessage(
+        { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
+        secret.messageId,
+      );
+      return new Response("too large", { status: 413 });
+    });
+    await connect.flush();
+    expect(bodies).toHaveLength(1);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+  });
+
+  test("a busy channel doesn't hold back a waiting thread", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    const order: string[] = [];
+    await serve(globex, async (request) => {
+      const body = (await request.clone().json()) as { message: { parts: [{ text: string }] } };
+      order.push(body.message.parts[0].text);
+      if (order.length === 1) await say(acme, "later");
+      return globexConnect.fetch(request);
+    });
+    const topic = await say(acme, "topic");
+    const thread = await acme.service.createThread(acme.admin, acme.channelId, topic.messageId);
+    await acme.service.appendMessage(acme.admin, {
+      streamId: thread,
+      streamType: "thread",
+      parts: [{ type: "text", payload: { text: "reply" } }],
+      idempotencyKey: "reply",
+    });
+    await connect.flush();
+    expect(order).toEqual(["topic", "reply", "later"]);
+  });
+
+  test("a failed release doesn't hide why sending failed", async () => {
+    const { acme, globex } = await createPair();
+    const logs: string[] = [];
+    const connect = await embed(acme, globex, { logger: (line) => logs.push(line) });
+    await say(acme, "one");
+    await serve(globex, async () => {
+      await acme.db.query("ALTER TABLE connect_connections RENAME TO connect_offline");
+      return new Response("down", { status: 503 });
+    });
+    await connect.flush();
+    expect(logs[0]).toContain("could not release the lease");
+    expect(logs[1]).toContain("peer answered 503");
+  });
+
   test("a message received on one connection is not sent on another for the same channel", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);
@@ -738,8 +792,17 @@ describe("overlapping work", () => {
       connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
     });
     await connect.fetch(signed(globex, acme, deliveryOf("r2", "more from globex")));
+    const [, latest] = await read(acme);
+    const thread = await acme.service.createThread(acme.admin, acme.channelId, latest!.id);
+    await acme.service.appendMessage(acme.admin, {
+      streamId: thread,
+      streamType: "thread",
+      parts: [{ type: "text", payload: { text: "for globex only" } }],
+      idempotencyKey: "reply",
+    });
     await replacement.flush();
     expect(sent).toEqual([]);
+    expect(await replacement.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 
   test("a retry after a failed append reuses the attachment", async () => {

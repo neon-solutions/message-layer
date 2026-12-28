@@ -218,23 +218,47 @@ export const isRedacted = async (deps: ConnectDeps, messageId: string): Promise<
   return rows.length > 0;
 };
 
+export type Lease = { readonly owner: string; readonly durationMs: number };
+
 /**
- * Takes or renews the right to send for a connection. Without it, two hosts would send the same
- * page and one could deliver a message the other already recorded as rejected.
+ * Takes the right to send for a connection. Without it, two hosts would send the same page and one
+ * could deliver a message the other already recorded as rejected.
  */
-export const holdLease = async (
+export const acquireLease = async (
   deps: ConnectDeps,
   connectionId: string,
-  lease: { readonly owner: string; readonly durationMs: number },
+  lease: Lease,
 ): Promise<boolean> => {
   const now = Date.now();
 
   const { rows } = await deps.db.query(
     `UPDATE connect_connections SET lease_owner = ?, lease_until = ?
-      WHERE id = ? AND (lease_owner = ? OR lease_until IS NULL OR lease_until < ?)
+      WHERE id = ? AND (lease_until IS NULL OR lease_until < ?)
       RETURNING id`,
     [
       lease.owner,
+      new Date(now + lease.durationMs).toISOString(),
+      connectionId,
+      new Date(now).toISOString(),
+    ],
+  );
+
+  return rows.length > 0;
+};
+
+/** False once the lease ran out, even if it is free: another host may have sent since. */
+export const renewLease = async (
+  deps: ConnectDeps,
+  connectionId: string,
+  lease: Lease,
+): Promise<boolean> => {
+  const now = Date.now();
+
+  const { rows } = await deps.db.query(
+    `UPDATE connect_connections SET lease_until = ?
+      WHERE id = ? AND lease_owner = ? AND lease_until >= ?
+      RETURNING id`,
+    [
       new Date(now + lease.durationMs).toISOString(),
       connectionId,
       lease.owner,
@@ -323,6 +347,10 @@ export const pendingStreams = async (
          LEFT JOIN connect_links a
            ON a.connection_id = k.id AND a.kind = 'actor' AND a.local_id = p.actor_id
         WHERE k.id = ?
+          -- A thread on another connection's message belongs to that connection's peer.
+          AND NOT EXISTS (
+            SELECT 1 FROM connect_links o
+             WHERE o.kind = 'actor' AND o.local_id = p.actor_id AND o.connection_id <> k.id)
      )
      SELECT s.stream_id, s.stream_type, s.parent_message_id,
             COALESCE(cur.sent_seq, s.first_seq) AS after_seq, n.next_seq - 1 AS last_seq

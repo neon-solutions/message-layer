@@ -10,8 +10,8 @@ import type { Delivery, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, signDelivery } from "./signing.js";
 import {
+  acquireLease,
   advanceCursor,
-  holdLease,
   isMember,
   isRedacted,
   pendingStreams,
@@ -19,8 +19,9 @@ import {
   rejectMessage,
   releaseLease,
   remoteIdsByActor,
+  renewLease,
 } from "./store.js";
-import type { ConnectDeps, Link, PendingStream } from "./store.js";
+import type { ConnectDeps, Lease, Link, PendingStream } from "./store.js";
 
 const PAGE_SIZE = 50;
 
@@ -31,7 +32,7 @@ export type OutboundOptions = {
   readonly logger: (message: string) => void;
 };
 
-type Lease = { readonly owner: string; readonly durationMs: number };
+type SendOptions = OutboundOptions & { readonly lease: Lease };
 
 type Author = Delivery["message"]["author"];
 
@@ -171,11 +172,13 @@ const buildDelivery = async (
   };
 };
 
+type DeliveryResult = { readonly status: number; readonly reason: string };
+
 const postDelivery = async (
   link: Link,
   delivery: Delivery,
   options: OutboundOptions,
-): Promise<{ readonly status: number; readonly reason: string }> => {
+): Promise<DeliveryResult> => {
   const body = JSON.stringify(delivery);
   const digest = digestOf(Buffer.from(body));
   const timestamp = String(Math.floor(Date.now() / 1000));
@@ -209,39 +212,8 @@ const postDelivery = async (
   return { status: response.status, reason: `peer answered ${response.status}: ${reply.slice(0, 300)}` };
 };
 
-const sendMessage = async (
-  deps: ConnectDeps,
-  link: Link,
-  message: OutgoingMessage,
-  options: OutboundOptions,
-): Promise<void> => {
-  const { streamId } = message.stream;
-  const { streamSeq: seq } = message.record;
-
-  const full = await postDelivery(
-    link,
-    await buildDelivery(deps, link, message, options.maxArtifactBytes),
-    options,
-  );
-
-  const result =
-    full.status === 413
-      ? await postDelivery(link, await buildDelivery(deps, link, message, 0), options)
-      : full;
-
-  if (result.status === 200) {
-    await advanceCursor(deps.db, link.id, streamId, seq);
-  } else if (result.status === 413 || result.status === 422) {
-    await rejectMessage(deps, link.id, { streamId, seq }, result.reason);
-    options.logger(`[connect] ${link.id}: message ${message.record.id} rejected: ${result.reason}`);
-  } else {
-    throw new Error(result.reason);
-  }
-};
-
-/** Things that can change while earlier messages of the page are being sent. */
 const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promise<void> => {
-  if (!(await holdLease(deps, link.id, lease))) {
+  if (!(await renewLease(deps, link.id, lease))) {
     throw new Error("another host took over sending");
   }
 
@@ -250,18 +222,59 @@ const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promi
   }
 };
 
+/** Null when the message was redacted, which can happen until the moment it is sent. */
+const attemptDelivery = async (
+  deps: ConnectDeps,
+  link: Link,
+  message: OutgoingMessage,
+  options: SendOptions,
+): Promise<DeliveryResult | null> => {
+  const delivery = await buildDelivery(deps, link, message, options.maxArtifactBytes);
+
+  await assertMaySend(deps, link, options.lease);
+
+  return (await isRedacted(deps, message.record.id)) ? null : postDelivery(link, delivery, options);
+};
+
+const sendMessage = async (
+  deps: ConnectDeps,
+  link: Link,
+  message: OutgoingMessage,
+  options: SendOptions,
+): Promise<void> => {
+  const { streamId } = message.stream;
+  const { id, streamSeq: seq } = message.record;
+  const full = await attemptDelivery(deps, link, message, options);
+
+  const result =
+    full?.status === 413
+      ? await attemptDelivery(deps, link, message, { ...options, maxArtifactBytes: 0 })
+      : full;
+
+  if (result === null || result.status === 200) {
+    await advanceCursor(deps.db, link.id, streamId, seq);
+  } else if (result.status === 413 || result.status === 422) {
+    await rejectMessage(deps, link.id, { streamId, seq }, result.reason);
+    options.logger(`[connect] ${link.id}: message ${id} rejected: ${result.reason}`);
+  } else {
+    throw new Error(result.reason);
+  }
+};
+
 const flushStream = async (
   deps: ConnectDeps,
   link: Link,
   stream: PendingStream,
-  options: OutboundOptions & { readonly lease: Lease },
+  options: SendOptions,
 ): Promise<void> => {
-  const records = await deps.service.listMessages(link.principal, stream.streamId, {
+  const page = await deps.service.listMessages(link.principal, stream.streamId, {
     streamType: stream.streamType,
     afterSeq: stream.afterSeq,
     limit: PAGE_SIZE,
   });
 
+  // Later messages wait for the next pass, so a busy channel can't hold back its threads.
+  const records = page.filter((record) => record.streamSeq <= stream.lastSeq);
   const last = records.at(-1);
 
   if (last === undefined) {
@@ -283,13 +296,7 @@ const flushStream = async (
   await mapInOrder(records, async (record) => {
     const author = authors.get(record.actorId);
 
-    if (author === undefined || received.has(record.actorId)) {
-      return;
-    }
-
-    await assertMaySend(deps, link, options.lease);
-
-    if (!(await isRedacted(deps, record.id))) {
+    if (author !== undefined && !record.redacted && !received.has(record.actorId)) {
       await sendMessage(deps, link, { record, stream, author, remoteActors }, options);
     }
   });
@@ -306,7 +313,7 @@ export const flushLink = async (
 ): Promise<void> => {
   const lease: Lease = { owner: randomUUID(), durationMs: 2 * options.timeoutMs + 30_000 };
 
-  if (!(await holdLease(deps, link.id, lease))) {
+  if (!(await acquireLease(deps, link.id, lease))) {
     return;
   }
 
@@ -315,7 +322,12 @@ export const flushLink = async (
       flushStream(deps, link, stream, { ...options, lease }),
     );
   } finally {
-    await releaseLease(deps, link.id, lease.owner);
+    try {
+      await releaseLease(deps, link.id, lease.owner);
+    } catch (error) {
+      // It runs out on its own, and throwing here would hide why sending failed.
+      options.logger(`[connect] ${link.id}: could not release the lease: ${String(error)}`);
+    }
   }
 
   // A host that found the lease taken left its message to this one, possibly after the last read.
