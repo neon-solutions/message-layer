@@ -417,6 +417,49 @@ describe("hybrid search", () => {
     expect(await vectorsOf(db)).toEqual({ "a puppy": false });
   });
 
+  test("a message that a server without search redacts is neither ranked nor embedded", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const before = await start(db, postgresSearch());
+    const lynx = await before.say("lynx kestrel");
+    const redacted = await before.say("kestrel kestrel");
+    const other = await before.say("lynx juniper");
+    await expect.poll(async () => (await before.search("kestrel")).found).toHaveLength(2);
+    await expect.poll(async () => (await before.search("juniper")).found).toHaveLength(1);
+
+    const scoreOf = async (q: string, address = before.server.address) => {
+      const client = new MessageLayerClient({ baseUrl: address, principal: before.principal });
+      const { hits } = await client.search(q, { entityTypes: ["message"] });
+      return hits.map(({ entityId, score }) => ({ entityId, score }));
+    };
+    const writer = await startServer({
+      port: 0,
+      db,
+      logger: () => undefined,
+      config: {
+        port: 0,
+        storage: { adapter: "pglite", path: "memory://" },
+        artifacts: { kind: "memory" },
+        plugins: [],
+      },
+    });
+    cleanups.push(writer.close);
+    await writer.service.redactMessage({ ...before.principal, scopes: ["message:redact"] }, redacted);
+
+    const [kestrel, juniper] = [await scoreOf("kestrel"), await scoreOf("juniper")];
+    expect(kestrel).toEqual([{ entityId: lynx, score: juniper[0]?.score }]);
+    expect(juniper).toEqual([{ entityId: other, score: expect.any(Number) }]);
+
+    // Search removes the row when it starts, unless it can't.
+    const { rows } = await db.query("SELECT body FROM search_documents WHERE body = 'kestrel kestrel'");
+    expect(rows).toHaveLength(1);
+    await db.query("CREATE RULE keep AS ON DELETE TO search_documents DO INSTEAD NOTHING");
+    const hybrid = await start(db, postgresSearch({ embedder: embedder(provider) }), before.principal.orgId);
+    await expect.poll(async () => vectorsOf(db)).toEqual({ "kestrel kestrel": false, "lynx juniper": true, "lynx kestrel": true });
+    await hybrid.settled();
+    expect(provider.requests.flatMap((request) => request.input)).not.toContain("kestrel kestrel");
+  });
+
   test("a refused batch is split without more requests at once", async () => {
     const provider = await embeddings();
     const db = await database();

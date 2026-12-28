@@ -67,9 +67,6 @@ const HIGHLIGHTS = `CASE WHEN d.search_text @@ q.terms THEN
     chr(30)))
   ELSE '[]' END`;
 
-/** How many more to rank than asked for, to replace the ones that are out of date. */
-const SPARE = 20;
-
 type Ranked = {
   readonly query: string;
   readonly ranked: readonly RankedDocument[];
@@ -160,15 +157,17 @@ const handleSearchRoute = async (
   const parsed = decoded.success;
   const limit = parsed.limit ?? 20;
 
+  const { sql, params } = readableBy(principal, parsed);
+
   const { degraded, documents } = await index.search({
     query: parsed.q,
-    where: readableBy(principal, parsed),
-    limit: limit + SPARE,
+    where: { sql: `${sql} AND ${current}`, params },
+    limit,
   });
 
   const hits = await loadHits(ctx, principal, { query: parsed.q, ranked: documents, current });
 
-  return c.json({ query: parsed.q, hits: hits.slice(0, limit), degraded });
+  return c.json({ query: parsed.q, hits, degraded });
 };
 
 const handleSuggestRoute = async (

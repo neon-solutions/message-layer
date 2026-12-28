@@ -2,6 +2,7 @@ import { Schema } from "effect";
 import type { SqlDatabase } from "../../db.js";
 import type { PluginLogger } from "../../plugins.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
+import { currentDocuments } from "./documents.js";
 import { EmbeddingRejectedError } from "./embeddings.js";
 import type { Embedder, EmbeddingInput } from "./embeddings.js";
 
@@ -107,7 +108,7 @@ const storeVectors = async (
   );
 };
 
-/** Gives every document without a vector one. Rejects once `signal` aborts. */
+/** Gives every document without a vector one, unless it is out of date. Rejects once `signal` aborts. */
 export const embedPending = async (
   db: SqlDatabase,
   embedder: Embedder,
@@ -143,9 +144,12 @@ export const embedPending = async (
     }
   };
 
+  const current = await currentDocuments(db);
+
   const embedNext = async (): Promise<void> => {
     const { rows } = await db.query(
-      `SELECT id, body, body_hash FROM search_documents WHERE ${PENDING} ORDER BY id LIMIT ?`,
+      `SELECT d.id, d.body, d.body_hash FROM search_documents d
+        WHERE ${PENDING} AND ${current} ORDER BY d.id LIMIT ?`,
       [embedder.batchSize * CONCURRENT_BATCHES],
     );
 
