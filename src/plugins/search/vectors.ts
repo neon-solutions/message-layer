@@ -67,10 +67,10 @@ export const setUpVectors = async (
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
       [vectorsFrom(embedder)],
     );
+    await tx.query(
+      `CREATE INDEX IF NOT EXISTS idx_search_documents_pending ON search_documents(id) WHERE ${PENDING}`,
+    );
   });
-  await db.query(
-    `CREATE INDEX IF NOT EXISTS idx_search_documents_pending ON search_documents(id) WHERE ${PENDING}`,
-  );
 };
 
 export const embedTexts = async (

@@ -57,7 +57,11 @@ const buildIndex = async (
 
   const existing = await db.query("SELECT 1 WHERE to_regclass(?) IS NOT NULL", [name]);
 
-  await db.query(`CREATE INDEX IF NOT EXISTS ${name} ON search_documents USING ${definition}`);
+  await db.tx(async (tx) => {
+    // Two servers that create an index at once would fail. This also waits for writes, as creating does.
+    await tx.query("LOCK TABLE search_documents IN SHARE ROW EXCLUSIVE MODE");
+    await tx.query(`CREATE INDEX IF NOT EXISTS ${name} ON search_documents USING ${definition}`);
+  });
 
   // The one instance whose update finds the old count does the rebuild.
   const claimed = await db.query(

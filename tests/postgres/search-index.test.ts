@@ -162,3 +162,18 @@ test("two servers that start at once with other models agree on the vectors", as
     expect(rows).toEqual([{ type: "vector(4)", state: "test-model/4/6000 (4)" }]);
   });
 });
+
+test("two servers that start at once create the indexes once", async () => {
+  await withServer(postgresSearch(), async ({ db, logs }) => {
+    const index = "idx_search_documents_text";
+    for (const _ of Array.from({ length: 5 })) {
+      await db.query(`DROP INDEX ${index}`);
+      const [one, two] = await Promise.all(
+        [1, 2].map(async () => postgresSearch()({ db, logger: (line) => logs.push(line) })),
+      );
+      await Promise.all([one?.dispose(), two?.dispose()]);
+      const { rows } = await db.query("SELECT 1 WHERE to_regclass(?) IS NOT NULL", [index]);
+      expect(rows).toHaveLength(1);
+    }
+  });
+});
