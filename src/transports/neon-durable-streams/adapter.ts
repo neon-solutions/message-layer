@@ -13,6 +13,7 @@ import { migrate } from "@neon/durable-streams/migrations";
 import { Effect } from "effect";
 import type { Tracer } from "effect";
 import type { Pool } from "pg";
+import { listenToBusyConnections } from "../../busy-connections.js";
 import { NotFoundError, PermissionError } from "../../core/errors.js";
 import type { MessageLayer } from "../../core/facade.js";
 import type { Principal } from "../../core/schemas.js";
@@ -188,7 +189,11 @@ export const migrateNeonDurableStreams = (
   options?: NeonDurableStreamsMigrationOptions,
 ): Effect.Effect<readonly string[], DurableStreamTransportError> =>
   Effect.tryPromise({
-    try: async () => migrate(pool, options),
+    try: async () => {
+      listenToBusyConnections(pool);
+
+      return migrate(pool, options);
+    },
     catch: (cause) =>
       DurableStreamTransportError.make({
         operation: "migrate",
@@ -221,6 +226,8 @@ export const createNeonDurableStreamsTransport = (
   const defaultOnError: ServerOptions["onError"] = (error) => {
     logger(`[neon-durable-streams] ${formatErrorDetail(error)}`);
   };
+
+  listenToBusyConnections(options.pool);
 
   const server: DurableStreamsServer = createDurableStreams({
     postgres: {

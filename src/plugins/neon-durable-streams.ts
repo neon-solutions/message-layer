@@ -1,6 +1,5 @@
 import type { LiveOptions, StorageOptions } from "@neon/durable-streams";
 import { Pool } from "pg";
-import { listenToBusyConnections } from "../db.js";
 import type { PluginRuntimeContext, ServerPlugin } from "../plugins.js";
 import {
   createNeonDurableStreamsTransport,
@@ -114,8 +113,6 @@ export const neonDurableStreamsPlugin = (
     getTransport: () => transport,
     setup: async (ctx) => {
       const { pool, managedPool: ownedPool } = resolvePluginPool(options, ctx);
-
-      listenToBusyConnections(pool);
 
       try {
         if (autoMigrate) {

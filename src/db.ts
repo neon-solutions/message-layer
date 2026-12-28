@@ -1,7 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { Result, Schema } from "effect";
 import { Pool } from "pg";
-import type { PoolClient } from "pg";
+import { listenToBusyConnections } from "./busy-connections.js";
 import { formatSchemaError } from "./core/schemas.js";
 import { CORE_SCHEMA_SQL } from "./db-schema.js";
 
@@ -96,18 +96,15 @@ const rollbackAndRelease = async (acquired: AcquiredTxClient): Promise<void> => 
   await acquired.release();
 };
 
-const runInTx = async <T>(
-  acquireTxClient: () => Promise<AcquiredTxClient>,
+const commit = async <T>(
+  acquired: AcquiredTxClient,
   fn: (tx: DbClient) => Promise<T>,
 ): Promise<T> => {
-  const acquired = await acquireTxClient();
-
   try {
     await acquired.client.query("BEGIN");
     const output = await fn(acquired.client);
 
     await acquired.client.query("COMMIT");
-    await acquired.release();
 
     return output;
   } catch (error) {
@@ -115,6 +112,18 @@ const runInTx = async <T>(
 
     throw error;
   }
+};
+
+const runInTx = async <T>(
+  acquireTxClient: () => Promise<AcquiredTxClient>,
+  fn: (tx: DbClient) => Promise<T>,
+): Promise<T> => {
+  const acquired = await acquireTxClient();
+  const output = await commit(acquired, fn);
+
+  await acquired.release();
+
+  return output;
 };
 
 class PgliteClient implements SqlDatabase {
@@ -175,26 +184,6 @@ class PgliteClient implements SqlDatabase {
     await this.db.close();
   }
 }
-
-const ignoreLoss = (): void => {
-  // The next query on the connection fails and reports the loss.
-};
-
-const listenToClient = (client: PoolClient): void => {
-  if (!client.listeners("error").includes(ignoreLoss)) {
-    client.on("error", ignoreLoss);
-  }
-};
-
-/**
- * The pool listens to its idle connections only, so one that is lost while it is in use would end
- * the process. "acquire" fires before the pool stops listening.
- */
-export const listenToBusyConnections = (pool: Pool): void => {
-  if (!pool.listeners("acquire").includes(listenToClient)) {
-    pool.on("acquire", listenToClient);
-  }
-};
 
 class PostgresClient implements SqlDatabase {
   public readonly adapter: SqlAdapter = "postgres";

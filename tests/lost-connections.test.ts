@@ -1,12 +1,16 @@
+import { Effect } from "effect";
 import { Pool } from "pg";
-import { beforeEach, expect, test } from "vitest";
+import { beforeEach, describe, expect, test } from "vitest";
 import { connect, createPostgresDatabase } from "../src/db.js";
 import { InProcessEventBus } from "../src/event-bus.js";
 import { createApp } from "../src/http.js";
 import { applyPluginsToApp } from "../src/plugins.js";
 import { neonDurableStreamsPlugin } from "../src/plugins/neon-durable-streams.js";
-import type { NeonDurableStreamsPluginOptions } from "../src/plugins/neon-durable-streams.js";
 import { MessageLayer } from "../src/service.js";
+import {
+  createNeonDurableStreamsTransport,
+  migrateNeonDurableStreams,
+} from "../src/transports/neon-durable-streams.js";
 import { openSockets, socketsToClose } from "./helpers/open-sockets.js";
 import { startLocalPostgresServer } from "./helpers/pg-wire-pglite.js";
 
@@ -49,20 +53,14 @@ test("the server goes away during a transaction", async () => {
   await db.close?.();
 });
 
-const setUpDurableStreams = async (options: NeonDurableStreamsPluginOptions) => {
+test("the server goes away while a connection of the durable streams plugin is idle", async () => {
   const db = await connect();
   const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus });
   const app = createApp(service);
   const logs: string[] = [];
 
-  const close = async () => {
-    await app.dispose();
-    await service.dispose();
-    await db.close?.();
-  };
-
-  const plugins = applyPluginsToApp(
+  const disposePlugins = await applyPluginsToApp(
     {
       app,
       db,
@@ -77,15 +75,8 @@ const setUpDurableStreams = async (options: NeonDurableStreamsPluginOptions) => 
         plugins: [],
       },
     },
-    [neonDurableStreamsPlugin({ ...options, autoMigrate: true })],
+    [neonDurableStreamsPlugin({ autoMigrate: true })],
   );
-
-  return { plugins, logs, close };
-};
-
-test("the server goes away while a connection of the durable streams plugin is idle", async () => {
-  const { plugins, logs, close } = await setUpDurableStreams({});
-  const disposePlugins = await plugins;
 
   await postgres.close();
 
@@ -96,19 +87,45 @@ test("the server goes away while a connection of the durable streams plugin is i
     );
 
   await disposePlugins();
-  await close();
+  await app.dispose();
+  await service.dispose();
+  await db.close?.();
 });
 
-test("the server goes away while the durable streams plugin migrates", async () => {
-  const pool = new Pool({ connectionString: postgres.connectionString });
+describe("the server goes away while a caller's pool is used for durable streams", () => {
+  const loseNextConnection = (pool: Pool) => {
+    pool.once("acquire", () => {
+      void postgres.close();
+    });
+  };
 
-  pool.on("acquire", () => {
-    void postgres.close();
+  test("by the migration", async () => {
+    const pool = new Pool({ connectionString: postgres.connectionString });
+
+    loseNextConnection(pool);
+    await expect(Effect.runPromise(migrateNeonDurableStreams(pool))).rejects.toThrow();
+    await pool.end();
   });
 
-  const { plugins, close } = await setUpDurableStreams({ pool });
+  test("by the transport", async () => {
+    const db = await connect();
+    const bus = new InProcessEventBus();
+    const service = new MessageLayer(db, { bus });
+    const migrationPool = new Pool({ connectionString: postgres.connectionString });
 
-  await expect(plugins).rejects.toThrow();
-  await pool.end();
-  await close();
+    await Effect.runPromise(migrateNeonDurableStreams(migrationPool));
+    await migrationPool.end();
+
+    const pool = new Pool({ connectionString: postgres.connectionString });
+    const transport = createNeonDurableStreamsTransport({ pool, service, bus });
+
+    await transport.maintain();
+    loseNextConnection(pool);
+
+    await expect(transport.maintain()).rejects.toThrow();
+    await transport.close({ deadlineMs: 1000 });
+    await pool.end();
+    await service.dispose();
+    await db.close?.();
+  });
 });
