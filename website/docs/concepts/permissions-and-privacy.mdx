@@ -53,7 +53,7 @@ Grants support two built-in limits:
 - `expiresAt`: ISO-8601 UTC timestamp after which the grant stops matching reads. The row stays intact for audit history.
 - `maxUses`: hard cap on consumptions.
 
-Every capability-backed write consumes one use inside the same SQL transaction as the write itself. Writes to one org commit one at a time, so two concurrent requests racing for a `maxUses: 1` grant cannot both succeed: the second transaction rolls back with `403 PERMISSION_DENIED`. When `uses_count` reaches `maxUses`, core deactivates the grant and emits `grant.revoked` with `autoRevoked: true`.
+Every capability-backed write consumes one use inside the same SQL transaction as the write itself. Writes to one org commit one at a time, so two concurrent requests racing for a `maxUses: 1` grant cannot both succeed: the second is refused with `403 PERMISSION_DENIED`, or opens a permission request when it is an append with `autoRequestOnDeny: true`. When `uses_count` reaches `maxUses`, core deactivates the grant and emits `grant.revoked` with `autoRevoked: true`.
 
 Need to cut off a misbehaving agent immediately? `POST /v1/actors/:actorId/revoke-grants` revokes every active grant held by that actor in one call and emits a `grant.revoked` event with `bulk: true` for each revoked grant.
 

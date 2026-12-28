@@ -262,6 +262,7 @@ export type PrivacyApi = {
   ) => Effect.Effect<boolean, DatabaseError>;
   readonly inferStreamType: (
     streamId: string,
+    reader?: SqlReader,
   ) => Effect.Effect<StreamType, ResourceNotFoundError | DatabaseError>;
   readonly resolveStreamChannel: (
     streamId: string,
@@ -314,7 +315,8 @@ export class PrivacyService extends Context.Service<PrivacyService, PrivacyApi>(
         channelId: string,
         reader: SqlReader = db,
       ) => isChannelMemberQuery(reader, orgId, actorId, channelId),
-      inferStreamType: (streamId: string) => inferStreamTypeQuery(db, streamId),
+      inferStreamType: (streamId: string, reader: SqlReader = db) =>
+        inferStreamTypeQuery(reader, streamId),
       resolveStreamChannel: (streamId: string, streamType: StreamType) =>
         resolveStreamChannelQuery(db, streamId, streamType),
       assertStreamReadable: (

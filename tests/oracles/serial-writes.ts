@@ -11,7 +11,7 @@ import {
   PermissionError,
   ValidationError,
 } from "../../src/service.js";
-import type { Principal } from "../../src/types.js";
+import type { DomainEvent, Principal } from "../../src/types.js";
 
 /** `0` is the channel whose seed message the bot wrote; `1` is the one whose seed the admin wrote. */
 export type StreamIndex = 0 | 1;
@@ -111,8 +111,8 @@ export const historyArb: Arbitrary<WriteHistory> = record({
 // Model: one write at a time.
 // ---------------------------------------------------------------------------
 
-/** `text` is the label of the append that wrote it, so a retry can't pass off its own. */
-type ModelMessage = { readonly author: Author; readonly key: string; readonly text: string };
+/** `label` names the append that wrote the message. It is also the text of the message. */
+type ModelMessage = { readonly author: Author; readonly key: string; readonly label: string };
 
 type ModelStream = {
   readonly alive: boolean;
@@ -171,7 +171,7 @@ const EMPTY_STREAM: ModelStream = {
 
 const seededStream = (author: Author): ModelStream => ({
   ...EMPTY_STREAM,
-  messages: [{ author, key: "seed", text: "seed" }],
+  messages: [{ author, key: "seed", label: "seed" }],
   appended: 1,
   artifacts: 1,
 });
@@ -240,7 +240,7 @@ const appendSteps = (
 
   if (existing !== -1) {
     return [
-      { outcome: `replayed ${existing + 1} ${stream.messages[existing]?.text}`, state },
+      { outcome: `replayed ${existing + 1} ${stream.messages[existing]?.label}`, state },
     ];
   }
 
@@ -263,7 +263,7 @@ const appendSteps = (
   return paid.map((next) => ({
     outcome: `appended ${stream.messages.length + 1} ${label}`,
     state: withStream(next, op.stream, {
-      messages: [...stream.messages, { author: op.by, key: op.key, text: label }],
+      messages: [...stream.messages, { author: op.by, key: op.key, label }],
       appended: stream.appended + 1,
     }),
   }));
@@ -483,6 +483,8 @@ const SettledViewSchema = Schema.Struct({
   grants: Schema.Array(Schema.String),
   pendingOrgCommands: Schema.Finite,
   orgCommandRequests: Schema.Finite,
+  /** Event types published more or less often than audited: `<type> <published>/<audited>`. */
+  unevenlyPublished: Schema.Array(Schema.String),
   auditChainValid: Schema.Boolean,
 });
 
@@ -491,8 +493,8 @@ export type SettledView = typeof SettledViewSchema.Type;
 const streamView = (stream: ModelStream): typeof StreamViewSchema.Type => ({
   exists: stream.alive,
   messages: stream.messages.map(
-    ({ author, key, text }, index) =>
-      `${index + 1} ${author}/${key} ${index === 0 && stream.redactions > 0 ? "redacted" : text}`,
+    ({ author, key, label }, index) =>
+      `${index + 1} ${author}/${key} ${label}: ${index === 0 && stream.redactions > 0 ? "redacted" : label}`,
   ),
   cursors: stream.cursors,
   members: stream.members,
@@ -524,6 +526,7 @@ const settledView = (state: ModelState): SettledView => ({
   grants: state.grants.map(grantLine).toSorted(),
   pendingOrgCommands: state.pendingOrgCommands,
   orgCommandRequests: state.pendingOrgCommands,
+  unevenlyPublished: [],
   auditChainValid: true,
 });
 
@@ -706,6 +709,7 @@ type World = {
   readonly artifacts: readonly string[];
   readonly grantLabels: Map<string, string>;
   readonly messageLabels: Map<string, string>;
+  readonly published: readonly DomainEvent[];
 };
 
 const messageIdOf = (result: Awaited<ReturnType<MessageLayer["appendMessage"]>>): string => {
@@ -716,7 +720,10 @@ const messageIdOf = (result: Awaited<ReturnType<MessageLayer["appendMessage"]>>)
   return result.messageId;
 };
 
-const createWorld = async (service: MessageLayer): Promise<World> => {
+const createWorld = async (
+  service: MessageLayer,
+  published: readonly DomainEvent[],
+): Promise<World> => {
   const orgId = await service.createOrg("Serial");
   const adminId = await service.createActor(orgId, "human", "admin");
   const botId = await service.createActor(orgId, "agent", "bot");
@@ -768,7 +775,8 @@ const createWorld = async (service: MessageLayer): Promise<World> => {
     seeds: [first.seed, second.seed],
     artifacts: [first.artifactId, second.artifactId],
     grantLabels: new Map(),
-    messageLabels: new Map(),
+    messageLabels: new Map([first.seed, second.seed].map((id) => [id, "seed"])),
+    published,
   };
 };
 
@@ -930,6 +938,19 @@ const PayloadSchema = Schema.fromJsonString(Schema.Struct({ text: Schema.String 
 const decodePayload = Schema.decodeUnknownSync(PayloadSchema);
 const textOf = (parts: unknown): string => decodePayload(parts).text;
 
+const unevenTypes = (
+  published: readonly { readonly type: string }[],
+  audit: readonly { readonly eventType: string }[],
+): string[] =>
+  [...new Set([...published.map(({ type }) => type), ...audit.map((row) => row.eventType)])]
+    .map((type) => ({
+      type,
+      sent: published.filter((event) => event.type === type).length,
+      kept: audit.filter((row) => row.eventType === type).length,
+    }))
+    .flatMap(({ type, sent, kept }) => (sent === kept ? [] : [`${type} ${sent}/${kept}`]))
+    .toSorted();
+
 const readSettled = async (world: World): Promise<SettledView> => {
   const { db } = world.service;
 
@@ -955,7 +976,7 @@ const readSettled = async (world: World): Promise<SettledView> => {
       const channelId = world.channels[index];
 
       const { rows } = await db.query(
-        `SELECT stream_seq, actor_id, idempotency_key, redacted,
+        `SELECT id, stream_seq, actor_id, idempotency_key, redacted,
                 (SELECT string_agg(payload_json, ' ' ORDER BY part_index) FROM message_parts WHERE message_id=messages.id) AS parts
            FROM messages WHERE stream_id=? ORDER BY stream_seq`,
         [channelId],
@@ -965,7 +986,7 @@ const readSettled = async (world: World): Promise<SettledView> => {
         exists: (await count("FROM channels WHERE id=?", [channelId])) === 1,
         messages: rows.map(
           (row) =>
-            `${row.stream_seq} ${row.actor_id === world.bot.actorId ? "bot" : "admin"}/${row.idempotency_key} ${row.redacted === 1 ? "redacted" : textOf(row.parts)}`,
+            `${row.stream_seq} ${row.actor_id === world.bot.actorId ? "bot" : "admin"}/${row.idempotency_key} ${world.messageLabels.get(String(row.id)) ?? "unreported"}: ${row.redacted === 1 ? "redacted" : textOf(row.parts)}`,
         ),
         cursors: await count("FROM cursors WHERE stream_id=?", [channelId]),
         members: await count("FROM memberships WHERE channel_id=? AND actor_id=?", [
@@ -1021,6 +1042,7 @@ const readSettled = async (world: World): Promise<SettledView> => {
       [world.admin.orgId],
     ),
     orgCommandRequests: await openRequests(world.admin.orgId, "command:register"),
+    unevenlyPublished: unevenTypes(world.published, audit),
     auditChainValid: (await world.service.verifyAuditChain(world.admin.orgId)).valid,
   };
 };
@@ -1037,11 +1059,17 @@ export const driveSerialWrites =
     history: WriteHistory,
     observe: (checkpoint: string, value: unknown) => void,
   ): Promise<void> => {
-    const service = new MessageLayer(await openDatabase(), { bus: new InProcessEventBus() });
+    const bus = new InProcessEventBus();
+    const published: DomainEvent[] = [];
+    const service = new MessageLayer(await openDatabase(), { bus });
     let world: World;
 
+    bus.subscribe((event) => {
+      published.push(event);
+    });
+
     try {
-      world = await createWorld(service);
+      world = await createWorld(service, published);
       observe(SETUP, "ready");
     } catch (error) {
       observe(SETUP, refusal(error));

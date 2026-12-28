@@ -39,8 +39,10 @@ export type CommandPartInput = {
   readonly ownerActorId: string | null;
 };
 
-/** A command part before its name is looked up. */
-type RequestedCommand = Omit<CommandPartInput, "commandId" | "commandName" | "ownerActorId">;
+/** A command part before its name is looked up. The long form `owner:name` sets `ownerName`. */
+type RequestedCommand = Omit<CommandPartInput, "commandId" | "ownerActorId"> & {
+  readonly ownerName: string | null;
+};
 
 export const buildAppendRequestContext = (
   input: AppendMessageInput,
@@ -95,28 +97,19 @@ const resolveLongFormCommand = (
   input: {
     readonly orgId: string;
     readonly channelId: string;
-    readonly rawCommand: string;
-    readonly colonIdx: number;
+    readonly ownerName: string;
+    readonly commandName: string;
   },
 ) =>
   Effect.gen(function* () {
-    const ownerName = input.rawCommand.slice(0, input.colonIdx).trim();
-    const cmdName = input.rawCommand.slice(input.colonIdx + 1).trim();
-
-    if (ownerName.length === 0 || cmdName.length === 0) {
-      return yield* ValidationFailedError.make({
-        message: `invalid long-form command syntax: ${input.rawCommand}`,
-      });
-    }
-
     const ownerRow = yield* db.queryRowOne(
       "SELECT id FROM actors WHERE org_id=? AND display_name=? LIMIT 1",
-      [input.orgId, ownerName],
+      [input.orgId, input.ownerName],
       IdRowSchema,
     );
 
     if (ownerRow === null) {
-      return { commandId: null, ownerActorId: null, commandName: cmdName };
+      return { commandId: null, ownerActorId: null };
     }
 
     const cmdRow = yield* db.queryRowOne(
@@ -124,33 +117,31 @@ const resolveLongFormCommand = (
         WHERE org_id=? AND owner_actor_id=? AND name=? AND status='active'
         ORDER BY CASE WHEN channel_id=? THEN 0 ELSE 1 END ASC
         LIMIT 1`,
-      [input.orgId, ownerRow.id, cmdName, input.channelId],
+      [input.orgId, ownerRow.id, input.commandName, input.channelId],
       LongFormCommandRowSchema,
     );
 
     return cmdRow === null
-      ? { commandId: null, ownerActorId: null, commandName: cmdName }
-      : { commandId: cmdRow.id, ownerActorId: cmdRow.owner_actor_id, commandName: cmdName };
+      ? { commandId: null, ownerActorId: null }
+      : { commandId: cmdRow.id, ownerActorId: cmdRow.owner_actor_id };
   });
 
 const resolveSingleCommand = (
   db: SqlReader,
   orgId: string,
   channelId: string,
-  rawCommand: string,
+  { ownerName, commandName }: RequestedCommand,
 ) =>
   Effect.gen(function* () {
-    const colonIdx = rawCommand.indexOf(":");
-
-    if (colonIdx > 0) {
-      return yield* resolveLongFormCommand(db, { orgId, channelId, rawCommand, colonIdx });
+    if (ownerName !== null) {
+      return yield* resolveLongFormCommand(db, { orgId, channelId, ownerName, commandName });
     }
 
     const cmdRows = yield* db.queryRows(
       `SELECT id, owner_actor_id, channel_id FROM registered_commands
         WHERE org_id=? AND name=? AND status='active'
           AND (channel_id=? OR channel_id IS NULL)`,
-      [orgId, rawCommand, channelId],
+      [orgId, commandName, channelId],
       ShortFormCommandRowSchema,
     );
 
@@ -168,18 +159,18 @@ const resolveSingleCommand = (
         OwnerDisplayRowSchema,
       );
 
-      const names = ownerRows.map((row) => `${row.display_name}:${rawCommand}`).join(", ");
+      const names = ownerRows.map((row) => `${row.display_name}:${commandName}`).join(", ");
 
       return yield* ValidationFailedError.make({
-        message: `ambiguous command '${rawCommand}'; use long form — e.g. ${names}`,
+        message: `ambiguous command '${commandName}'; use long form — e.g. ${names}`,
       });
     }
 
     const single = candidates.at(0);
 
     return single === undefined
-      ? { commandId: null, ownerActorId: null, commandName: rawCommand }
-      : { commandId: single.id, ownerActorId: single.owner_actor_id, commandName: rawCommand };
+      ? { commandId: null, ownerActorId: null }
+      : { commandId: single.id, ownerActorId: single.owner_actor_id };
   });
 
 const parseCommandPart = (payload: JsonObject, partIndex: number) =>
@@ -189,6 +180,16 @@ const parseCommandPart = (payload: JsonObject, partIndex: number) =>
     if (command.length === 0) {
       return yield* ValidationFailedError.make({
         message: "command part requires a non-empty payload.command",
+      });
+    }
+
+    const colonIdx = command.indexOf(":");
+    const ownerName = colonIdx > 0 ? command.slice(0, colonIdx).trim() : null;
+    const commandName = colonIdx > 0 ? command.slice(colonIdx + 1).trim() : command;
+
+    if (ownerName?.length === 0 || commandName.length === 0) {
+      return yield* ValidationFailedError.make({
+        message: `invalid long-form command syntax: ${command}`,
       });
     }
 
@@ -209,7 +210,14 @@ const parseCommandPart = (payload: JsonObject, partIndex: number) =>
         ? payload.invocationId.trim()
         : null;
 
-    return { command, args, invocationId, partIndex } satisfies RequestedCommand;
+    return {
+      command,
+      commandName,
+      ownerName,
+      args,
+      invocationId,
+      partIndex,
+    } satisfies RequestedCommand;
   });
 
 const parseMentionSpan = (payload: JsonObject) =>
@@ -307,7 +315,7 @@ export const resolveCommands = (
   Effect.forEach(
     commands,
     (requested) =>
-      resolveSingleCommand(db, principal.orgId, channelId, requested.command).pipe(
+      resolveSingleCommand(db, principal.orgId, channelId, requested).pipe(
         Effect.map((resolved): CommandPartInput => ({ ...requested, ...resolved })),
       ),
     { concurrency: 1 },

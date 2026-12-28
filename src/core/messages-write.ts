@@ -6,6 +6,7 @@ import {
   assertMentionable,
   buildAppendRequestContext,
   buildCommandInvokeRequestContext,
+  parseMessageTargets,
   resolveCommands,
 } from "./messages-parts.js";
 import type { CommandPartInput, MentionPartInput, MessageTargets } from "./messages-parts.js";
@@ -365,9 +366,13 @@ const insertMessageInTx = (
     } satisfies AppendOutcome;
   });
 
-export const appendMessageInTx = (deps: MessageDeps, tx: SqlTransaction, params: AppendParams) =>
+export const appendMessageInTx = (
+  deps: MessageDeps,
+  tx: SqlTransaction,
+  request: Omit<AppendParams, "targets">,
+) =>
   Effect.gen(function* () {
-    const { principal, input, streamType, targets } = params;
+    const { principal, input, streamType, parts } = request;
 
     const resolved = yield* deps.privacy.assertStreamReadable(
       principal,
@@ -375,6 +380,9 @@ export const appendMessageInTx = (deps: MessageDeps, tx: SqlTransaction, params:
       streamType,
       tx,
     );
+
+    const targets = yield* parseMessageTargets(parts);
+    const params = { ...request, targets };
 
     // A retry gets the original message back even when its targets no longer resolve or its
     // author's last use is spent.

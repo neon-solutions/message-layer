@@ -28,6 +28,37 @@ export async function createServiceHarness(): Promise<{
   };
 }
 
+/**
+ * Runs `write` against `other` with either one starting up to four queries late, so `other` lands
+ * in every gap between the queries of `write` that don't share a transaction.
+ */
+export async function atEveryDelay(
+  db: SqlDatabase,
+  attempt: () => Promise<{
+    readonly write: () => Promise<unknown>;
+    readonly other: () => Promise<unknown>;
+  }>,
+): Promise<PromiseSettledResult<unknown>[]> {
+  const results: PromiseSettledResult<unknown>[] = [];
+
+  const after = async (queries: number, call: () => Promise<unknown>): Promise<unknown> => {
+    for (let query = 0; query < queries; query += 1) {
+      await db.query("SELECT 1");
+    }
+
+    return call();
+  };
+
+  for (let delay = -4; delay <= 4; delay += 1) {
+    const { write, other } = await attempt();
+    const [written] = await Promise.allSettled([after(-delay, write), after(delay, other)]);
+
+    results.push(written);
+  }
+
+  return results;
+}
+
 export type TestOrg = {
   orgId: string;
   admin: Principal;

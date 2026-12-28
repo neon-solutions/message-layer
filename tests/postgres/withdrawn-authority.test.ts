@@ -325,30 +325,29 @@ describe("a write queued behind the withdrawal of what it relied on", () => {
 });
 
 test("the audit chain stays valid when the server defaults to a snapshot per transaction", async () => {
-  const { rows } = await db.query("SELECT current_database() AS name");
-  const name = String(rows.at(0)?.name);
+  const url = new URL(process.env.POSTGRES_TEST_URL ?? "");
 
-  await db.query(`ALTER DATABASE "${name}" SET default_transaction_isolation='repeatable read'`);
+  url.searchParams.set("options", "-c default_transaction_isolation=repeatable\\ read");
+
+  const snapshotDb = await createPostgresDatabase(url.href);
 
   try {
-    const fresh = await createPostgresDatabase(process.env.POSTGRES_TEST_URL ?? "");
+    const { rows } = await snapshotDb.query("SHOW default_transaction_isolation");
 
-    try {
-      const world = await createWorld();
-      const writer = new MessageLayer(fresh, { bus: new InProcessEventBus() });
+    expect(rows).toEqual([{ default_transaction_isolation: "repeatable read" }]);
 
-      const results = await Promise.all(
-        Array.from({ length: 8 }, async (_, index) =>
-          writer.registerClient(world.admin, `https://client.example/${index}`),
-        ),
-      );
+    const world = await createWorld();
+    const writer = new MessageLayer(snapshotDb, { bus: new InProcessEventBus() });
 
-      expect(results).toHaveLength(8);
-      expect(await service.verifyAuditChain(world.admin.orgId)).toMatchObject({ valid: true });
-    } finally {
-      await fresh.close?.();
-    }
+    const results = await Promise.all(
+      Array.from({ length: 8 }, async (_, index) =>
+        writer.registerClient(world.admin, `https://client.example/${index}`),
+      ),
+    );
+
+    expect(results).toHaveLength(8);
+    expect(await service.verifyAuditChain(world.admin.orgId)).toMatchObject({ valid: true });
   } finally {
-    await db.query(`ALTER DATABASE "${name}" RESET default_transaction_isolation`);
+    await snapshotDb.close?.();
   }
 });

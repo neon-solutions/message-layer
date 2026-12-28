@@ -5,7 +5,6 @@ import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
-import { parseMessageTargets } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
 import type { MessageDeps } from "./messages-read.js";
@@ -64,7 +63,7 @@ const validateAppendInput = (input: AppendMessageInput) =>
       return yield* ValidationFailedError.make({ message: "parts must be non-empty" });
     }
 
-    return { streamType, parts, targets: yield* parseMessageTargets(parts) };
+    return { streamType, parts };
   });
 
 const appendMessageOp = (deps: MessageDeps) =>

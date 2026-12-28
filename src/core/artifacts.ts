@@ -33,6 +33,37 @@ type ArtifactDeps = {
   readonly grants: GrantApi;
 };
 
+/**
+ * Refuses a registration before its content is uploaded. Persisting checks again, because the
+ * channel can go or the grant can be spent during the upload.
+ */
+const assertRegisterAllowed = (
+  deps: ArtifactDeps,
+  principal: Principal,
+  streamId: string,
+  streamType: StreamType,
+) =>
+  deps.db.orgTx(principal.orgId, (tx) =>
+    Effect.gen(function* () {
+      yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+
+      const target = { principal, resourceType: streamType, resourceId: streamId };
+
+      const allowed =
+        (yield* deps.grants.hasGrant({ ...target, capability: "artifact:register" }, tx)) ||
+        (yield* deps.grants.hasGrant({ ...target, capability: "message:append" }, tx));
+
+      if (!allowed) {
+        return yield* PermissionDeniedError.make({
+          message: "missing artifact:register",
+          capability: "artifact:register",
+          resourceType: streamType,
+          resourceId: streamId,
+        });
+      }
+    }),
+  );
+
 const persistArtifactInTx = (
   deps: ArtifactDeps,
   params: {
@@ -128,30 +159,7 @@ const registerArtifactOp = (deps: ArtifactDeps) =>
 
     const validated = yield* validateRegisterInput(input, deps.storage.maxArtifactBytes);
 
-    yield* deps.privacy.assertStreamReadable(principal, input.streamId, validated.streamType);
-
-    const hasRegister = yield* deps.grants.hasGrant({
-      principal,
-      capability: "artifact:register",
-      resourceType: validated.streamType,
-      resourceId: input.streamId,
-    });
-
-    const hasAppend = yield* deps.grants.hasGrant({
-      principal,
-      capability: "message:append",
-      resourceType: validated.streamType,
-      resourceId: input.streamId,
-    });
-
-    if (!hasRegister && !hasAppend) {
-      return yield* PermissionDeniedError.make({
-        message: "missing artifact:register",
-        capability: "artifact:register",
-        resourceType: validated.streamType,
-        resourceId: input.streamId,
-      });
-    }
+    yield* assertRegisterAllowed(deps, principal, input.streamId, validated.streamType);
 
     const artifactId = yield* deps.clockId.nextId;
     const storageKey = deriveStorageKey(principal.orgId, artifactId);

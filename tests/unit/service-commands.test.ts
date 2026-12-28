@@ -451,6 +451,28 @@ describe("command invocation — short/long form resolution", () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
+  test("a malformed command is refused under a used key too, and after the channel is looked up", async () => {
+    const { admin, channelId } = await bootstrapChannel("public");
+
+    const append = async (streamId: string, command: string) =>
+      harness.service.appendMessage(
+        { ...admin, scopes: [...admin.scopes, "command:invoke"] },
+        {
+          streamId,
+          streamType: "channel",
+          parts: [{ type: "command", payload: { command } }],
+          idempotencyKey: "used",
+        },
+      );
+
+    await append(channelId, "deploy");
+
+    await expect(append(channelId, "bot:")).rejects.toBeInstanceOf(ValidationError);
+    await expect(append(channelId, "")).rejects.toBeInstanceOf(ValidationError);
+    await expect(append("no-such-channel", "bot:")).rejects.toBeInstanceOf(NotFoundError);
+    await expect(append("no-such-channel", "")).rejects.toBeInstanceOf(NotFoundError);
+  });
+
   test("long-form with empty owner name (leading colon) is treated as short form and passes as unregistered", async () => {
     // ':deploy' has colonIdx === 0 so it is treated as a short-form lookup, finds nothing, commandId=null
     const { admin, channelId } = await bootstrapChannel("public");

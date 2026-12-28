@@ -172,12 +172,13 @@ export const updateCursorOp = (deps: MessageDeps) =>
       return yield* ValidationFailedError.make({ message: "lastAckSeq must be >= 0" });
     }
 
-    const streamType = yield* deps.privacy.inferStreamType(streamId);
     const cursorId = yield* deps.clockId.nextId;
     const now = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const streamType = yield* deps.privacy.inferStreamType(streamId, tx);
+
         yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
 
         yield* tx.query(

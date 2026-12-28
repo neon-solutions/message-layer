@@ -16,18 +16,14 @@
  * grant is spent by then, so a check of the grant alone answers "denied" for a message that was
  * delivered. One at a time, the retry finds the message and gets it back.
  *
- * Three facts make the order matter. A use is spent by the write it pays for. A `streamSeq` is the
- * number of appends before it. Each audit row hashes the row before it, so every event of an org,
- * in any channel, has exactly one predecessor. A write that reads one of these and commits after
- * another write changed it leaves a state that no single order of the calls can produce.
+ * Three things depend on the order. A use is spent by the write it pays for. A `streamSeq` is the
+ * position of its append in the stream. Each audit row hashes the row before it.
  *
  * The law: for every set of writes sent to one org at the same time, the results the callers get
  * and the state they leave are those of the same writes run one after the other in some order.
  * docs/spec states the parts: "two concurrent consumers of a `maxUses: 1` grant can never both
  * succeed", "`streamSeq` is strictly monotonic and gap-free", "a repeat append with the same key
- * returns the original message", and an audit log "with hash-chained entries". When it breaks, a
- * caller sees a grant used more often than approved, a duplicate-key error in place of a replay, or
- * an audit export that fails verification although nobody tampered with it.
+ * returns the original message", and an audit log "with hash-chained entries".
  *
  * The model (serial-writes.ts) applies one write to a small state. The check tries every order of
  * a round, keeps the states whose results equal the observed ones, and requires one of them to
@@ -188,6 +184,25 @@ oracleProperty({
       law: "ml-serial-writes",
       history: { constructed: "each one-time write runs twice at once" },
       corrupt: corrupt(settledAt(1), inStream(0, { auditedRedactions: 2 })),
+    },
+    {
+      name: "rejects an event published twice and audited once",
+      law: "ml-serial-writes",
+      history: { constructed: "each one-time write runs twice at once" },
+      corrupt: corrupt(settledAt(1), (settled) =>
+        Predicate.isObject(settled)
+          ? { ...settled, unevenlyPublished: ["message.redacted 2/1"] }
+          : settled,
+      ),
+    },
+    {
+      name: "rejects a replay that names a message it didn't store",
+      law: "ml-serial-writes",
+      history: { constructed: "a retry overlaps the append that spends the last use" },
+      corrupt: corrupt(
+        settledAt(1),
+        inStream(0, { messages: ["1 bot/seed seed: seed", "2 bot/k0 unreported: r1.0"] }),
+      ),
     },
   ],
 });
