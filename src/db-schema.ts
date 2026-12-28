@@ -81,7 +81,7 @@ CREATE TABLE IF NOT EXISTS message_parts (
 
 -- What a message said before each edit. Kept apart from the hash-chained audit log, so a redaction can remove it.
 CREATE TABLE IF NOT EXISTS message_versions (
-  message_id TEXT NOT NULL,
+  message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
   replaced_seq INTEGER NOT NULL,
   parts_json TEXT NOT NULL,
   written_at TEXT NOT NULL,

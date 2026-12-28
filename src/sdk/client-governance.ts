@@ -271,9 +271,22 @@ export const fetchAuditRowsOp = async (
 export const fetchMessageVersionsOp = async (
   transport: SdkTransport,
   messageId: string,
+  options?: { readonly afterSeq?: number; readonly limit?: number },
 ): Promise<MessageVersion[]> => {
+  const params = new URLSearchParams();
+
+  if (options?.afterSeq !== undefined) {
+    params.set("afterSeq", String(options.afterSeq));
+  }
+
+  if (options?.limit !== undefined) {
+    params.set("limit", String(options.limit));
+  }
+
+  const qs = params.toString();
+
   const result = await transport.requestJson(
-    `/v1/audit/messages/${messageId}/versions`,
+    `/v1/audit/messages/${messageId}/versions${qs.length > 0 ? `?${qs}` : ""}`,
     VersionsResponseSchema,
   );
 

@@ -45,14 +45,25 @@ describe("service.messageVersions", () => {
         ],
         writtenAt: message!.createdAt,
         replacedAt: edits[0]!.payload.editedAt,
+        replacedSeq: 2,
       },
       {
         parts: [{ index: 0, type: "text", payload: { text: "second" } }],
         writtenAt: edits[0]!.payload.editedAt,
         replacedAt: message!.editedAt,
+        replacedSeq: 3,
       },
     ]);
     expect(await harness.service.verifyAuditChain(orgId)).toMatchObject({ valid: true });
+  });
+
+  test("pages through the versions by the position of the edit", async () => {
+    const { admin, messageId } = await edited();
+    const [first, ...rest] = await harness.service.messageVersions(admin, messageId, { limit: 1 });
+    expect(rest).toEqual([]);
+    expect(first!.parts[0]!.payload.text).toBe("first");
+    const next = await harness.service.messageVersions(admin, messageId, { afterSeq: first!.replacedSeq });
+    expect(next.map((version) => version.parts[0]!.payload.text)).toEqual(["second"]);
   });
 
   test("an edit that changes nothing adds no version", async () => {
@@ -81,6 +92,13 @@ describe("service.messageVersions", () => {
     expect(await harness.service.messageVersions(admin, messageId)).toEqual([]);
     expect(await stored()).toBe(0);
     expect(await harness.service.verifyAuditChain(orgId)).toMatchObject({ valid: true });
+  });
+
+  test("a message that a server without this table redacted shows no versions", async () => {
+    const { admin, messageId } = await edited();
+    await harness.db.query("UPDATE messages SET redacted=1 WHERE id=?", [messageId]);
+    await harness.db.query("DELETE FROM message_parts WHERE message_id=?", [messageId]);
+    expect(await harness.service.messageVersions(admin, messageId)).toEqual([]);
   });
 
   test("deleting the channel or the org removes them too", async () => {

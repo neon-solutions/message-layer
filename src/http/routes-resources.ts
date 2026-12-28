@@ -205,8 +205,13 @@ const registerAuditAndClientRoutes = (app: MessageLayerHttpApp): void => {
     Effect.gen(function* () {
       const principal = yield* requirePrincipalEffect;
       const messageId = yield* readPathParam("messageId");
+      const req = yield* HttpServerRequest.HttpServerRequest;
+      const query = getSearchParams(req);
+      const afterSeq = yield* decodeOptionalIntQueryParam(query, "afterSeq");
+      const limit = yield* decodeOptionalIntQueryParam(query, "limit");
       const messages = yield* MessageService;
-      const versions = yield* messages.messageVersions(principal, messageId);
+
+      const versions = yield* messages.messageVersions(principal, messageId, { afterSeq, limit });
 
       return jsonResponse({ versions });
     }),

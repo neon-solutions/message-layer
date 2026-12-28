@@ -351,8 +351,11 @@ export class MessageLayerClient {
   }
 
   /** What the message said before each edit, oldest first. */
-  async fetchMessageVersions(messageId: string): Promise<MessageVersion[]> {
-    return fetchMessageVersionsOp(this.transport, messageId);
+  async fetchMessageVersions(
+    messageId: string,
+    options?: { readonly afterSeq?: number; readonly limit?: number },
+  ): Promise<MessageVersion[]> {
+    return fetchMessageVersionsOp(this.transport, messageId, options);
   }
 
   async listMemory(streamId: string): Promise<MemoryUnit[]> {

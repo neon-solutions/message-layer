@@ -126,7 +126,14 @@ Exports rows from the per-org hash-chained audit log.
 
 ### `GET /v1/audit/messages/:messageId/versions`
 
-Returns what a message said before each edit, oldest first. The caller also needs read access to the message's channel or thread. `replacedAt` is the `editedAt` in the audit row of the edit that replaced the version.
+Returns what a message said before each edit, oldest first. The caller also needs read access to the message's channel or thread. `replacedAt` is the `editedAt` in the audit row of the edit that replaced the version, and `replacedSeq` is the position of that edit in the stream.
+
+**Query parameters**
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `afterSeq` | `integer` | `0` | The last `replacedSeq` of the page before |
+| `limit` | `integer` | `50` (max `500`) | Maximum versions returned |
 
 **Response `200`**
 
@@ -136,7 +143,8 @@ Returns what a message said before each edit, oldest first. The caller also need
     {
       "parts": [{ "index": 0, "type": "text", "payload": { "text": "Deploy at 5pm" } }],
       "writtenAt": "2026-06-15T18:06:00.000Z",
-      "replacedAt": "2026-06-15T18:09:00.000Z"
+      "replacedAt": "2026-06-15T18:09:00.000Z",
+      "replacedSeq": 14
     }
   ]
 }

@@ -157,11 +157,11 @@ const rows = await admin.fetchAuditRows({ actorId: agentId, limit: 100 });
 // [{ id, eventType, payload, prevHash, eventHash, createdAt }]
 ```
 
-### `fetchMessageVersions(messageId)`
+### `fetchMessageVersions(messageId, options?)`
 
-Returns what a message said before each edit, oldest first. Requires the `audit:read` scope and read access to the message's stream.
+Returns what a message said before each edit, oldest first (`{ afterSeq?, limit? }`). Requires the `audit:read` scope and read access to the message's stream.
 
 ```typescript
 const versions = await admin.fetchMessageVersions(messageId);
-// [{ parts, writtenAt, replacedAt }]
+// [{ parts, writtenAt, replacedAt, replacedSeq }]
 ```

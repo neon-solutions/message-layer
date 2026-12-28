@@ -39,6 +39,8 @@ export type MessageVersion = {
   writtenAt: string;
   /** The `editedAt` of the edit that replaced it. */
   replacedAt: string;
+  /** The position of that edit in the stream. */
+  replacedSeq: number;
 };
 
 export type QueriedMessageRecord = MessageRecord & {

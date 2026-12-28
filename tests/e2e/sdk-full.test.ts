@@ -169,7 +169,11 @@ describe("MessageLayerClient full SDK coverage", () => {
       parts: [{ index: 0, type: "text", payload: { text: "temporary message to redact" } }],
       writtenAt: expect.any(String),
       replacedAt: expect.any(String),
+      replacedSeq: 3,
     });
+    expect(
+      await admin.fetchMessageVersions(msg2.messageId, { afterSeq: 3, limit: 10 }),
+    ).toEqual([]);
     await admin.redactMessage(msg2.messageId, "cleanup");
     expect(await admin.fetchMessageVersions(msg2.messageId)).toEqual([]);
     await admin.redactMessage(msg2.messageId);

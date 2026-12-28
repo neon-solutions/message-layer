@@ -2,10 +2,12 @@ import { Effect, Schema } from "effect";
 import type { SqlTransaction } from "./db.js";
 import { PermissionDeniedError, ResourceNotFoundError } from "./errors.js";
 import { PARTS_JSON_SQL, PartsJsonSchema, toRecordParts } from "./messages-parts-read.js";
+import { DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT } from "./messages-read.js";
 import type { MessageDeps } from "./messages-read.js";
 import { StreamTypeSchema } from "./schemas.js";
 import type { Principal } from "./schemas.js";
 import type { MessageVersion } from "./types.js";
+import { requireStorableInteger } from "./utils.js";
 
 const MessageStreamRowSchema = Schema.Struct({
   stream_id: Schema.String,
@@ -13,6 +15,7 @@ const MessageStreamRowSchema = Schema.Struct({
 });
 
 const VersionRowSchema = Schema.Struct({
+  replaced_seq: Schema.Finite,
   parts_json: PartsJsonSchema,
   written_at: Schema.String,
   replaced_at: Schema.String,
@@ -34,13 +37,22 @@ export const keepVersionInTx = (
 export const deleteVersionsInTx = (tx: SqlTransaction, messageId: string) =>
   tx.query("DELETE FROM message_versions WHERE message_id=?", [messageId]);
 
+export type MessageVersionsOptions = { readonly afterSeq?: number; readonly limit?: number };
+
 export const messageVersionsOp = (deps: MessageDeps) =>
-  Effect.fn("messages.versions")(function* (principal: Principal, messageId: string) {
+  Effect.fn("messages.versions")(function* (
+    principal: Principal,
+    messageId: string,
+    options: MessageVersionsOptions = {},
+  ) {
     if (!principal.scopes.includes("audit:read")) {
       return yield* PermissionDeniedError.make({ message: "missing audit:read scope" });
     }
 
-    // One snapshot, or a redaction could land between the access check and the read.
+    const afterSeq = yield* requireStorableInteger("afterSeq", options.afterSeq ?? 0);
+    const limit = Math.min(Math.max(options.limit ?? DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
+
+    // One snapshot, or the versions could be newer than the access check.
     const rows = yield* deps.db.snapshot((tx) =>
       Effect.gen(function* () {
         yield* deps.privacy.assertOrgActor(principal, tx);
@@ -64,9 +76,11 @@ export const messageVersionsOp = (deps: MessageDeps) =>
         );
 
         return yield* tx.queryRows(
-          `SELECT parts_json,written_at,replaced_at FROM message_versions
-            WHERE message_id=? ORDER BY replaced_seq`,
-          [messageId],
+          // A server without this table leaves versions behind when it redacts.
+          `SELECT v.replaced_seq,v.parts_json,v.written_at,v.replaced_at
+             FROM message_versions v JOIN messages m ON m.id = v.message_id AND m.redacted = 0
+            WHERE v.message_id=? AND v.replaced_seq>? ORDER BY v.replaced_seq LIMIT ?`,
+          [messageId, afterSeq, limit],
           VersionRowSchema,
         );
       }),
@@ -76,5 +90,6 @@ export const messageVersionsOp = (deps: MessageDeps) =>
       parts: toRecordParts(row.parts_json),
       writtenAt: row.written_at,
       replacedAt: row.replaced_at,
+      replacedSeq: row.replaced_seq,
     }));
   });

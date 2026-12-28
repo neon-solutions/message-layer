@@ -11,6 +11,7 @@ import { decodeMessageParts } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
 import { deleteVersionsInTx, messageVersionsOp } from "./messages-versions.js";
+import type { MessageVersionsOptions } from "./messages-versions.js";
 import type { MessageDeps } from "./messages-read.js";
 import { appendMessageInTx, nextSeqTx, runGuard } from "./messages-write.js";
 import type { WriteOptions } from "./messages-write.js";
@@ -234,6 +235,7 @@ export type MessageApi = {
   readonly messageVersions: (
     principal: Principal,
     messageId: string,
+    options?: MessageVersionsOptions,
   ) => Effect.Effect<
     MessageVersion[],
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
