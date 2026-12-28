@@ -8,7 +8,7 @@ import type { EventBus } from "./event-bus.js";
 import { isWebSocketEventDeliverable } from "./event-support.js";
 import { parsePrincipalHeader } from "./http/helpers.js";
 import type { MessageLayerService } from "./service.js";
-import { NotFoundError, PermissionError, StreamTypeSchema } from "./types.js";
+import { NotFoundError, PermissionError, StreamTypeSchema, ValidationError } from "./types.js";
 import type { DomainEvent, Principal, StreamType } from "./types.js";
 
 export type WebSocketServerHandle = {
@@ -102,15 +102,6 @@ export const extractPrincipal = (req: IncomingMessage, url: URL): Principal | nu
   return parsePrincipalHeader(queryValue);
 };
 
-const inferStreamType = async (
-  service: MessageLayerService,
-  streamId: string,
-): Promise<StreamType> => {
-  const dbResult = await service.db.query("SELECT id FROM channels WHERE id=?", [streamId]);
-
-  return dbResult.rows.length > 0 ? "channel" : "thread";
-};
-
 /** Why the principal may not read the stream anymore, or null when it may. */
 const findDenial = async (
   ctx: ConnectionContext,
@@ -191,10 +182,21 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
       { orgId: ctx.principal.orgId, streamId },
     );
 
+  const sendReplay = (replay: readonly DomainEvent[]): void => {
+    lastSeq = replay.at(-1)?.streamSeq ?? fromSeq;
+
+    for (const event of replay) {
+      ctx.send({ type: "event", event });
+    }
+
+    ctx.send({ type: "subscribed", streamId, lastSeq });
+  };
+
   const start = async (): Promise<void> => {
     try {
-      live.streamType = msg.streamType ?? (await inferStreamType(ctx.service, streamId));
-      await ctx.service.assertCanReadStream(ctx.principal, streamId, live.streamType);
+      const stream = await ctx.service.describeStream(ctx.principal, streamId, msg.streamType);
+
+      live.streamType = stream.streamType;
 
       if (!live.active) {
         return;
@@ -211,15 +213,7 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
         return;
       }
 
-      const replay = events.filter((event) => isWebSocketEventDeliverable(event));
-
-      lastSeq = replay.at(-1)?.streamSeq ?? fromSeq;
-
-      for (const event of replay) {
-        ctx.send({ type: "event", event });
-      }
-
-      ctx.send({ type: "subscribed", streamId, lastSeq });
+      sendReplay(events.filter((event) => isWebSocketEventDeliverable(event)));
     } catch (error) {
       stop();
 
@@ -227,6 +221,8 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
         ctx.send({ type: "error", error: error.message, code: "PERMISSION_DENIED" });
       } else if (error instanceof NotFoundError) {
         ctx.send({ type: "error", error: error.message, code: "NOT_FOUND" });
+      } else if (error instanceof ValidationError) {
+        ctx.send({ type: "error", error: error.message });
       } else {
         ctx.logger(`[ws] subscribe failed: ${String(error)}`);
         ctx.send({ type: "error", error: "internal error" });

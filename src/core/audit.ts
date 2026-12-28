@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Predicate, Schema } from "effect";
 import { DatabaseService } from "./db.js";
-import type { DatabaseError } from "./errors.js";
+import type { DatabaseError, ValidationFailedError } from "./errors.js";
 import { EventTypeSchema } from "./schemas.js";
 import type { AuditRow, AuditVerificationResult } from "./types.js";
 import { computeAuditEventHash, parseJsonRecord } from "./utils.js";
@@ -79,10 +79,10 @@ export class AuditService extends Context.Service<
     readonly auditRows: (
       orgId: string,
       options?: AuditRowsOptions,
-    ) => Effect.Effect<AuditRow[], DatabaseError>;
+    ) => Effect.Effect<AuditRow[], ValidationFailedError | DatabaseError>;
     readonly verifyAuditChain: (
       orgId: string,
-    ) => Effect.Effect<AuditVerificationResult, DatabaseError>;
+    ) => Effect.Effect<AuditVerificationResult, ValidationFailedError | DatabaseError>;
   }
 >()("message-layer/core/audit/AuditService") {
   static readonly make = Effect.gen(function* () {
