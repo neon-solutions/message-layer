@@ -158,7 +158,7 @@ test("a close replaces a manifest that misses chunks", async () => {
   expect(JSON.parse(String(manifest?.content))).toMatchObject({ chunkCount: 2, byteCount: 2 });
 });
 
-test("a close replaces a manifest that a crash left half written", async () => {
+test("another close replaces a manifest that a crash left half written", async () => {
   const folder = await mkdtemp(join(tmpdir(), "stream-commits-"));
 
   try {
@@ -170,10 +170,15 @@ test("a close replaces a manifest that a crash left half written", async () => {
     const key = `${orgId}/dss${path}/manifest.json`;
 
     await append("a");
-    await writeFile(join(folder, key), "{}");
-    await writeFile(join(folder, `${key}.meta.json`), "");
     expect((await call("POST", `${path}/close`)).status).toBe(200);
-    expect(await storage.get(key)).toMatchObject({ contentType: "application/json" });
+
+    const manifest = await storage.get(key);
+
+    for (const file of [key, `${key}.meta.json`]) {
+      await writeFile(join(folder, file), "{");
+      expect((await call("POST", `${path}/close`)).status).toBe(200);
+      expect(await storage.get(key)).toEqual(manifest);
+    }
   } finally {
     await rm(folder, { recursive: true });
   }
