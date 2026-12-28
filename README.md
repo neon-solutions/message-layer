@@ -443,12 +443,14 @@ Storage-backed variant of `durable-streams`. Chunk data is written to the blob `
 
 Uses the same storage adapter that backs artifacts — configure S3 for artifacts and durable-streams-storage automatically uses S3.
 
+Every upload gets an object name of its own: `<orgId>/dss/<streamId>/chunk-<10-digit offset>-<uuid>` for a chunk and `<orgId>/dss/<streamId>/manifest-<uuid>` for the manifest. An append or close that fails after an upload can leave objects that no stream uses.
+
 - Adds `POST /v1/durable-streams-storage` — create stream
-- Adds `GET /v1/durable-streams-storage/:id/head` — metadata
+- Adds `GET /v1/durable-streams-storage/:id/head` — metadata, including `manifestKey`
 - Adds `POST /v1/durable-streams-storage/:id/chunks` — append chunk(s) → stored in StorageAdapter
 - Adds `GET /v1/durable-streams-storage/:id/read` — batch-read chunks from storage
 - Adds `GET /v1/durable-streams-storage/:id/tail` — SSE live tail
-- Adds `POST /v1/durable-streams-storage/:id/close` — close + write manifest
+- Adds `POST /v1/durable-streams-storage/:id/close` — close + write manifest, answers with its `manifestKey`
 - Adds `POST /v1/durable-streams-storage/:id/commit` — assemble + post as a single channel message
 
 ```typescript

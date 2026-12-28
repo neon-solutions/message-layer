@@ -8,6 +8,7 @@
  * commit() & append("b") // → "ab" in the channel, or "a" and a refused append
  * commit() & commit({ idempotencyKey: "retry" }) // → one message, named by both answers
  * commit() as a writer without message:append // → 403, and the stream still takes chunks
+ * append("a") loses its connection, append("b"), the upload of "a" finishes // → "b"
  * ```
  *
  * The law: the answers to requests that one stream gets at the same time, and the stream, message
@@ -19,8 +20,8 @@
  *
  * PGlite runs one transaction at a time, so this file sees the overlaps of whole statements and
  * transactions. tests/postgres/stream-commits.test.ts runs the same histories on a Postgres pool.
- * Not here: who may write a stream (plugin-grants.oracle.test.ts), live reads and the SSE tail, and
- * storage that fails.
+ * Not here: who may write a stream (plugin-grants.oracle.test.ts), live reads and the SSE tail
+ * (stream-tails.oracle.test.ts), and storage that fails.
  */
 import type { Observation } from "@tanstack/oracles";
 import { oracleProperty } from "@tanstack/oracles";
@@ -44,13 +45,53 @@ import type { SettledStream, StreamServers } from "./stream-commits.js";
 
 const LAW = "ml-stream-commits";
 
+/** PGlite has no connection to lose, so `cut` ends the open transaction and its later statements. */
+const withLosableConnection = (
+  db: SqlDatabase,
+): { readonly db: SqlDatabase; readonly cut: () => Promise<void> } => {
+  let end = (): void => undefined;
+
+  return {
+    cut: async () => {
+      end();
+    },
+    db: {
+      adapter: db.adapter,
+      query: async (...args) => db.query(...args),
+      acquireTxClient: async () => db.acquireTxClient(),
+      close: async () => db.close?.(),
+      tx: async (body) =>
+        db.tx(async (tx) => {
+          const connection = Promise.withResolvers<never>();
+          const error = new Error("Connection terminated unexpectedly");
+          let isLost = false;
+
+          end = () => {
+            isLost = true;
+            connection.reject(error);
+          };
+
+          const query: SqlDatabase["query"] = async (...args) => {
+            if (isLost) {
+              throw error;
+            }
+
+            return tx.query(...args);
+          };
+
+          return Promise.race([connection.promise, body({ query })]);
+        }),
+    },
+  };
+};
+
 let opened: Promise<{ db: SqlDatabase; servers: StreamServers }> | undefined;
 
 const open = async (): Promise<StreamServers> => {
   opened ??= (async () => {
-    const db = await createPgliteDatabase();
+    const { db, cut } = withLosableConnection(await createPgliteDatabase());
 
-    return { db, servers: await openServers(db) };
+    return { db, servers: await openServers(db, cut) };
   })();
 
   return (await opened).servers;
@@ -81,7 +122,7 @@ oracleProperty({
   id: LAW,
   law: {
     statement:
-      "For every set of appends, closes and commits sent to one durable stream at the same time, the answers and the stream, message and backup they leave are those of the same requests handled one after the other in some order.",
+      "For every set of appends, closes and commits sent to one durable stream at the same time, the answers and the stream, message and backup they leave are those of the same requests handled one after the other in some order. A request that loses its database connection during an upload changes nothing, whenever the upload finishes.",
     authority:
       "docs/spec/http-api.md (Durable Streams: chunks are appended atomically in order, a commit concatenates all chunks and marks the stream committed)",
     limits:

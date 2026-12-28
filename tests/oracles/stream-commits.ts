@@ -25,6 +25,11 @@ type Writer = "owner" | "helper" | "guest";
 type StreamOp =
   | { readonly kind: "append"; readonly chunks: 1 | 2 }
   | { readonly kind: "close" }
+  /**
+   * An append of one chunk or a close whose connection to the database is lost during its upload.
+   * It starts before the other requests of the round, and its upload finishes after them.
+   */
+  | { readonly kind: "lost"; readonly request: "append" | "close" }
   | { readonly kind: "commit"; readonly by: Writer; readonly key: "default" | "own" };
 
 /** Rounds run one after the other; the requests inside one round run concurrently. */
@@ -42,6 +47,13 @@ const opArb: Arbitrary<StreamOp> = oneof(
     }),
   },
   { weight: 1, arbitrary: record({ kind: constant("close" as const) }) },
+  {
+    weight: 1,
+    arbitrary: record({
+      kind: constant("lost" as const),
+      request: constantFrom<("append" | "close")[]>("append", "close"),
+    }),
+  },
   {
     weight: 3,
     arbitrary: record({
@@ -76,6 +88,9 @@ export const initialState = (): StreamState => ({
   backup: null,
 });
 
+const requestOf = (kind: "append" | "close"): StreamOp =>
+  kind === "close" ? { kind } : { kind, chunks: 1 };
+
 type Step = { readonly outcome: string; readonly state: StreamState };
 
 const chunkTexts = (label: string, count: number): string[] =>
@@ -105,6 +120,13 @@ const step = (store: Store, state: StreamState, op: StreamOp, label: string): St
           : state;
 
       return { outcome: `${closed.status} with ${closed.chunks.length}`, state: closed };
+    }
+    case "lost": {
+      // Without an upload there is nothing to wait for, so the request is done before the loss.
+      const uploads = state.status === "open" && (op.request === "close" || store === "objects");
+      const request = requestOf(op.request);
+
+      return uploads ? { outcome: "failed", state } : step(store, state, request, label);
     }
     case "commit": {
       if (state.message === null && op.by === "guest") {
@@ -241,16 +263,28 @@ const OVERLAPS = {
   "a close overlaps a commit": ({ closes, commits }) => closes > 0 && commits > 0,
   "chunks arrive during a close": ({ appends, closes }) => appends > 0 && closes > 0,
   "chunks arrive during a denied commit": ({ appends, denials }) => appends > 0 && denials > 0,
+  "a lost append uploads after another append": ({ appends, lostAppends }) =>
+    appends > 0 && lostAppends > 0,
+  "a lost close uploads after another close": ({ closes, lostCloses }) =>
+    closes > 0 && lostCloses > 0,
 } satisfies Record<
   string,
-  (count: Record<"appends" | "closes" | "commits" | "denials", number>) => boolean
+  (
+    count: Record<
+      "appends" | "closes" | "commits" | "denials" | "lostAppends" | "lostCloses",
+      number
+    >,
+  ) => boolean
 >;
 
 const stores: readonly Store[] = ["rows", "objects"];
 
-export const declaredStates = stores.flatMap((store) =>
-  Object.keys(OVERLAPS).map((name) => `${store}: ${name}`),
-);
+/** An append of `durable-streams` uploads nothing. */
+const NEVER_REACHED = "rows: a lost append uploads after another append";
+
+export const declaredStates = stores
+  .flatMap((store) => Object.keys(OVERLAPS).map((name) => `${store}: ${name}`))
+  .filter((name) => name !== NEVER_REACHED);
 
 /** Overlaps that start on an open stream. On a closed one, a race has nothing left to break. */
 export const reachedStates = (
@@ -265,7 +299,14 @@ export const reachedStates = (
     const answered = (kind: StreamOp["kind"], outcome: string): number =>
       ops.filter((op, index) => op.kind === kind && outcomes[index]?.startsWith(outcome)).length;
 
+    const lost = (request: "append" | "close"): number =>
+      ops.filter(
+        (op, index) => op.kind === "lost" && op.request === request && outcomes[index] === "failed",
+      ).length;
+
     const count = {
+      lostAppends: lost("append"),
+      lostCloses: lost("close"),
       appends: answered("append", ""),
       closes: answered("close", ""),
       commits: answered("commit", "committed"),
@@ -288,6 +329,7 @@ export const reachedStates = (
 
 const append = (chunks: 1 | 2 = 1): StreamOp => ({ kind: "append", chunks });
 const close: StreamOp = { kind: "close" };
+const lost = (request: "append" | "close"): StreamOp => ({ kind: "lost", request });
 
 const commit = (by: Writer, key: "default" | "own" = "default"): StreamOp => ({
   kind: "commit",
@@ -321,19 +363,31 @@ const shapes = [
     enters: ["chunks arrive during a denied commit"],
     rounds: [[append()], [append(), commit("guest"), append()], [append()], [commit("owner")]],
   },
+  {
+    name: "a lost append uploads after another append",
+    enters: ["a lost append uploads after another append"],
+    rounds: [[append()], [lost("append"), append(2)], [append()], [commit("owner")]],
+  },
+  {
+    name: "a lost close uploads after another close",
+    enters: ["a lost close uploads after another close"],
+    rounds: [[append()], [lost("close"), append(), close], [close], [commit("owner")]],
+  },
 ] satisfies readonly {
   readonly name: string;
   readonly enters: readonly (keyof typeof OVERLAPS)[];
   readonly rounds: StreamHistory["rounds"];
 }[];
 
-export const constructedHistories = stores.flatMap((store) =>
-  shapes.map(({ name, enters, rounds }) => ({
-    name: `${store}: ${name}`,
-    enters: enters.map((state) => `${store}: ${state}`),
-    build: (): StreamHistory => ({ store, rounds }),
-  })),
-);
+export const constructedHistories = stores
+  .flatMap((store) =>
+    shapes.map(({ name, enters, rounds }) => ({
+      name: `${store}: ${name}`,
+      enters: enters.map((state) => `${store}: ${state}`),
+      build: (): StreamHistory => ({ store, rounds }),
+    })),
+  )
+  .filter(({ enters }) => !enters.includes(NEVER_REACHED));
 
 // ---------------------------------------------------------------------------
 // Driver
@@ -350,15 +404,62 @@ type Call = (
   body?: object,
 ) => Promise<Reply>;
 
+type HeldUpload = {
+  readonly hasStarted: Promise<undefined>;
+  /** Lets the upload finish. Without one, later uploads are not held. */
+  readonly finish: () => Promise<void>;
+};
+
+/** Storage that can hold back its next upload. */
+export class HoldingStorage extends InMemoryStorageAdapter {
+  private next: ((upload: Promise<void>) => Promise<undefined>) | undefined;
+
+  public hold(): HeldUpload {
+    const started = Promise.withResolvers<undefined>();
+    const finish = Promise.withResolvers<undefined>();
+    let landed: Promise<void> | undefined;
+
+    this.next = async (upload) => {
+      landed = upload;
+      started.resolve(undefined);
+
+      return finish.promise;
+    };
+
+    return {
+      hasStarted: started.promise,
+      finish: async () => {
+        this.next = undefined;
+        finish.resolve(undefined);
+        await landed;
+      },
+    };
+  }
+
+  public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
+    const { next } = this;
+
+    this.next = undefined;
+
+    const landed = Promise.withResolvers<void>();
+
+    await next?.(landed.promise);
+    await super.put(...args);
+    landed.resolve();
+  }
+}
+
 export type StreamServers = {
   readonly service: MessageLayer;
-  readonly storage: InMemoryStorageAdapter;
+  readonly storage: HoldingStorage;
+  /** Ends the database connection of the transaction that is open. */
+  readonly cut: () => Promise<void>;
   /** Two servers on one database. The requests of a round alternate between them. */
   readonly calls: readonly [Call, Call];
   readonly close: () => Promise<void>;
 };
 
-const openServer = async (db: SqlDatabase, storage: InMemoryStorageAdapter) => {
+const openServer = async (db: SqlDatabase, storage: HoldingStorage) => {
   const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus, storage });
   const app = createApp(service);
@@ -392,7 +493,8 @@ const openServer = async (db: SqlDatabase, storage: InMemoryStorageAdapter) => {
 
 export const openServers = async (
   db: SqlDatabase,
-  storage = new InMemoryStorageAdapter(),
+  cut: () => Promise<void>,
+  storage = new HoldingStorage(),
 ): Promise<StreamServers> => {
   const first = await openServer(db, storage);
   const second = await openServer(db, storage);
@@ -400,6 +502,7 @@ export const openServers = async (
   return {
     service: first.service,
     storage,
+    cut,
     calls: [first.call, second.call],
     close: async () => {
       await first.close();
@@ -426,22 +529,22 @@ export const requireString = (reply: Reply, field: string): string => {
   return value;
 };
 
-/** What the stored backup says, or `null` when there is none. */
+/** What the backup that the stream names says, or `null` when it names none. */
 const readBackup = async (
   { storage }: StreamServers,
   store: Store,
-  orgId: string,
-  streamId: string,
+  head: Reply,
 ): Promise<string | number | null> => {
-  const key =
-    store === "rows"
-      ? `${orgId}/du/durable-stream-${streamId}`
-      : `${orgId}/dss/${streamId}/manifest.json`;
+  const key = head.body[store === "rows" ? "backupKey" : "manifestKey"];
 
-  const object = await storage.get(key);
+  if (key === null) {
+    return null;
+  }
+
+  const object = await storage.get(String(key));
 
   if (object === null) {
-    return null;
+    throw new Error(`nothing is stored at ${String(key)}`);
   }
 
   const parsed: unknown = JSON.parse(object.content.toString("utf8"));
@@ -478,6 +581,10 @@ export const createWriters = async (service: MessageLayer) => {
 
 const outcomeOf = (op: StreamOp, reply: Reply, messageIds: readonly string[]): string => {
   const { status, body } = reply;
+
+  if (op.kind === "lost") {
+    return outcomeOf(requestOf(op.request), reply, messageIds);
+  }
 
   if (status === 403 && op.kind === "commit") {
     return "denied";
@@ -538,6 +645,9 @@ export const driveStreams =
 
           return via(owner, "POST", `${path}/chunks`, { chunks });
         }
+        case "lost": {
+          return send(requestOf(op.request), label, via);
+        }
         case "close": {
           return via(owner, "POST", `${path}/close`, {});
         }
@@ -550,11 +660,41 @@ export const driveStreams =
     };
 
     for (const [round, ops] of rounds.entries()) {
-      const replies = await Promise.all(
-        ops.map(async (op, position) =>
-          send(op, opLabel(round, position), calls[position % 2 === 0 ? 0 : 1]),
-        ),
+      const start = async (position: number, op: StreamOp): Promise<Reply> =>
+        send(op, opLabel(round, position), calls[position % 2 === 0 ? 0 : 1]);
+
+      const sent = new Map<number, Promise<Reply>>();
+      const cutUploads = new Map<number, HeldUpload>();
+
+      for (const [position, op] of ops.entries()) {
+        if (op.kind === "lost") {
+          const upload = servers.storage.hold();
+          const reply = start(position, op);
+
+          sent.set(position, reply);
+
+          if (await Promise.race([upload.hasStarted.then(() => true), reply.then(() => false)])) {
+            await servers.cut();
+            cutUploads.set(position, upload);
+          } else {
+            await upload.finish();
+          }
+        }
+      }
+
+      await Promise.all(
+        ops.map(async (op, position) => {
+          if (op.kind !== "lost") {
+            await sent.set(position, start(position, op)).get(position);
+          }
+        }),
       );
+
+      for (const upload of cutUploads.values()) {
+        await upload.finish();
+      }
+
+      const replies = await Promise.all(ops.map(async (_, position) => sent.get(position)));
 
       const messages = await service.listMessages(owner, channel);
       const ids = messages.map(({ id }) => id);
@@ -564,7 +704,13 @@ export const driveStreams =
         ops.map((op, position) => {
           const reply = replies[position];
 
-          return reply === undefined ? "no reply" : outcomeOf(op, reply, ids);
+          if (reply === undefined) {
+            return "no reply";
+          }
+
+          return cutUploads.has(position) && reply.status === 500
+            ? "failed"
+            : outcomeOf(op, reply, ids);
         }),
       );
 
@@ -578,7 +724,7 @@ export const driveStreams =
         messages: messages.map(({ parts }) =>
           parts.map(({ payload }) => Schema.decodeUnknownSync(TextPayloadSchema)(payload).text).join(),
         ),
-        backup: await readBackup(servers, store, owner.orgId, streamId),
+        backup: await readBackup(servers, store, head),
       };
 
       observe(settledAt(round), settled);

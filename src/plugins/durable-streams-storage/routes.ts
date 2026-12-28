@@ -91,6 +91,7 @@ const handleHead = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Resp
       targetStreamType: row.target_stream_type,
       committedMessageId: row.committed_message_id,
       metadata: safeJsonObject(row.metadata_json),
+      manifestKey: row.manifest_key,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
       closedAt: row.closed_at,
@@ -116,7 +117,6 @@ const handleAppend = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Re
 
     const result = await appendDssChunksTx(deps.ctx, {
       streamId,
-      orgId: principal.orgId,
       chunks: body.chunks,
       now: new Date().toISOString(),
     });
@@ -138,8 +138,7 @@ const readDssWithLiveWait = async (
   signal: AbortSignal,
 ) => {
   const readUpTo = async (latest: DssStreamRow) => ({
-    chunks: await readDssChunkRange(deps.ctx.service.storage, {
-      orgId: row.org_id,
+    chunks: await readDssChunkRange(deps.ctx.db, deps.ctx.service.storage, {
       streamId: row.id,
       startOffset: query.offset + 1,
       endOffset: Math.min(query.offset + query.limit, latest.chunk_count),
@@ -218,8 +217,7 @@ const handleTail = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Resp
           return true;
         }
 
-        const batch = await readDssChunkRange(deps.ctx.service.storage, {
-          orgId: principal.orgId,
+        const batch = await readDssChunkRange(deps.ctx.db, deps.ctx.service.storage, {
           streamId,
           startOffset: offset + 1,
           endOffset: current.chunk_count,
@@ -272,6 +270,7 @@ const handleClose = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Res
       return c.json({
         durableStreamId: streamId,
         status: closed.status,
+        manifestKey: closed.manifest_key,
         chunkCount: closed.chunk_count,
       });
     } finally {

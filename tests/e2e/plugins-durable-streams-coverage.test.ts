@@ -716,7 +716,7 @@ describe("Wave 4C-1: durable-streams & durable-streams-storage 100% coverage", (
     await srv.db.query("DELETE FROM dss_streams WHERE id=?", [dssEphId]);
     expect((await dssEphLive).status).toBe(200);
 
-    // Tail on closed DSS stream whose chunk_count > 0 but storage object is missing exercises `lastChunk === undefined` branch
+    // Tail on closed DSS stream whose chunk_count > 0 but whose chunk is missing exercises `lastChunk === undefined` branch
     const ghostRes = await fetch(base, {
       method: "POST",
       headers: { "x-principal": JSON.stringify(owner) },
@@ -766,12 +766,12 @@ describe("Wave 4C-1: durable-streams & durable-streams-storage 100% coverage", (
       created_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
       closed_at: null,
+      manifest_key: null,
     };
     await expect(assertDssReadAccess(dssRow, otherOrgPrincipal, ctx)).rejects.toThrow(PermissionError);
     await expect(assertDssWriteAccess(dssRow, otherOrgPrincipal, ctx)).rejects.toThrow(PermissionError);
     expect(
-      await readDssChunkRange(srv.service.storage, {
-        orgId,
+      await readDssChunkRange(srv.db, srv.service.storage, {
         streamId: unlinkedId,
         startOffset: 99,
         endOffset: 99,
@@ -780,7 +780,6 @@ describe("Wave 4C-1: durable-streams & durable-streams-storage 100% coverage", (
     await expect(
       appendDssChunksTx(ctx, {
         streamId: "missing-dss-tx",
-        orgId,
         chunks: [{ text: "x" }],
         now: new Date().toISOString(),
       }),
@@ -788,7 +787,6 @@ describe("Wave 4C-1: durable-streams & durable-streams-storage 100% coverage", (
     await expect(
       appendDssChunksTx(ctx, {
         streamId: unlinkedId,
-        orgId,
         chunks: [{ text: "x" }],
         now: new Date().toISOString(),
       }),

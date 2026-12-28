@@ -1,17 +1,14 @@
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { afterEach, expect, test } from "vitest";
 import { defaultServerConfig } from "../../src/config.js";
 import type { RunningServer } from "../../src/server-runtime.js";
 import { startServer } from "../../src/server-runtime.js";
-import { InMemoryStorageAdapter, LocalFileSystemStorageAdapter } from "../../src/storage.js";
-import type { StorageAdapter } from "../../src/storage.js";
+import { InMemoryStorageAdapter } from "../../src/storage.js";
 import type { Principal } from "../../src/types.js";
 
-/** Storage that is down for writes while `isDown`. */
+/** Storage that is down for writes while `isDown`, and lists the keys of those that worked. */
 class UnreliableStorage extends InMemoryStorageAdapter {
   public isDown = false;
+  public readonly uploads: string[] = [];
 
   public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
     if (this.isDown) {
@@ -19,6 +16,7 @@ class UnreliableStorage extends InMemoryStorageAdapter {
     }
 
     await super.put(...args);
+    this.uploads.push(args[0]);
   }
 }
 
@@ -31,7 +29,8 @@ afterEach(async () => {
 
 type Plugin = "durable-streams" | "durable-streams-storage";
 
-const openStreamIn = async <Storage extends StorageAdapter>(plugin: Plugin, storage: Storage) => {
+const openStream = async (plugin: Plugin) => {
+  const storage = new UnreliableStorage();
   const running = await startServer({
     port: 0,
     logger: () => {},
@@ -90,8 +89,6 @@ const openStreamIn = async <Storage extends StorageAdapter>(plugin: Plugin, stor
   return { append, call, db, grantWrite, orgId, path, posted, storage };
 };
 
-const openStream = async (plugin: Plugin) => openStreamIn(plugin, new UnreliableStorage());
-
 test.each(["commit", "close"])("a commit whose backup fails is finished by a %s", async (route) => {
   const { append, call, path, posted, storage } = await openStream("durable-streams");
 
@@ -116,92 +113,67 @@ test.each(["commit", "close"])("a commit whose backup fails is finished by a %s"
 });
 
 test.each([
-  ["durable-streams", "/du/durable-stream-", ""],
-  ["durable-streams-storage", "/dss/", "/manifest.json"],
-] as const)("a close that %s can't back up is finished by the next close", async (plugin, before, after) => {
-  const { append, call, grantWrite, orgId, path, storage } = await openStream(plugin);
-  const key = `${orgId}${before}${path.slice(1)}${after}`;
+  ["durable-streams", "backupKey"],
+  ["durable-streams-storage", "manifestKey"],
+] as const)("a close that %s can't back up is finished by the next close", async (plugin, keyName) => {
+  const { append, call, grantWrite, path, storage } = await openStream(plugin);
 
   await append("a");
   storage.isDown = true;
   expect((await call("POST", `${path}/close`)).status).toBe(500);
   expect((await append("too late")).status).toBe(400);
-  expect(await storage.get(key)).toBeNull();
+  expect((await call("GET", `${path}/head`)).body).toMatchObject({
+    status: "closed",
+    [keyName]: null,
+  });
 
   storage.isDown = false;
   const again = await call("POST", `${path}/close`);
+  const uploads = [...storage.uploads];
 
   expect(again).toMatchObject({ status: 200, body: { status: "closed" } });
-
-  const backup = await storage.get(key);
-
-  expect(backup).not.toBeNull();
+  expect(again.body[keyName]).toBe(uploads.at(-1));
   expect(await call("POST", `${path}/close`, {}, await grantWrite())).toEqual(again);
-  expect(await storage.get(key)).toEqual(backup);
+  expect((await call("GET", `${path}/head`)).body[keyName]).toBe(again.body[keyName]);
+  expect(storage.uploads).toEqual(uploads);
 });
 
-test("a close replaces a manifest that misses chunks", async () => {
-  const { append, call, orgId, path, storage } = await openStream("durable-streams-storage");
-  const key = `${orgId}/dss${path}/manifest.json`;
+test("a manifest names the chunks in the order of the text", async () => {
+  const { append, call, path, storage } = await openStream("durable-streams-storage");
 
   await append("a");
-  await append("b");
-  await storage.put(
-    key,
-    Buffer.from('{"chunkCount":1,"closedAt":"2026-12-01T00:00:00.000Z"}'),
-    { contentType: "application/json" },
-  );
-  expect((await call("POST", `${path}/close`)).status).toBe(200);
+  await append("bc");
 
-  const manifest = await storage.get(key);
+  const { body } = await call("POST", `${path}/close`);
+  const manifest = JSON.parse(String((await storage.get(body.manifestKey))?.content));
 
-  expect(JSON.parse(String(manifest?.content))).toMatchObject({ chunkCount: 2, byteCount: 2 });
-});
+  expect(manifest).toMatchObject({ chunkCount: 2, byteCount: 3 });
 
-test("another close replaces a manifest that a crash left half written", async () => {
-  const folder = await mkdtemp(join(tmpdir(), "stream-commits-"));
+  const chunks = manifest.chunkKeys.map(async (key: string) => {
+    const chunk = await storage.get(key);
 
-  try {
-    const { append, call, orgId, path, storage } = await openStreamIn(
-      "durable-streams-storage",
-      new LocalFileSystemStorageAdapter(folder),
-    );
+    return String(chunk?.content);
+  });
 
-    const key = `${orgId}/dss${path}/manifest.json`;
-
-    await append("a");
-    expect((await call("POST", `${path}/close`)).status).toBe(200);
-
-    const manifest = await storage.get(key);
-
-    for (const file of [key, `${key}.meta.json`]) {
-      await writeFile(join(folder, file), "{");
-      expect((await call("POST", `${path}/close`)).status).toBe(200);
-      expect(await storage.get(key)).toEqual(manifest);
-    }
-  } finally {
-    await rm(folder, { recursive: true });
-  }
+  expect(await Promise.all(chunks)).toEqual(["a", "bc"]);
 });
 
 test("a close that the database refuses stores no manifest", async () => {
-  const { append, call, db, orgId, path, storage } = await openStream("durable-streams-storage");
+  const { append, call, db, path, storage } = await openStream("durable-streams-storage");
 
   await append("a");
   await db.query("ALTER TABLE dss_streams ADD CONSTRAINT stays_open CHECK (status <> 'closed')");
   expect((await call("POST", `${path}/close`)).status).toBe(500);
-  expect(await storage.get(`${orgId}/dss${path}/manifest.json`)).toBeNull();
+  expect(storage.uploads).toEqual([expect.stringContaining("/chunk-")]);
 });
 
 test("a commit refuses to post a text with a chunk missing", async () => {
-  const { append, call, orgId, path, posted, storage } = await openStream(
-    "durable-streams-storage",
-  );
+  const { append, call, path, posted, storage } = await openStream("durable-streams-storage");
 
   await append("delete ");
   await append("nothing");
 
-  const key = `${orgId}/dss${path}/chunk-0000000002`;
+  const [, key] = storage.uploads;
 
   await storage.delete(key);
   expect((await call("POST", `${path}/commit`)).status).toBe(500);
