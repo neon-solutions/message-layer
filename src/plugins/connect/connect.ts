@@ -11,6 +11,8 @@ import { openLink, pendingStreams, recordError } from "./store.js";
 import type { ConnectDeps, Link } from "./store.js";
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_RETRY_INTERVAL_MS = 30_000;
+const MAX_SKIPPED_INTERVALS = 10;
 const DEFAULT_MAX_ARTIFACT_BYTES = 4 * 1024 * 1024;
 const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
@@ -21,6 +23,8 @@ export type ConnectOptions = ConnectDeps & {
   /** Attachment bytes sent and accepted per message. Defaults to 4 MiB. */
   readonly maxArtifactBytes?: number;
   readonly timeoutMs?: number;
+  /** How often you call `retry`. Its waits are multiples of this. Defaults to 30 seconds. */
+  readonly retryIntervalMs?: number;
   readonly logger?: (message: string) => void;
 };
 
@@ -40,6 +44,11 @@ export type Connect = {
   readonly fetch: (request: Request) => Promise<Response>;
   /** Sends what is pending. Failures are logged, kept in `status()` and retried by the next flush. */
   readonly flush: () => Promise<void>;
+  /**
+   * For timers and message events: a `flush` that leaves out connections that keep failing, for up
+   * to ten retry intervals. Without that, a paused peer gets the same attachment every time.
+   */
+  readonly retry: () => Promise<void>;
   readonly status: () => Promise<readonly ConnectStatus[]>;
   /**
    * Stops sending for good. Call it before closing the database. A delivery in progress is cut off
@@ -128,6 +137,49 @@ const coalesce = (pass: () => Promise<void>): (() => Promise<void>) => {
   };
 };
 
+const readStatus = async (
+  deps: ConnectDeps,
+  links: ReadonlyMap<string, Link>,
+): Promise<readonly ConnectStatus[]> => {
+  const { rows } = await deps.db.query(
+    "SELECT id,rejected_count,last_error,last_error_at FROM connect_connections ORDER BY id",
+  );
+
+  const own = decodeSqlRows(StatusRowSchema, rows, "connect_connections").filter((row) =>
+    links.has(row.id),
+  );
+
+  return Promise.all(
+    own.map(async (row) => {
+      const pending = await pendingStreams(deps, row.id);
+
+      return {
+        id: row.id,
+        pendingStreams: pending.length,
+        rejectedMessages: row.rejected_count,
+        lastError: row.last_error,
+        lastErrorAt: row.last_error_at,
+      };
+    }),
+  );
+};
+
+/** Skips no interval after the first failure of a connection, then 1, 3, 7 and at most 10. */
+const createBackoff = (intervalMs: number) => {
+  const failures = new Map<string, { readonly count: number; readonly retryAt: number }>();
+
+  return {
+    isDue: (id: string): boolean => Date.now() >= (failures.get(id)?.retryAt ?? 0),
+    succeed: (id: string): boolean => failures.delete(id),
+    fail: (id: string): void => {
+      const count = failures.get(id)?.count ?? 0;
+      const skipped = Math.min(2 ** count - 1, MAX_SKIPPED_INTERVALS);
+
+      failures.set(id, { count: count + 1, retryAt: Date.now() + skipped * intervalMs });
+    },
+  };
+};
+
 /**
  * Shares channels with other message-layer instances. Sharing starts with the first message after
  * the first call for a connection, so create it at startup rather than on the first post.
@@ -140,6 +192,7 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
   const publicKey = publicKeyOf(privateKey);
   const links = await openLinks(deps, options.connections);
 
+  const backoff = createBackoff(options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS);
   const stopping = new AbortController();
 
   const flushOne = async (link: Link): Promise<void> => {
@@ -151,10 +204,13 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
         logger,
         signal: stopping.signal,
       });
+      backoff.succeed(link.id);
     } catch (error) {
       if (stopping.signal.aborted) {
         return;
       }
+
+      backoff.fail(link.id);
 
       // `fetch` only says "fetch failed". Its cause has the DNS, TLS or connection error code.
       const code =
@@ -175,10 +231,13 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
   };
 
   // One queue per connection, so a busy one can't hold back the others.
-  const flushes = [...links.values()].map((link) => coalesce(async () => flushOne(link)));
+  const queues = [...links.values()].map((link) => ({
+    id: link.id,
+    flush: coalesce(async () => flushOne(link)),
+  }));
 
   const flush = async (): Promise<void> => {
-    await Promise.all(flushes.map(async (flushLinkOnce) => flushLinkOnce()));
+    await Promise.all(queues.map(async (queue) => queue.flush()));
   };
 
   return {
@@ -197,32 +256,15 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
       }
     },
     flush,
+    retry: async () => {
+      const due = queues.filter(({ id }) => backoff.isDue(id));
+
+      await Promise.all(due.map(async (queue) => queue.flush()));
+    },
     stop: async () => {
       stopping.abort();
       await flush();
     },
-    status: async () => {
-      const { rows } = await db.query(
-        "SELECT id,rejected_count,last_error,last_error_at FROM connect_connections ORDER BY id",
-      );
-
-      const own = decodeSqlRows(StatusRowSchema, rows, "connect_connections").filter((row) =>
-        links.has(row.id),
-      );
-
-      return Promise.all(
-        own.map(async (row) => {
-          const pending = await pendingStreams(deps, row.id);
-
-          return {
-            id: row.id,
-            pendingStreams: pending.length,
-            rejectedMessages: row.rejected_count,
-            lastError: row.last_error,
-            lastErrorAt: row.last_error_at,
-          };
-        }),
-      );
-    },
+    status: async () => readStatus(deps, links),
   };
 };

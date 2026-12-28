@@ -1019,6 +1019,36 @@ describe("overlapping work", () => {
     expect(rows).toEqual([{ label: "" }, { label: "" }, { label: `${"x".repeat(79)}\ufffd` }]);
   });
 
+  test("retry leaves a failing connection alone for longer each time, flush doesn't", async () => {
+    const { acme, globex } = await createPair();
+    await migrateConnect(acme.db);
+    const connect = await createConnect({
+      db: acme.db,
+      service: acme.service,
+      privateKey: acme.keys.privateKey,
+      connections: [connectionTo(acme, globex)],
+      retryIntervalMs: 60_000,
+      logger: () => undefined,
+    });
+    let isPaused = true;
+    let deliveries = 0;
+    await serve(globex, async () => {
+      deliveries += 1;
+      return isPaused
+        ? new Response("paused", { status: 403 })
+        : Response.json({ messageId: "stored" });
+    });
+    await say(acme, "one");
+    for (const _ of Array.from({ length: 5 })) await connect.retry();
+    expect(deliveries).toBe(2);
+    isPaused = false;
+    await connect.flush();
+    expect(deliveries).toBe(3);
+    await say(acme, "two");
+    await connect.retry();
+    expect(deliveries).toBe(4);
+  });
+
   test("a 200 that isn't from Connect doesn't count as delivered", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);

@@ -106,7 +106,7 @@ connectPlugin({
 | `connections` | required | Channels to share |
 | `privateKey` | `process.env.CONNECT_PRIVATE_KEY` | This instance's private key from `generateConnectKeyPair()` |
 | `mountPath` | `"/connect"` | Route that receives deliveries |
-| `retryIntervalMs` | `30000` | How often undelivered messages are retried |
+| `retryIntervalMs` | `30000` | How often undelivered messages are retried; less often while a peer keeps failing |
 | `maxArtifactBytes` | `4194304` | Attachment bytes sent per message |
 | `timeoutMs` | `15000` | Timeout for one delivery |
 

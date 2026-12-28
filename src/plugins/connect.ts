@@ -15,14 +15,12 @@ export type { ConnectKeyPair } from "./connect/signing.js";
 
 export type ConnectPluginOptions = Pick<
   ConnectOptions,
-  "connections" | "maxArtifactBytes" | "timeoutMs"
+  "connections" | "maxArtifactBytes" | "retryIntervalMs" | "timeoutMs"
 > & {
   /** Defaults to the `CONNECT_PRIVATE_KEY` environment variable. */
   readonly privateKey?: string;
   /** Path that receives deliveries. Defaults to `/connect`. */
   readonly mountPath?: string;
-  /** How often undelivered messages are retried. Defaults to 30 seconds. */
-  readonly retryIntervalMs?: number;
 };
 
 export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
@@ -47,16 +45,17 @@ export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
         connections: options.connections,
         maxArtifactBytes: options.maxArtifactBytes,
         timeoutMs: options.timeoutMs,
+        retryIntervalMs: options.retryIntervalMs,
       });
 
       ctx.app.post(options.mountPath ?? "/connect", async (c) => started.fetch(c.req.raw));
-      timer = setInterval(() => void started.flush(), options.retryIntervalMs ?? 30_000);
+      timer = setInterval(() => void started.retry(), options.retryIntervalMs ?? 30_000);
       connect = started;
       void started.flush();
     },
     onEvent: async (event) => {
       if (event.type === "message.appended") {
-        await connect?.flush();
+        await connect?.retry();
       }
     },
     dispose: async () => {

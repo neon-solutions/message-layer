@@ -50,7 +50,7 @@ A peer needs to reach only `mountPath`. The `/v1` API trusts its `x-principal` h
 | `connections` | `ConnectConnection[]` | required | Channels to share. |
 | `privateKey` | `string` | `process.env.CONNECT_PRIVATE_KEY` | This instance's private key. |
 | `mountPath` | `string` | `"/connect"` | Route that receives deliveries. |
-| `retryIntervalMs` | `number` | `30000` | How often undelivered messages are retried. |
+| `retryIntervalMs` | `number` | `30000` | How often undelivered messages are retried. A connection that keeps failing is retried less often, down to once every ten intervals. |
 | `maxArtifactBytes` | `number` | `4194304` | Attachment bytes sent per message. |
 | `timeoutMs` | `number` | `15000` | Timeout for one delivery. |
 
@@ -66,6 +66,7 @@ const connect = await createConnect({ db, service, privateKey, connections: [con
 
 connect.fetch(request); // answer deliveries on your /connect route
 connect.flush();        // send what is pending; call it after a post and from a cron job
+connect.retry();        // the same, but waits longer after each failure; call it from a frequent timer
 connect.status();       // pending and rejected messages and the last error per connection
 connect.stop();         // on shutdown, before the database closes
 ```
