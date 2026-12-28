@@ -18,6 +18,9 @@ coverage
 # Fallow static analysis cache.
 .fallow/
 
+# Working files of a running oracle gap check.
+.oracle-gaps-*/
+
 # Local database / cache files.
 .pglite
 .data/

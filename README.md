@@ -535,7 +535,8 @@ auto-open a `command:invoke` permission request with structured context.
 `POST /v1/commands`. Each registration opens a `command:register` permission
 request that an admin resolves. Once approved the command becomes active:
 short-form invocations (`command: "deploy"`) are resolved to the owning
-actor; long-form (`command: "deploybot:deploy"`) is always unambiguous.
+actor; long-form (`command: "deploybot:deploy"`) names the owner by display name,
+in the same channel or org scope.
 Multiple owners may hold the same short name; invoking the short form when
 two registrations are active is a `ValidationError` — use the long form.
 Invocations of unregistered commands pass through with `commandId: null`

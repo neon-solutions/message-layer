@@ -128,7 +128,7 @@ Reads a single permission request including its resolved status and issued `gran
 
 ### `POST /v1/permission-requests/:requestId/resolve`
 
-Approves or denies an open request. Requires `grant:create`. Resolving an already resolved request returns `400 VALIDATION`.
+Approves or denies an open request. Requires `grant:create`. Resolving an already resolved request returns `400 VALIDATION`. So does approving a `command:register` request whose command was deleted; deny it to close the request.
 
 **Request body**
 
@@ -199,7 +199,7 @@ Lists active slash commands visible to the principal's org.
 
 ### `DELETE /v1/commands/:commandId`
 
-Disables a registered command so it no longer resolves or appears in `GET /v1/commands`. Allowed for the owning actor, an admin with `grant:create`, or a principal with `channel:admin` for channel-scoped commands.
+Disables a registered command so it no longer resolves or appears in `GET /v1/commands`. A registration deleted while it waits for approval can only be denied afterwards. Allowed for the owning actor, an admin with `grant:create`, or a principal with `channel:admin` for channel-scoped commands.
 
 **Response `200`**
 

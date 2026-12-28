@@ -361,7 +361,8 @@ See [authorization.md](./authorization.md) for semantics.
 - `POST /v1/permission-requests` — `{ action, resourceType, resourceId }` → `{ requestId }`
 - `GET /v1/permission-requests?actorId` → `{ requests: [...] }` (non-admins only see their own requests; filtering for another actor requires `grant:create`)
 - `GET /v1/permission-requests/:requestId` → `{ request: { status, action, resourceType, resourceId, context, createdAt, resolvedAt, grantId, ... } }` (only the requester or an actor with `grant:create` may read)
-- `POST /v1/permission-requests/:requestId/resolve` — `{ approve, notes? }` → `{ ok: true }`
+- `POST /v1/permission-requests/:requestId/resolve` — `{ approve, notes? }` → `{ ok: true }`. Approving a
+  `command:register` request whose command was deleted returns `400 VALIDATION`; deny it to close the request.
 
 ## Command Registry
 
@@ -374,8 +375,10 @@ resolve to the owning actor.
 - Short form: `command: "deploy"` — resolved to the single active registration for that name in the
   current channel/org scope. If two owners hold the same short name the invocation is rejected with
   `VALIDATION`; callers must use the long form.
-- Long form: `command: "deploybot:deploy"` — always unambiguous; owner is looked up by
-  `display_name` in the same org.
+- Long form: `command: "deploybot:deploy"` — the owner is looked up by
+  `display_name`, in the same channel/org scope as the short form. The last colon ends
+  the owner's name. If several owners share the name, a channel-scoped command goes before an
+  org-scoped one, then the oldest registration.
 - Unregistered commands pass through with `commandId: null` (backward compatible).
 
 ### `POST /v1/commands`
@@ -428,7 +431,8 @@ List active commands visible to the caller's org.
 ### `DELETE /v1/commands/:commandId`
 
 Disable a command. The command's status is set to `disabled` and it no longer appears in `GET
-/v1/commands`. Only the command owner or an admin (`grant:create` capability) may delete.
+/v1/commands`. A registration deleted while it waits for approval can only be denied afterwards. Only
+the command owner or an admin (`grant:create` capability) may delete.
 
 **Response** `200` — `{ "ok": true }`
 

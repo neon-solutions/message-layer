@@ -72,7 +72,7 @@ Part payloads are stored as structured JSON objects. Core inspects `mention` par
 Apps and agents register named slash commands with `POST /v1/commands`. Registration opens a `command:register` permission request for an admin to approve. Once active:
 
 - **Short form** (`command: "deploy"`) resolves to the single active registration for that name in the channel or org scope. If two owners hold the same active short name, the append fails with `400 VALIDATION`.
-- **Long form** (`command: "deploybot:deploy"`) targets the owner by `displayName` inside the org and is always unambiguous.
+- **Long form** (`command: "deploybot:deploy"`) targets the owner by `displayName` inside the org, in the same channel or org scope. If several owners share the name, a channel command goes before an org-wide one, then the oldest registration.
 - **Unregistered commands** still append when the caller has `command:invoke`, with `commandId: null` and `ownerActorId: null` on the emitted `command.invoked` event.
 
 ## Idempotency

@@ -95,28 +95,23 @@ const toJsonTexts = (values: readonly string[]): string =>
 
 type ActiveCommandRow = typeof ActiveCommandRowSchema.Type;
 
-/** The rows a command's name can mean, the ones of the channel before the ones of the org. */
 const commandCandidates = (
   named: readonly ActiveCommandRow[],
-  channelId: string,
   ownerName: string | null,
 ): readonly ActiveCommandRow[] => {
-  const ofChannel = named.filter((row) => row.channel_id === channelId);
-
   if (ownerName !== null) {
-    return [...ofChannel, ...named].filter((row) => row.display_name === ownerName).slice(0, 1);
+    // Several actors can share a display name; the first registration among them answers.
+    return named.filter((row) => row.display_name === ownerName).slice(0, 1);
   }
 
-  return ofChannel.length > 0 ? ofChannel : named.filter((row) => row.channel_id === null);
+  const ofChannel = named.filter((row) => row.channel_id !== null);
+
+  return ofChannel.length > 0 ? ofChannel : named;
 };
 
-const resolveCommand = (
-  named: readonly ActiveCommandRow[],
-  channelId: string,
-  requested: RequestedCommand,
-) => {
+const resolveCommand = (named: readonly ActiveCommandRow[], requested: RequestedCommand) => {
   const { commandName, ownerName } = requested;
-  const candidates = commandCandidates(named, channelId, ownerName);
+  const candidates = commandCandidates(named, ownerName);
 
   if (candidates.length > 1) {
     const names = candidates.map((row) => `${row.display_name}:${commandName}`).join(", ");
@@ -137,16 +132,20 @@ const resolveCommand = (
   });
 };
 
-/** Splits the long form `owner:name`. The text is trimmed already. */
+/**
+ * Splits the long form `owner:name`. The text is trimmed already. A command name has no colon and a
+ * display name can, so the last colon separates them. No command answers to a text that ends in a
+ * colon; it splits at the first one, so `bot:` lacks a name and `ci:bot:` is unregistered.
+ */
 export const splitCommand = (
   command: string,
 ): { readonly ownerName: string | null; readonly commandName: string } => {
-  const colonIdx = command.indexOf(":");
+  const separator = command.endsWith(":") ? command.indexOf(":") : command.lastIndexOf(":");
 
-  return colonIdx > 0
+  return separator > 0
     ? {
-        ownerName: command.slice(0, colonIdx).trim(),
-        commandName: command.slice(colonIdx + 1).trim(),
+        ownerName: command.slice(0, separator).trim(),
+        commandName: command.slice(separator + 1).trim(),
       }
     : { ownerName: null, commandName: command };
 };
@@ -299,8 +298,14 @@ export const resolveCommands = (
          FROM registered_commands c
          JOIN actors a ON a.id=c.owner_actor_id
         WHERE c.org_id=? AND c.status='active'
-          AND c.name IN (SELECT jsonb_array_elements_text(?::jsonb))`,
-      [principal.orgId, toJsonTexts(commands.map(({ commandName }) => commandName))],
+          AND (c.channel_id=? OR c.channel_id IS NULL)
+          AND c.name IN (SELECT jsonb_array_elements_text(?::jsonb))
+        ORDER BY CASE WHEN c.channel_id IS NULL THEN 1 ELSE 0 END, c.created_at, c.id`,
+      [
+        principal.orgId,
+        channelId,
+        toJsonTexts(commands.map(({ commandName }) => commandName)),
+      ],
       ActiveCommandRowSchema,
     );
 
@@ -308,8 +313,7 @@ export const resolveCommands = (
 
     return yield* Effect.forEach(
       commands,
-      (requested) =>
-        resolveCommand(byName.get(requested.commandName) ?? [], channelId, requested),
+      (requested) => resolveCommand(byName.get(requested.commandName) ?? [], requested),
       { concurrency: 1 },
     );
   });

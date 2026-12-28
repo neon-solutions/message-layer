@@ -433,7 +433,10 @@ describe("cross-stream message query & unread summary oracles", () => {
       const m2 = await service.appendMessage(pAdmin, {
         streamId: ch1,
         streamType: "channel",
-        parts: [{ type: "command", payload: { command: "\tship\n", args: {} } }],
+        parts: ["\tship\n", "ci:bot:ship", ":bot : ship", "ci:bot:"].map((command) => ({
+          type: "command" as const,
+          payload: { command, args: {} },
+        })),
         idempotencyKey: "k2",
       });
 
@@ -448,7 +451,9 @@ describe("cross-stream message query & unread summary oracles", () => {
       const beforeRows = await db.query(
         "SELECT org_id, message_id, stream_id, part_index, target_kind, target_actor_id, command_id, command_name FROM message_targets ORDER BY message_id, part_index, target_kind",
       );
-      expect(beforeRows.rows).toHaveLength(4);
+      expect(beforeRows.rows.map((row) => String(row.command_name)).sort()).toEqual([
+        "bot:", "null", "null", "ship", "ship", "ship", "ship",
+      ]);
 
       await db.query("DELETE FROM message_targets");
       expect((await db.query("SELECT id FROM message_targets")).rows).toHaveLength(0);
