@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { bootstrapOrg, createServiceHarness, principalFor } from "../helpers/harness.js";
 import { PermissionError, ValidationError } from "../../src/types.js";
+import type { MessagePart } from "../../src/types.js";
 
 let harness: Awaited<ReturnType<typeof createServiceHarness>>;
 
@@ -246,6 +247,26 @@ describe("service.appendMessage", () => {
       "mentioned actor is not in principal org: missing",
     );
     await expect(mention(member.actorId, member.actorId)).resolves.toMatchObject({ streamSeq: 1 });
+  });
+
+  test("an unpaired surrogate names no actor and no command", async () => {
+    const { admin, channelId } = await bootstrapChannel("public");
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const send = (part: MessagePart) =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [part],
+        idempotencyKey: `surrogate-${part.type}`,
+      });
+
+    await expect(send({ type: "mention", payload: { actorId: "\ud800" } })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    await expect(send({ type: "command", payload: { command: "\ud800" } })).resolves.toMatchObject({
+      streamSeq: 1,
+    });
   });
 
   test("requires command:invoke for command parts", async () => {

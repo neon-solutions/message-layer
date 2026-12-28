@@ -89,6 +89,10 @@ export const buildCommandInvokeRequestContext = (
   })),
 });
 
+/** A `?::jsonb` array of texts. Unlike a text parameter, jsonb refuses an unpaired surrogate. */
+const toJsonTexts = (values: readonly string[]): string =>
+  JSON.stringify(values.map((value) => value.toWellFormed()));
+
 type ActiveCommandRow = typeof ActiveCommandRowSchema.Type;
 
 /** The rows a command's name can mean, the ones of the channel before the ones of the org. */
@@ -284,7 +288,7 @@ export const resolveCommands = (
          JOIN actors a ON a.id=c.owner_actor_id
         WHERE c.org_id=? AND c.status='active'
           AND c.name IN (SELECT jsonb_array_elements_text(?::jsonb))`,
-      [principal.orgId, JSON.stringify(commands.map(({ commandName }) => commandName))],
+      [principal.orgId, toJsonTexts(commands.map(({ commandName }) => commandName))],
       ActiveCommandRowSchema,
     );
 
@@ -330,7 +334,7 @@ export const assertMentionable = ({
       [
         resolved.channelId,
         principal.orgId,
-        JSON.stringify(mentions.map(({ actorId }) => actorId)),
+        toJsonTexts(mentions.map(({ actorId }) => actorId)),
       ],
       MentionedActorRowSchema,
     );
