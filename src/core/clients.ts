@@ -3,12 +3,13 @@ import { RuntimeClockId } from "./clock-id.js";
 import type { RuntimeClockIdApi } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
 import type { DatabaseApi } from "./db.js";
-import type { DatabaseError, ResourceNotFoundError } from "./errors.js";
-import { PermissionDeniedError, ValidationFailedError } from "./errors.js";
+import type { DatabaseError, PermissionDeniedError, ResourceNotFoundError } from "./errors.js";
+import { ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import { GrantService } from "./grants.js";
 import type { GrantApi } from "./grants.js";
+import { spendGrantInTx } from "./grants-spend.js";
 import { PrivacyService, decodeStreamType } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
 import type { JsonObject, Principal, StreamType } from "./schemas.js";
@@ -89,32 +90,20 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
 
     const streamType = yield* decodeStreamType(input.sourceStreamType);
 
-    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
+    const { event, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         const promotedAt = yield* deps.clockId.nowIso;
 
         yield* deps.privacy.assertStreamReadable(principal, input.sourceStreamId, streamType, tx);
 
-        const canPromote = yield* deps.grants.hasGrant(
-          {
-            principal,
-            capability: "memory:promote",
-            resourceType: "org",
-            resourceId: principal.orgId,
-          },
-          tx,
-        );
+        const spent = yield* spendGrantInTx(deps.grants, tx, {
+          principal,
+          capability: "memory:promote",
+          resourceType: "org",
+          resourceId: principal.orgId,
+        });
 
-        if (!canPromote) {
-          return yield* PermissionDeniedError.make({
-            message: "missing memory:promote",
-            capability: "memory:promote",
-            resourceType: "org",
-            resourceId: principal.orgId,
-          });
-        }
-
-        return yield* deps.emitter.emit(tx, {
+        const promoted = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: input.sourceStreamId,
           eventType: "memory.promoted",
@@ -128,10 +117,12 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
             promotedAt,
           },
         });
+
+        return { event: promoted, events: [...spent, promoted] };
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
 
     return event;
   });

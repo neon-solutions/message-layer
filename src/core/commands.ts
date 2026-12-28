@@ -9,6 +9,7 @@ import { EventBusService, EventEmitterService } from "./events.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import { GrantService } from "./grants.js";
 import type { GrantApi } from "./grants.js";
+import { grantCreateOf, spendGrantInTx } from "./grants-spend.js";
 import { PrivacyService } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
 import { RegisteredCommandStatusSchema } from "./schemas.js";
@@ -220,11 +221,39 @@ const listCommandsOp = (deps: CommandDeps) =>
     }));
   });
 
+/** `grant:create` lets an admin delete any command, `channel:admin` one of that channel. */
+const spendAdminGrantInTx = (
+  deps: CommandDeps,
+  tx: SqlTransaction,
+  principal: Principal,
+  channelId: string | null,
+) => {
+  const orgAdmin = grantCreateOf(principal);
+
+  const spent =
+    channelId === null
+      ? spendGrantInTx(deps.grants, tx, orgAdmin)
+      : spendGrantInTx(deps.grants, tx, orgAdmin, {
+          principal,
+          capability: "channel:admin",
+          resourceType: "channel",
+          resourceId: channelId,
+        });
+
+  return spent.pipe(
+    Effect.catchTag("PermissionDeniedError", () =>
+      PermissionDeniedError.make({
+        message: "must be command owner or admin to delete a command",
+      }),
+    ),
+  );
+};
+
 const deleteCommandOp = (deps: CommandDeps) =>
   Effect.fn("commands.delete")(function* (principal: Principal, commandId: string) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         const row = yield* tx.queryRowOne(
           "SELECT id,org_id,channel_id,owner_actor_id,name FROM registered_commands WHERE id=?",
@@ -242,38 +271,13 @@ const deleteCommandOp = (deps: CommandDeps) =>
 
         const isOwner = row.owner_actor_id === principal.actorId;
 
-        const hasGrantAdmin = yield* deps.grants.hasGrant(
-          {
-            principal,
-            capability: "grant:create",
-            resourceType: "org",
-            resourceId: principal.orgId,
-          },
-          tx,
-        );
-
-        const hasChannelAdmin =
-          row.channel_id === null
-            ? false
-            : yield* deps.grants.hasGrant(
-                {
-                  principal,
-                  capability: "channel:admin",
-                  resourceType: "channel",
-                  resourceId: row.channel_id,
-                },
-                tx,
-              );
-
-        if (!isOwner && !hasGrantAdmin && !hasChannelAdmin) {
-          return yield* PermissionDeniedError.make({
-            message: "must be command owner or admin to delete a command",
-          });
-        }
+        const spent = isOwner
+          ? []
+          : yield* spendAdminGrantInTx(deps, tx, principal, row.channel_id);
 
         yield* tx.query("UPDATE registered_commands SET status='disabled' WHERE id=?", [commandId]);
 
-        return yield* deps.emitter.emit(tx, {
+        const deleted = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           eventType: "command.deleted",
           payload: {
@@ -285,10 +289,12 @@ const deleteCommandOp = (deps: CommandDeps) =>
             deletedByActorId: principal.actorId,
           },
         });
+
+        return [...spent, deleted];
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
   });
 
 export type CommandApi = {

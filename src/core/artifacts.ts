@@ -16,6 +16,7 @@ import { EventBusService, EventEmitterService } from "./events.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import { GrantService } from "./grants.js";
 import type { GrantApi } from "./grants.js";
+import { spendGrantInTx } from "./grants-spend.js";
 import { PrivacyService, decodeStreamType } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
 import type { Principal, StreamType } from "./schemas.js";
@@ -88,30 +89,18 @@ const persistArtifactInTx = (
         tx,
       );
 
-      const first = yield* deps.grants.consumeGrantInTx(tx, {
+      const target = {
         principal: params.principal,
-        capability: "artifact:register",
         resourceType: params.streamType,
         resourceId: params.input.streamId,
-      });
+      };
 
-      const consume = first.consumed
-        ? first
-        : yield* deps.grants.consumeGrantInTx(tx, {
-            principal: params.principal,
-            capability: "message:append",
-            resourceType: params.streamType,
-            resourceId: params.input.streamId,
-          });
-
-      if (!consume.consumed) {
-        return yield* PermissionDeniedError.make({
-          message: "missing artifact:register",
-          capability: "artifact:register",
-          resourceType: params.streamType,
-          resourceId: params.input.streamId,
-        });
-      }
+      const spent = yield* spendGrantInTx(
+        deps.grants,
+        tx,
+        { ...target, capability: "artifact:register" },
+        { ...target, capability: "message:append" },
+      );
 
       yield* tx.query(
         `INSERT INTO artifacts(
@@ -151,7 +140,7 @@ const persistArtifactInTx = (
         },
       });
 
-      return { createdAt, events: [...consume.events, registered] };
+      return { createdAt, events: [...spent, registered] };
     }),
   );
 
@@ -299,24 +288,15 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
           return [];
         }
 
-        const hasAdmin = yield* deps.grants.hasGrant(
-          {
-            principal,
-            capability: "artifact:admin",
-            resourceType: row.streamType,
-            resourceId: row.streamId,
-          },
-          tx,
-        );
-
-        if (row.createdByActorId !== principal.actorId && !hasAdmin) {
-          return yield* PermissionDeniedError.make({
-            message: "missing artifact:admin",
-            capability: "artifact:admin",
-            resourceType: row.streamType,
-            resourceId: row.streamId,
-          });
-        }
+        const spent =
+          row.createdByActorId === principal.actorId
+            ? []
+            : yield* spendGrantInTx(deps.grants, tx, {
+                principal,
+                capability: "artifact:admin",
+                resourceType: row.streamType,
+                resourceId: row.streamId,
+              });
 
         yield* tx.query(
           "UPDATE artifacts SET deleted=1, deleted_at=?, deleted_by_actor_id=? WHERE id=? AND org_id=?",
@@ -338,7 +318,7 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
           },
         });
 
-        return [deleted];
+        return [...spent, deleted];
       }),
     );
 

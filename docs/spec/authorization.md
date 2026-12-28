@@ -33,9 +33,14 @@ resource type in general).
 
 ### Grant consumption
 
-Every capability-backed mutation (append a message, create a channel, upload
-an artifact, redact someone else's message) consumes **exactly one use** of
-a matching grant inside the same SQL transaction as the action's own write.
+Every capability-backed mutation (append a message, create or delete a channel,
+upload an artifact, redact someone else's message, create or revoke a grant,
+resolve a permission request) consumes **exactly one use** of a matching grant
+inside the same SQL transaction as the action's own write. An append that
+invokes a command needs two capabilities and consumes one use of each. A write
+that fails, and one an actor may do without a grant (on its own message,
+artifact, command or channel, or to remove itself from a channel), consumes
+nothing.
 Writes to one org commit one at a time, so two concurrent consumers of a
 `maxUses: 1` grant can never both succeed: the second sees a spent grant and
 the action rolls back with `PERMISSION_DENIED`, or opens a permission request
@@ -48,7 +53,9 @@ model admin sessions and service accounts, which aren't rate-limited.
 
 When a grant reaches its `maxUses`, core immediately emits a
 `grant.revoked` event with `autoRevoked: true` so plugins (notifications,
-audit UIs) can show the exhaustion alongside the triggering action.
+audit UIs) can show the exhaustion alongside the triggering action. A grant
+whose last use pays for its own revocation gets that revocation's event
+instead, with the caller's reason and without `autoRevoked`.
 
 ### Capability naming
 
@@ -166,6 +173,7 @@ approval UX pattern:
 
 A fully consumed `maxUses` grant auto-deactivates (see
 [Grant consumption](#grant-consumption)) and emits a `grant.revoked`
-event with `autoRevoked: true`. An expired grant is filtered out of
-`hasGrant` / `consumeGrant` reads without any state change — the column
-stays as-is so audit trails keep showing the original expiry.
+event with `autoRevoked: true`, unless its last use revoked the grant itself.
+An expired grant is filtered out of `hasGrant` / `consumeGrant` reads without
+any state change — the column stays as-is so audit trails keep showing the
+original expiry.

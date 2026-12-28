@@ -10,7 +10,6 @@ import type {
 } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import {
-  consumeGrantInTxOp,
   createGrantOp,
   hasGrantOp,
   insertGrantInTxOp,
@@ -25,6 +24,7 @@ import type {
   GrantLookupInput,
   InsertGrantTxInput,
 } from "./grants-ops.js";
+import { consumeGrantInTxOp } from "./grants-spend.js";
 import { PrivacyService } from "./privacy.js";
 import type { Principal } from "./schemas.js";
 import type { DomainEvent, EffectiveGrantRecord } from "./types.js";
