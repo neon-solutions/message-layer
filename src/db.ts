@@ -62,7 +62,7 @@ export type DbClient = {
 
 export type AcquiredTxClient = {
   readonly client: DbClient;
-  /** `discard` closes the connection, because its transaction may still be open. */
+  /** With `discard`, closes the connection: its transaction may still be open. */
   readonly release: (discard?: boolean) => Promise<void>;
 };
 
@@ -249,8 +249,15 @@ export type PostgresPoolDatabaseOptions = {
 };
 
 /**
- * Runs on a pool that you made. Add an `error` listener to it: `pg` ends the process when an idle
- * connection is lost and nobody listens.
+ * Runs on a pool that you made. Without an `error` listener on it, `pg` ends the process when an
+ * idle connection is lost:
+ *
+ * ```ts
+ * pool.on("error", (error) => console.error(error.message)); // the pool opens a new connection
+ * ```
+ *
+ * A connection that is lost while it is checked out raises no error event, for other users of
+ * the pool too. Its next query fails.
  */
 export const createPostgresDatabaseFromPool = async (
   pool: Pool,
