@@ -259,7 +259,10 @@ const handlePromoteMemory = async (
 
     const updated = await loadMemoryById(ctx.db, principal.orgId, memoryId);
 
-    return c.json({ unit: updated ?? unit });
+    // One of its messages may have been redacted meanwhile.
+    return updated === null
+      ? c.json({ error: "not found", code: "NOT_FOUND" }, 404)
+      : c.json({ unit: updated });
   });
 };
 

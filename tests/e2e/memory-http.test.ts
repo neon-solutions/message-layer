@@ -161,7 +161,7 @@ test("a memory of a private thread is for its readers until it is promoted", asy
   expect((await ask("/search?q=lynx", member)).body.hits).toHaveLength(1);
 });
 
-test("a memory that is deleted right after it was promoted is still the answer", async () => {
+test("a memory that goes while it is promoted is not found", async () => {
   const setup = await start();
   const { admin, ask, db, publicId, say, server } = setup;
   await say(publicId, "the lynx sleeps");
@@ -169,7 +169,7 @@ test("a memory that is deleted right after it was promoted is still the answer",
   server.bus.subscribe(async (event) => {
     if (event.type === "memory.promoted") await db.query("DELETE FROM memory_units WHERE id = ?", [id]);
   });
-  expect(await ask(`/${id}/promote`, admin, { method: "POST" })).toMatchObject({ status: 200, body: { unit: { id } } });
+  expect(await ask(`/${id}/promote`, admin, { method: "POST" })).toMatchObject({ status: 404 });
 });
 
 test("two messages with the same text back one memory, which goes with the last of them", async () => {
@@ -185,6 +185,36 @@ test("two messages with the same text back one memory, which goes with the last 
   await expect.poll(sources).toEqual([[second]]);
   await server.service.redactMessage(admin, second);
   await expect.poll(sources).toEqual([]);
+});
+
+test("a promoted memory takes no message that comes later, which gets a memory of its own", async () => {
+  const setup = await start();
+  const { admin, ask, member, privateId, say, server } = setup;
+  const first = await say(privateId, "the lynx sleeps");
+  const id = await idOfOnly(setup, privateId);
+  await ask(`/${id}/promote`, admin, { method: "POST" });
+  const second = await say(privateId, "the lynx sleeps");
+
+  const sources = async (path: string, as: Principal) =>
+    (await ask(path, as)).body.units?.map((unit) => unit.sourceMessageIds);
+  await expect.poll(async () => sources(`?streamId=${privateId}`, admin)).toEqual([[first], [second]]);
+  expect(await sources("?promoted=true", member)).toEqual([[first]]);
+  expect((await ask("/search?q=lynx", member)).body.hits).toMatchObject([{ unit: { sourceMessageIds: [first] } }]);
+
+  await server.service.redactMessage(admin, first);
+  await expect.poll(async () => sources(`?streamId=${privateId}`, admin)).toEqual([[second]]);
+  expect(await sources("?promoted=true", member)).toEqual([]);
+});
+
+test("texts that differ in case are two memories, so a redacted one is gone", async () => {
+  const setup = await start();
+  const { admin, ask, privateId, say, server } = setup;
+  const first = await say(privateId, "Reference AbCxyz");
+  await say(privateId, "reference abcxyz");
+  const texts = async () => (await ask(`?streamId=${privateId}`, admin)).body.units?.map((unit) => unit.canonicalText);
+  await expect.poll(texts).toEqual(["Reference AbCxyz", "reference abcxyz"]);
+  await server.service.redactMessage(admin, first);
+  await expect.poll(texts).toEqual(["reference abcxyz"]);
 });
 
 test("a database failure is reported without its details", async () => {

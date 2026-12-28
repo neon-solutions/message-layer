@@ -12,7 +12,7 @@ The `memory` plugin turns messages into **memory units**: short texts that are f
 
 Source `streamId`, `streamType` and `visibility` are snapshotted on insert so derived knowledge respects the same privacy boundary as its source stream. Reads delegate to core's `assertCanReadStream`.
 
-Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotion` (requiring `memory:promote`), which writes `memory.promoted` into the per-org audit log before the plugin flips `promoted: true`.
+Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotion` (requiring `memory:promote`), which writes `memory.promoted` into the per-org audit log before the plugin flips `promoted: true`. A promoted unit takes no more messages: when someone writes the same text again, that is a unit of its own, for readers of the stream.
 
 ### Engines
 
@@ -59,7 +59,7 @@ type MemoryEngine = {
 };
 ```
 
-`derive` gets messages of one channel or thread, in order. A memory without a source from that batch is refused, since nothing would remove it after a redaction.
+`derive` gets messages of one channel or thread, in order. A memory without a source from that batch is refused, since nothing would remove it after a redaction. What `derive` throws is logged, so keep the text of messages out of the error.
 
 ### Routes added
 

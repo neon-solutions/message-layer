@@ -135,15 +135,8 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgot
       "DELETE FROM memory_messages q WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = q.message_id)",
     );
 
-    const orphans = await tx.query(
-      `DELETE FROM memory_units u
-        WHERE NOT EXISTS (SELECT 1 FROM memory_source_messages s JOIN messages m ON m.id = s.message_id
-                           WHERE s.memory_id = u.id)
-       RETURNING u.id`,
-    );
-
     const known = await tx.query("SELECT id FROM memory_engine WHERE id = ?", [engineId]);
-    const deleted = idsOf(orphans.rows, "memory_units");
+    const deleted: string[] = [];
 
     if (known.rows.length === 0) {
       // People chose the promoted ones, so those stay.
@@ -154,9 +147,25 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgot
         `UPDATE memory_messages q SET waiting = (m.redacted = 0), claim_id = NULL, claimed_until = NULL
            FROM messages m WHERE m.id = q.message_id`,
       );
+      // Before 0.5.3 a promoted memory went on to take messages, also ones that differ in case.
+      await tx.query(
+        `DELETE FROM memory_source_messages s
+          WHERE s.derivation_id IS NULL
+            AND s.created_at > (SELECT MIN(f.created_at) FROM memory_source_messages f
+                                 WHERE f.memory_id = s.memory_id)`,
+      );
       await tx.query("DELETE FROM memory_engine");
       await tx.query("INSERT INTO memory_engine(id) VALUES (?)", [engineId]);
     }
+
+    const orphans = await tx.query(
+      `DELETE FROM memory_units u
+        WHERE NOT EXISTS (SELECT 1 FROM memory_source_messages s JOIN messages m ON m.id = s.message_id
+                           WHERE s.memory_id = u.id)
+       RETURNING u.id`,
+    );
+
+    deleted.push(...idsOf(orphans.rows, "memory_units"));
 
     const stale = await tx.query(
       `SELECT s.message_id AS id
@@ -347,11 +356,10 @@ const loadStreamOfUnchanged = async (
   return decodeFirstSqlRow(StreamRowSchema, rows, "channels");
 };
 
-const toRows = (batch: Batch, orgId: string, memories: readonly DerivedMemory[]) => {
+const withMessages = (batch: Batch, orgId: string, memories: readonly DerivedMemory[]) => {
   const messages = new Map(batch.messages.map((message) => [message.id, message]));
-  const versions = new Map(batch.read.map((message) => [message.id, message.changed_seq]));
 
-  const derived = memories.map((memory) => {
+  return memories.map((memory) => {
     const text = memory.text.replaceAll("\0", " ").toWellFormed().trim();
     const sourceIds = [...new Set(memory.sourceMessageIds)];
     const from = sourceIds.flatMap((id) => messages.get(id) ?? []);
@@ -364,6 +372,37 @@ const toRows = (batch: Batch, orgId: string, memories: readonly DerivedMemory[])
 
     return { text, from, newest, hash: contentHash(orgId, batch.streamId, text), id: randomUUID() };
   });
+};
+
+type WithMessages = ReturnType<typeof withMessages>;
+
+const PromotedRowSchema = Schema.Struct({ text: Schema.String, message_id: Schema.String });
+
+/** After a change of the engine, the messages of a promoted memory make the same text again. */
+const withoutPromoted = async (
+  tx: DbClient,
+  orgId: string,
+  streamId: string,
+  derived: WithMessages,
+): Promise<WithMessages> => {
+  const { rows } = await tx.query(
+    `SELECT u.canonical_text AS text, s.message_id
+       FROM memory_units u JOIN memory_source_messages s ON s.memory_id = u.id
+      WHERE u.org_id = ? AND u.source_stream_id = ? AND u.promoted = 1
+        AND u.canonical_text IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))`,
+    [orgId, streamId, JSON.stringify(derived.map(({ text }) => text))],
+  );
+
+  const promoted = decodeSqlRows(PromotedRowSchema, rows, "memory_units");
+
+  return derived.filter(
+    ({ from, text }) =>
+      !from.every(({ id }) => promoted.some((row) => row.text === text && row.message_id === id)),
+  );
+};
+
+const toRows = (batch: Batch, derived: WithMessages) => {
+  const versions = new Map(batch.read.map((message) => [message.id, message.changed_seq]));
 
   const units = derived.map(({ hash, newest, text }) => ({
     id: randomUUID().replaceAll("-", ""),
@@ -403,7 +442,13 @@ export const storeMemories = async (
       return null;
     }
 
-    const { sources, units } = toRows(batch, stream.org_id, memories);
+    const derived = withMessages(batch, stream.org_id, memories);
+
+    const { sources, units } = toRows(
+      batch,
+      await withoutPromoted(tx, stream.org_id, batch.streamId, derived),
+    );
+
     const now = new Date().toISOString();
 
     const { rows } = await tx.query(
@@ -415,7 +460,7 @@ export const storeMemories = async (
          FROM jsonb_to_recordset(CAST(? AS JSONB)) AS r(
            id TEXT, content_hash TEXT, canonical_text TEXT, summary TEXT, keywords_json TEXT,
            created_by_actor_id TEXT, created_at TEXT)
-       ON CONFLICT (org_id, source_stream_id, content_hash) DO UPDATE SET updated_at = EXCLUDED.updated_at
+       ON CONFLICT (content_hash) WHERE promoted = 0 DO UPDATE SET updated_at = EXCLUDED.updated_at
        RETURNING u.id`,
       [stream.org_id, batch.streamId, stream.stream_type, stream.visibility, now, JSON.stringify(units)],
     );
@@ -426,8 +471,8 @@ export const storeMemories = async (
        SELECT u.id, u.org_id, r.message_id, r.actor_id, ?, r.changed_seq, r.derivation_id
          FROM jsonb_to_recordset(CAST(? AS JSONB)) AS r(
            content_hash TEXT, message_id TEXT, actor_id TEXT, changed_seq INTEGER, derivation_id TEXT)
-         JOIN memory_units u ON u.org_id = ? AND u.source_stream_id = ? AND u.content_hash = r.content_hash`,
-      [now, JSON.stringify(sources), stream.org_id, batch.streamId],
+         JOIN memory_units u ON u.content_hash = r.content_hash AND u.promoted = 0`,
+      [now, JSON.stringify(sources)],
     );
     await tx.query(
       `UPDATE memory_messages q

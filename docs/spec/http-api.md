@@ -552,7 +552,7 @@ The `memory` plugin ships in `src/plugins/memory.ts` and enables five
 routes when added to `config.plugins`. **Memory units** are short texts
 that an engine made from messages, each with the ids of those messages.
 Identical text in the same stream is a single unit with the messages of
-both. A unit is left out of every response once one of its messages was
+both, unless the unit is promoted already. A unit is left out of every response once one of its messages was
 edited, redacted or deleted, and comes back if the engine made the same text
 from other messages alone.
 

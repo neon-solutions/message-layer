@@ -102,13 +102,24 @@ export const mastraMemory = (options: MastraMemoryOptions): MemoryEngine => ({
       config: {},
       observedTimezone: "UTC",
     });
-    await observer.observe({
-      threadId,
-      resourceId,
-      messages: messages.map((message) => toMastraMessage(threadId, resourceId, message)),
-      force: true,
-      abortSignal: signal,
-    });
+
+    try {
+      await observer.observe({
+        threadId,
+        resourceId,
+        messages: messages.map((message) => toMastraMessage(threadId, resourceId, message)),
+        force: true,
+        abortSignal: signal,
+      });
+    } catch (error) {
+      // This one quotes the answer, so it can't be the cause either: the plugin logs what is thrown.
+      if (error instanceof Error && error.message.includes("degenerate output")) {
+        // oxlint-disable-next-line preserve-caught-error
+        throw new Error("the model of mastraMemory answered with the same text over and over, twice");
+      }
+
+      throw error;
+    }
 
     return memories;
   },

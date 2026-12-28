@@ -11,8 +11,8 @@ export type ChatServer = {
 const textOf = (content: string | { text?: string }[]): string =>
   typeof content === "string" ? content : content.map((part) => part.text ?? "").join("");
 
-/** An OpenAI-compatible `/v1/chat/completions` over real HTTP that streams what `answer` returns. */
-export async function startChatServer(answer: (prompt: string) => string): Promise<ChatServer> {
+/** An OpenAI-compatible `/v1/chat/completions` over real HTTP that streams what `answer` returns, or refuses the key. */
+export async function startChatServer(answer: (prompt: string) => string | null): Promise<ChatServer> {
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
@@ -22,6 +22,11 @@ export async function startChatServer(answer: (prompt: string) => string): Promi
     };
     const prompt = textOf(messages.at(-1)?.content ?? "");
     self.prompts.push(prompt);
+    const content = answer(prompt);
+    if (content === null) {
+      res.writeHead(401, { "content-type": "application/json" }).end(`{"error":{"message":"Incorrect API key"}}`);
+      return;
+    }
     const event = (delta: object, finish: string | null) =>
       `data: ${JSON.stringify({
         id: "answer",
@@ -32,7 +37,7 @@ export async function startChatServer(answer: (prompt: string) => string): Promi
       })}\n\n`;
     res
       .writeHead(200, { "content-type": "text/event-stream" })
-      .end(`${event({ role: "assistant", content: answer(prompt) }, null)}${event({}, "stop")}data: [DONE]\n\n`);
+      .end(`${event({ role: "assistant", content }, null)}${event({}, "stop")}data: [DONE]\n\n`);
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 

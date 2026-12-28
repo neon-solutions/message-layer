@@ -567,6 +567,30 @@ describe("another engine", () => {
     await second.server.service.redactMessage(second.principal, lynx);
     await expect.poll(second.memories).toEqual(["the ocelot sleeps"]);
   });
+
+  test("a promoted memory isn't made a second time, and gives up messages that came after it was promoted", async () => {
+    const db = await database();
+    const first = await start(db, {});
+    const lynx = await first.say("the lynx sleeps");
+    await expect.poll(first.memories).toHaveLength(1);
+    const [unit] = await first.client.listMemory(first.general);
+    await first.client.promoteMemory(unit?.id ?? "");
+    await expect.poll(async () => first.client.listPromotedMemory()).toHaveLength(1);
+    const later = await first.say("the lynx sleeps");
+    await expect.poll(first.memories).toHaveLength(2);
+    await first.close();
+    // As a version before 0.5.3 left it.
+    await db.query("UPDATE memory_source_messages SET memory_id = ?, derivation_id = NULL WHERE message_id = ?", [unit?.id ?? "", later]);
+
+    const second = await start(db, { engine: { ...sentenceMemory(), id: "sentences again" } }, first);
+    const units = async () =>
+      (await second.client.listMemory(second.general)).map(({ promoted, sourceMessageIds }) => [promoted, sourceMessageIds]);
+    await expect.poll(units).toHaveLength(2);
+    expect(await units()).toEqual(expect.arrayContaining([[true, [lynx]], [false, [later]]]));
+    expect((await second.client.listPromotedMemory()).map(({ sourceMessageIds }) => sourceMessageIds)).toEqual([[lynx]]);
+    await second.server.service.redactMessage(second.principal, later);
+    await expect.poll(units).toEqual([[true, [lynx]]]);
+  });
 });
 
 describe("an engine that fails", () => {
@@ -706,6 +730,34 @@ Date: Dec 28, 2026
     expect(chat.prompts).toHaveLength(1);
     expect(chat.prompts[0]).toMatch(/^User \(.*\): Ada: I like the lynx$/mu);
     expect(chat.prompts[0]).toMatch(/^Assistant.*: Bot: The ocelot sleeps$/mu);
+  });
+
+  test("doesn't log an answer that repeats itself", async () => {
+    const line = "* The lynx sleeps again and again until the morning comes back to the hills.\n";
+    const chat = await startChatServer(() => `<observations>\n${line.repeat(200)}</observations>`);
+    cleanups.push(chat.close);
+    const { logs, say } = await start(await database(), {
+      engine: mastraMemory({
+        model: { id: "custom/test-model", url: chat.baseUrl, apiKey: "test-key" },
+        batch: { maxMessages: 1 },
+      }),
+    });
+    await say("the lynx sleeps");
+    await expect.poll(() => logs, { timeout: 5000 }).toContainEqual(expect.stringContaining("with the same text over and over"));
+    expect(logs.filter((log) => log.includes("lynx"))).toEqual([]);
+  });
+
+  test("logs why the provider refused", async () => {
+    const chat = await startChatServer(() => null);
+    cleanups.push(chat.close);
+    const { logs, say } = await start(await database(), {
+      engine: mastraMemory({
+        model: { id: "custom/test-model", url: chat.baseUrl, apiKey: "wrong" },
+        batch: { maxMessages: 1 },
+      }),
+    });
+    await say("the lynx sleeps");
+    await expect.poll(() => logs, { timeout: 5000 }).toContainEqual(expect.stringContaining("Incorrect API key: HTTP 401"));
   });
 
   test("takes observations without a date, and none from a line before the first", async () => {

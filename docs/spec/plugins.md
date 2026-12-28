@@ -300,14 +300,16 @@ Turns the text of messages into **memory units** through a `MemoryEngine`:
 
 `memoryPlugin({ engine, index })` takes any `MemoryEngine`, and any `SearchIndexFactory` of the
 `search` plugin for `/v1/memory/search`. The same text twice in a stream is one unit, with the
-messages of both in `memory_source_messages`.
+messages of both in `memory_source_messages`. A promoted unit takes no more messages, since the
+whole org reads it: the same text later is a unit of its own.
 
 Messages wait in `memory_messages` until the engine's batch is full or old enough. A server claims
 a batch before it reads it, so several servers read each message once. Units are stored only if no
 message of the batch has changed meanwhile. A unit whose source was edited, redacted or deleted is
 left out of every response, then deleted, and the other messages of its batch wait to be read
-again. If the engine made the same text from other messages alone, the unit stays with those. At start the plugin makes up for what happened while it was off. The engine that
-started last is the one that reads: servers with another `engine.id` stop. A new `engine.id` deletes
+again. If the engine made the same text from other messages alone, the unit stays with those. At
+start the plugin makes up for what happened while it was off. The engine that started last is the
+one that reads: servers with another `engine.id` stop. A new `engine.id` deletes
 the units that aren't promoted and reads all messages again.
 
 Source `streamId`, `streamType`, and `visibility` are snapshotted at

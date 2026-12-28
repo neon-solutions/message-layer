@@ -121,13 +121,16 @@ test("two servers that read the same messages while they change make each memory
     );
 
     await expect.poll(async () => waiting(db), { timeout: 20_000 }).toBe(0);
-    const { rows } = await db.query("SELECT canonical_text FROM memory_units");
-    const texts = rows.flatMap((row) => String(row.canonical_text).split("|")).toSorted();
+    const texts = async (): Promise<string[]> =>
+      (await db.query("SELECT canonical_text FROM memory_units")).rows
+        .flatMap((row) => String(row.canonical_text).split("|"))
+        .toSorted();
     const expected = messages.flatMap((_, i) => {
       if (i % 10 !== 0) return [`lynx ${Math.floor(i / 20)}-${i % 20}`];
       return (i / 10) % 3 === 0 ? [] : [`edited ${i / 10}`];
     });
-    expect(texts).toEqual(expected.toSorted());
+    // Nothing waits either right before memory is told of the last change.
+    await expect.poll(texts, { timeout: 20_000 }).toEqual(expected.toSorted());
     // Batches with a changed message are read again, the others once.
     expect(read.length).toBeLessThan(messages.length * 2);
     expect(logs.filter((line) => line.includes("failed"))).toEqual([]);

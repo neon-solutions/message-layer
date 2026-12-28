@@ -63,7 +63,6 @@ export const MEMORY_SCHEMA = [
     promotion_summary TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (org_id, source_stream_id, content_hash),
     FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
   )`,
   `CREATE TABLE IF NOT EXISTS memory_source_messages (
@@ -82,7 +81,10 @@ export const MEMORY_SCHEMA = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_sources
      ON memory_source_messages(memory_id, message_id, derivation_id)`,
   `ALTER TABLE memory_units ADD COLUMN IF NOT EXISTS ${searchText},
-                            ADD COLUMN IF NOT EXISTS ${bodyHash}`,
+                            ADD COLUMN IF NOT EXISTS ${bodyHash},
+                            DROP CONSTRAINT IF EXISTS memory_units_org_id_source_stream_id_content_hash_key`,
+  // The whole org reads a promoted memory with its sources, so it takes no more of them.
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_units_text ON memory_units(content_hash) WHERE promoted = 0`,
   // The messages that memory knows of, which of them wait to be made into memories, and the
   // `changed_seq` of the others when they were read.
   `CREATE TABLE IF NOT EXISTS memory_messages (
@@ -209,7 +211,7 @@ export const extractKeywords = (canonical: string): string[] => {
 };
 
 export const contentHash = (orgId: string, streamId: string, canonical: string): string =>
-  createHash("sha256").update(`${orgId}|${streamId}|${canonical.toLowerCase()}`).digest("hex");
+  createHash("sha256").update(`${orgId}|${streamId}|${canonical}`).digest("hex");
 
 export const mapRow = (row: MemoryRow): MemoryUnit => ({
   id: row.id,

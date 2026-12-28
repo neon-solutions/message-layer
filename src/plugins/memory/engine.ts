@@ -30,6 +30,7 @@ export type MemoryEngine = {
     readonly maxChars: number;
     readonly idleMs: number;
   };
+  /** What it throws is logged and tried again, so keep the text of messages out of the error. */
   readonly derive: (
     messages: readonly MemoryMessage[],
     signal: AbortSignal,
