@@ -245,6 +245,7 @@ import { websocketPlugin }      from "message-layer/plugins/websocket";
 import { memoryPlugin }         from "message-layer/plugins/memory";
 import { searchPlugin }         from "message-layer/plugins/search";
 import { durableStreamsPlugin }  from "message-layer/plugins/durable-streams";
+import { connectPlugin }        from "message-layer/plugins/connect";
 
 await startServer({
   plugins: [
@@ -359,6 +360,27 @@ Delivers domain events as outbound HTTP POST requests to registered subscriber U
 - Adds `POST /v1/webhooks/subscriptions` — register a webhook
 - Adds `GET /v1/webhooks/subscriptions` — list subscriptions
 - Adds `PATCH /v1/webhooks/subscriptions/:id` — enable/disable
+
+#### `connect`
+Shares one channel with another message-layer instance. Each side keeps its own copy; messages, threads and attachments cross as signed HTTPS deliveries that are retried until the peer accepts or rejects them. Rejected messages are skipped and logged.
+
+```typescript
+import { connectPlugin, generateConnectKeyPair } from "message-layer/plugins/connect";
+
+connectPlugin({
+  // privateKey defaults to CONNECT_PRIVATE_KEY
+  connections: [
+    {
+      id: "acme-globex", // the same on both sides
+      channelId,
+      peer: { name: "globex", url: "https://chat.globex.example/connect", publicKey },
+    },
+  ],
+});
+```
+
+- Adds `POST /connect` — receives deliveries from configured peers
+- Options, serverless hosts and the protocol: [`docs/spec/connect.md`](docs/spec/connect.md)
 
 #### `memory`
 Derives reusable **memory units** from text parts of `message.appended` events. Units are normalized, chunked, deduplicated by content hash, and tagged with extracted keywords — never a 1:1 copy of message text. Source `streamId` / `streamType` / `visibility` are snapshotted at insert time so derived data cannot widen retroactively.

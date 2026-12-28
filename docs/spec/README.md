@@ -31,6 +31,7 @@ Non-goals:
 ### Extensions
 
 - [plugins.md](./plugins.md) — plugin system: built-in plugins, options, authoring guide
+- [connect.md](./connect.md) — share a channel with another message-layer instance
 - [telegram-bridge.md](./telegram-bridge.md) — Telegram bridge reference
 
 ### Client SDK

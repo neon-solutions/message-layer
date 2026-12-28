@@ -1,6 +1,6 @@
 {
   "name": "message-layer",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "license": "MIT",
   "type": "module",
   "description": "Headless messaging and coordination layer for humans, agents, and apps",
@@ -74,6 +74,10 @@
     "./plugins/webhooks": {
       "import": "./dist/plugins/webhooks.js",
       "types": "./dist/plugins/webhooks.d.ts"
+    },
+    "./plugins/connect": {
+      "import": "./dist/plugins/connect.js",
+      "types": "./dist/plugins/connect.d.ts"
     },
     "./plugins/websocket": {
       "import": "./dist/plugins/websocket.js",
