@@ -60,6 +60,10 @@ export const sample = (questions: readonly Question[], count: number): Question[
 };
 
 export const loadQuestions = async (path: string, count: number): Promise<Question[]> => {
+  if (!Number.isSafeInteger(count) || count < 1) {
+    throw new Error("--questions must be a whole number above 0");
+  }
+
   const exists = await stat(path).then(
     () => true,
     () => false,

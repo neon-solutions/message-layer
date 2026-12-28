@@ -4,8 +4,8 @@ import type { PluginLogger } from "../../plugins.js";
 import { createRetry } from "../retry.js";
 import { decodeSqlRows } from "../sql-decode.js";
 import type { Embedder } from "./embeddings.js";
-import type { RankedDocument, SearchIndex, SearchRequest } from "./search-index.js";
-import { embedPending, embedTexts, setUpVectors } from "./vectors.js";
+import type { RankedDocument, RankedDocuments, SearchIndex, SearchRequest } from "./search-index.js";
+import { SAME_VECTORS, embedPending, embedTexts, setUpVectors, vectorsFrom } from "./vectors.js";
 
 type IndexDefinition = { readonly name: string; readonly definition: string };
 
@@ -106,7 +106,7 @@ type Statement = { readonly sql: string; readonly params: readonly SqlValue[] };
 const buildSearch = (
   dialect: SearchDialect,
   { query, where, limit }: SearchRequest,
-  queryVector: readonly number[] | null,
+  meaning: { readonly vector: readonly number[]; readonly from: string } | null,
 ): Statement => {
   const lists = [
     { name: "keyword", sql: dialect.keyword.matches.replace("$where", () => where.sql), params: [query, ...where.params] },
@@ -119,12 +119,13 @@ const buildSearch = (
     },
   ];
 
-  if (queryVector !== null) {
+  if (meaning !== null) {
     lists.push({
       name: "meaning",
       sql: `SELECT d.id, d.embedding <=> CAST(? AS vector) AS score FROM search_documents d
-             WHERE d.embedding IS NOT NULL AND ${where.sql} ORDER BY score LIMIT ${CANDIDATES}`,
-      params: [JSON.stringify(queryVector), ...where.params],
+             WHERE d.embedding IS NOT NULL AND ${SAME_VECTORS} AND ${where.sql}
+             ORDER BY score LIMIT ${CANDIDATES}`,
+      params: [JSON.stringify(meaning.vector), meaning.from, ...where.params],
     });
   }
 
@@ -175,6 +176,36 @@ const embedQuery = async (
   }
 };
 
+type Searched = {
+  readonly db: SqlDatabase;
+  readonly dialect: SearchDialect;
+  readonly embedder: Embedder | undefined;
+  readonly logger: PluginLogger;
+};
+
+const searchWith = async (
+  request: SearchRequest,
+  { db, dialect, embedder, logger }: Searched,
+): Promise<RankedDocuments> => {
+  const vector = await embedQuery(embedder, request.query, logger);
+
+  if (embedder === undefined || vector === null) {
+    const search = buildSearch(dialect, request, null);
+
+    return { documents: await runSearch(db, search), degraded: embedder !== undefined };
+  }
+
+  const search = buildSearch(dialect, request, { vector, from: vectorsFrom(embedder) });
+
+  const documents = await db.tx(async (tx) => {
+    await tx.query(`SET LOCAL ${dialect.vector.setting}`);
+
+    return runSearch(tx, search);
+  });
+
+  return { documents, degraded: false };
+};
+
 export const createSqlSearchIndex = async (
   { db, logger }: { readonly db: SqlDatabase; readonly logger: PluginLogger },
   dialect: SearchDialect,
@@ -218,10 +249,6 @@ export const createSqlSearchIndex = async (
     if (embedding.status === "rejected") {
       throw embedding.reason;
     }
-
-    if (changed) {
-      await catchUp();
-    }
   };
 
   const run = async (): Promise<void> => {
@@ -236,40 +263,32 @@ export const createSqlSearchIndex = async (
       logger(`[search] indexing failed, trying again in ${retry.later(start)} s: ${String(error)}`);
     } finally {
       running = undefined;
+
+      if (changed) {
+        start();
+      }
     }
   };
 
   const start = (): void => {
     changed = true;
 
-    if (!retry.waiting()) {
+    if (!retry.waiting() && !stopped.signal.aborted) {
       running ??= run();
     }
   };
 
-  return {
-    async search(request) {
-      const queryVector = await embedQuery(embedder, request.query, logger);
-      const search = buildSearch(dialect, request, queryVector);
-
-      if (queryVector === null) {
-        return { documents: await runSearch(db, search), degraded: embedder !== undefined };
-      }
-
-      const documents = await db.tx(async (tx) => {
-        await tx.query(`SET LOCAL ${dialect.vector.setting}`);
-
-        return runSearch(tx, search);
-      });
-
-      return { documents, degraded: false };
-    },
+  const index: SearchIndex = {
+    search: async (request) => searchWith(request, { db, dialect, embedder, logger }),
     documentsChanged() {
       changes += 1;
       start();
     },
     async settled() {
-      await running;
+      if (running !== undefined) {
+        await running;
+        await index.settled();
+      }
     },
     async dispose() {
       stopped.abort();
@@ -277,4 +296,6 @@ export const createSqlSearchIndex = async (
       retry.stop();
     },
   };
+
+  return index;
 };

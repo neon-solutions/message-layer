@@ -26,6 +26,16 @@ type Vector = readonly number[] | null;
 const PENDING =
   "entity_type IN ('message','memory') AND embedded_hash IS DISTINCT FROM body_hash";
 
+/** What the stored vectors are from, as in `search_index_state`. */
+export const vectorsFrom = (embedder: Embedder): string => `${embedder.id} (${embedder.dimensions})`;
+
+/**
+ * Whether the parameter, a `vectorsFrom`, is still what the stored vectors are from. While servers
+ * are replaced, one with the embedder from before may run next to one with a new embedder.
+ */
+export const SAME_VECTORS =
+  "EXISTS (SELECT 1 FROM search_index_state WHERE key = 'embedder' AND value = ?)";
+
 export const setUpVectors = async (
   db: SqlDatabase,
   extension: string,
@@ -33,26 +43,28 @@ export const setUpVectors = async (
 ): Promise<void> => {
   await db.query(`CREATE EXTENSION IF NOT EXISTS ${extension} CASCADE`);
 
-  const { rows } = await db.query("SELECT value FROM search_index_state WHERE key = 'embedder'");
-  const previous = decodeFirstSqlRow(StateRowSchema, rows, "search_index_state");
+  await db.tx(async (tx) => {
+    const { rows } = await tx.query("SELECT value FROM search_index_state WHERE key = 'embedder'");
+    const previous = decodeFirstSqlRow(StateRowSchema, rows, "search_index_state");
 
-  // The vectors of another model can't be compared with this one's.
-  if (previous?.value !== embedder.id) {
-    await db.query(
-      `ALTER TABLE search_documents DROP COLUMN IF EXISTS embedding,
-                                    DROP COLUMN IF EXISTS embedded_hash`,
+    // The vectors of another model can't be compared with this one's.
+    if (previous?.value !== vectorsFrom(embedder)) {
+      await tx.query(
+        `ALTER TABLE search_documents DROP COLUMN IF EXISTS embedding,
+                                      DROP COLUMN IF EXISTS embedded_hash`,
+      );
+    }
+
+    await tx.query(
+      `ALTER TABLE search_documents ADD COLUMN IF NOT EXISTS embedding vector(${embedder.dimensions}),
+                                    ADD COLUMN IF NOT EXISTS embedded_hash TEXT`,
     );
-  }
-
-  await db.query(
-    `ALTER TABLE search_documents ADD COLUMN IF NOT EXISTS embedding vector(${embedder.dimensions}),
-                                  ADD COLUMN IF NOT EXISTS embedded_hash TEXT`,
-  );
-  await db.query(
-    `INSERT INTO search_index_state(key, value) VALUES ('embedder', ?)
-     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-    [embedder.id],
-  );
+    await tx.query(
+      `INSERT INTO search_index_state(key, value) VALUES ('embedder', ?)
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+      [vectorsFrom(embedder)],
+    );
+  });
   await db.query(
     `CREATE INDEX IF NOT EXISTS idx_search_documents_pending ON search_documents(id) WHERE ${PENDING}`,
   );
@@ -90,6 +102,7 @@ export const embedTexts = async (
 
 const storeVectors = async (
   db: SqlDatabase,
+  embedder: Embedder,
   documents: readonly PendingRow[],
   vectors: readonly Vector[],
 ): Promise<void> => {
@@ -103,8 +116,8 @@ const storeVectors = async (
     `UPDATE search_documents d
         SET embedding = CAST(NULLIF(v.embedding, 'null') AS vector), embedded_hash = v.body_hash
        FROM jsonb_to_recordset(CAST(? AS JSONB)) AS v(id TEXT, body_hash TEXT, embedding TEXT)
-      WHERE d.id = v.id AND d.body_hash = v.body_hash`,
-    [JSON.stringify(rows)],
+      WHERE d.id = v.id AND d.body_hash = v.body_hash AND ${SAME_VECTORS}`,
+    [JSON.stringify(rows), vectorsFrom(embedder)],
   );
 };
 
@@ -149,8 +162,8 @@ export const embedPending = async (
   const embedNext = async (): Promise<void> => {
     const { rows } = await db.query(
       `SELECT d.id, d.body, d.body_hash FROM search_documents d
-        WHERE ${PENDING} AND ${current} ORDER BY d.id LIMIT ?`,
-      [embedder.batchSize * CONCURRENT_BATCHES],
+        WHERE ${PENDING} AND ${current} AND ${SAME_VECTORS} ORDER BY d.id LIMIT ?`,
+      [vectorsFrom(embedder), embedder.batchSize * CONCURRENT_BATCHES],
     );
 
     signal.throwIfAborted();
@@ -163,7 +176,7 @@ export const embedPending = async (
     );
 
     const stored = await Promise.allSettled(
-      batches.map(async (batch) => storeVectors(db, batch, await embed(batch))),
+      batches.map(async (batch) => storeVectors(db, embedder, batch, await embed(batch))),
     );
 
     const failure = stored.find((result) => result.status === "rejected");

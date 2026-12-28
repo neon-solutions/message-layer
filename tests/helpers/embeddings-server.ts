@@ -17,7 +17,7 @@ const embed = (text: string): number[] => {
 
 export type EmbeddingsServer = {
   baseUrl: string;
-  requests: { model: string; input: string[]; authorization: string | undefined }[];
+  requests: { model: string; input: string[]; dimensions?: number; authorization: string | undefined }[];
   /** Answers instead of the server, for a request that it returns a response for. */
   intercept: (input: string[]) => { status: number; body: string } | undefined;
   close: () => Promise<void>;
@@ -28,8 +28,12 @@ export async function startEmbeddingsServer(): Promise<EmbeddingsServer> {
   const server = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    const { input, model } = JSON.parse(Buffer.concat(chunks).toString()) as { input: string[]; model: string };
-    self.requests.push({ model, input, authorization: req.headers.authorization });
+    const { dimensions, input, model } = JSON.parse(Buffer.concat(chunks).toString()) as {
+      input: string[];
+      model: string;
+      dimensions?: number;
+    };
+    self.requests.push({ model, input, dimensions, authorization: req.headers.authorization });
     const { status, body } = self.intercept(input) ?? {
       status: req.url === "/v1/embeddings" ? 200 : 404,
       // Providers don't promise an order, only an index.

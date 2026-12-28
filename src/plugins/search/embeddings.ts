@@ -34,6 +34,8 @@ export type OpenAiEmbedderOptions = {
   readonly apiKey: string;
   readonly model: string;
   readonly dimensions: number;
+  /** Asks the provider for vectors of that length, for models that can shorten theirs. */
+  readonly requestDimensions?: boolean;
   /** Put before queries only. Some models, such as Qwen3, find more with one. */
   readonly queryPrefix?: string;
   readonly batchSize?: number;
@@ -99,6 +101,7 @@ export const openAiEmbedder = (options: OpenAiEmbedderOptions): Embedder => {
           // The cut can split an emoji.
           input: texts.map((text) => `${prefix}${text}`.slice(0, maxInputChars).toWellFormed()),
           encoding_format: "float",
+          dimensions: options.requestDimensions === true ? options.dimensions : undefined,
         }),
         signal,
       });

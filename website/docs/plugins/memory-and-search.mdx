@@ -63,7 +63,7 @@ await startServer({
 });
 ```
 
-The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. That includes private channels, and the text of each search query. A new message is found by keyword at once and by meaning after it is embedded. Changing the model or its dimensions embeds everything again.
+The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. That includes private channels, and the text of each search query. A new message is found by keyword at once and by meaning after it is embedded. Changing the model or its dimensions embeds everything again. While servers are replaced, those with the model from before search by keyword.
 
 While the provider fails or takes over 3 seconds, `GET /v1/search` returns the keyword results with `"degraded": true`. Texts that the provider refuses are logged and stay findable by keyword.
 
@@ -82,7 +82,7 @@ await startServer({ db, config: { /* ... */ plugins: [searchPlugin({ index: post
 
 ### Bring your own
 
-`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint. For another provider, implement `Embedder`:
+`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint. For fewer `dimensions` than the model has by default, also pass `requestDimensions: true`, if the model can shorten its vectors. `text-embedding-3-large` needs that with `postgresSearch`, since pgvector's index takes up to 2,000 dimensions. For another provider, implement `Embedder`:
 
 ```typescript
 type Embedder = {

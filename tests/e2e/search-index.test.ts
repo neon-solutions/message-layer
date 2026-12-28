@@ -517,6 +517,41 @@ describe("hybrid search", () => {
     expect((await other.search("car")).found).toHaveLength(1);
   });
 
+  test("a server with another model leaves the vectors of the new one alone, and searches by keyword", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const before = await start(db, postgresSearch({ embedder: embedder(provider, { model: "old" }) }));
+    const automobile = await before.say("an automobile");
+    await expect.poll(async () => vectorsOf(db)).toEqual({ "an automobile": true });
+
+    const real = embedder(provider);
+    const shorter: Embedder = {
+      ...real,
+      dimensions: 1,
+      embed: async (texts, input, signal) => (await real.embed(texts, input, signal)).map((vector) => vector.slice(0, 1)),
+    };
+    const after = await start(db, postgresSearch({ embedder: shorter }), before.principal.orgId);
+    await expect.poll(async () => vectorsOf(db)).toEqual({ "an automobile": true });
+
+    await before.say("our puppy sleeps");
+    await expect.poll(async () => (await before.search("puppy")).found).toHaveLength(1);
+    await before.settled();
+    expect(await vectorsOf(db)).toEqual({ "an automobile": true, "our puppy sleeps": false });
+    expect((await before.search("automobile")).found).toEqual([automobile]);
+    expect(before.logs.join()).not.toContain("failed");
+
+    await after.say("a kitten");
+    await expect.poll(async () => vectorsOf(db)).toEqual({ "a kitten": true, "an automobile": true, "our puppy sleeps": true });
+  });
+
+  test("asks a model that can shorten its vectors for the dimensions", async () => {
+    const provider = await embeddings();
+    const signal = new AbortController().signal;
+    await embedder(provider).embed(["lynx"], "document", signal);
+    await embedder(provider, { requestDimensions: true }).embed(["lynx"], "document", signal);
+    expect(provider.requests.map((request) => request.dimensions)).toEqual([undefined, EMBEDDING_DIMENSIONS]);
+  });
+
   test("an embedder that never answers holds up neither a search nor a stop", async () => {
     const provider = await embeddings();
     const silent: Embedder = { ...embedder(provider), embed: async () => Promise.withResolvers<never>().promise };
@@ -591,7 +626,7 @@ describe("index maintenance", () => {
         {
           ...ctx,
           db: {
-            ...ctx.db,
+            tx: async (work) => ctx.db.tx(work),
             query: async (sql, params) => {
               if (sql.startsWith("REINDEX")) rebuilds.push(sql);
               return ctx.db.query(sql.replace("CONCURRENTLY", ""), params);

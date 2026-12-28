@@ -24,8 +24,7 @@ const insert = async (db: DbClient, table: string, rows: Rows): Promise<void> =>
       `INSERT INTO ${table} (${Object.keys(rows[0] ?? {}).join(",")})
        SELECT ${Object.keys(rows[0] ?? {}).join(",")}
          FROM JSONB_POPULATE_RECORDSET(NULL::${table}, CAST(? AS JSONB))`,
-      // Postgres text can't hold U+0000.
-      [JSON.stringify(rows.slice(start, start + 1000)).replaceAll(String.raw`\u0000`, "")],
+      [JSON.stringify(rows.slice(start, start + 1000))],
     );
   }
 };
@@ -80,7 +79,8 @@ export const loadQuestion = async (db: SqlDatabase, question: Question): Promise
         message_id: messageId,
         part_index: 0,
         part_type: "text",
-        payload_json: JSON.stringify({ text: turn.content }),
+        // Postgres text can't hold U+0000.
+        payload_json: JSON.stringify({ text: turn.content.replaceAll("\0", "") }),
       });
 
       if (turn.has_answer === true) {
