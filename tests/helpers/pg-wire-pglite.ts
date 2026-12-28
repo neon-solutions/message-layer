@@ -32,7 +32,8 @@ export const startLocalPostgresServer = async (): Promise<LocalPostgresServer> =
     execChain = execChain.then(fn, fn);
   };
 
-  const server: Server = createServer((socket) => {
+  // A query gets one small answer per protocol message. Linux would hold each back for 40 ms.
+  const server: Server = createServer({ noDelay: true }, (socket) => {
     sockets.add(socket);
     let started = false;
     let buffer: Buffer = Buffer.alloc(0);

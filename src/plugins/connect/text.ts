@@ -19,10 +19,7 @@ export const readBody = async (
   return Buffer.concat(chunks);
 };
 
-/**
- * One line without control characters, for names, logs and status. The cut can split an emoji: core
- * casts mentions to jsonb at startup, and Postgres refuses half of one there.
- */
+/** One line without control characters, for names, logs and status. The cut can split an emoji. */
 export const toLine = (value: string, maxLength: number): string =>
   value
     .replaceAll(/[\p{C}\s]+/gu, " ")
