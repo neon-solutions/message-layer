@@ -548,21 +548,32 @@ const drive = async (
     statuses.map(({ pendingStreams, rejectedMessages }) => ({ pendingStreams, rejectedMessages })),
   );
 
+  const views = { acme: await look(sides.acme, labels), globex: await look(sides.globex, labels) };
+
   for (const side of Object.values(sides)) {
-    const seen = (await look(side, labels)).map(({ id: _, ...message }) => message);
+    const redactedAtOrigin = views[peerOf(side.name)]
+      .filter(({ origin, text }) => origin !== side.name && text === null)
+      .map(({ label }) => label);
 
-    observe(side.name, seen);
-
-    if (
-      seen.some(({ under, origin }) =>
-        under !== null && seen.some((other) => other.under === under && other.origin !== origin),
-      )
-    ) {
-      observe("reach", STATES.bothReply);
-    }
+    // Two outcomes depend on who wins a race, and the law allows both: whether a redacted message
+    // left an empty copy, and where copies land between the side's own messages.
+    observe(
+      side.name,
+      views[side.name]
+        .filter(({ label, text }) => text !== null || !redactedAtOrigin.includes(label))
+        .toSorted((a, b) => a.origin.localeCompare(b.origin))
+        .map(({ id: _, ...message }) => message),
+    );
 
     await Promise.all(side.hosts.map(async (host) => host.stop()));
     side.shares.delete(id);
+  }
+
+  const replies = views.acme.filter(({ under }) => under !== null);
+
+  if (replies.some(({ under, origin }) =>
+    replies.some((other) => other.under === under && other.origin !== origin))) {
+    observe("reach", STATES.bothReply);
   }
 };
 
@@ -591,7 +602,8 @@ const checkCopies = (origin: SideName, own: readonly Seen[], peer: readonly Seen
   for (const message of mine) {
     const copy = unique.get(message.label);
     const parent = own.find(({ label }) => label === message.under);
-    const isHeldBack = parent !== undefined && parent.text === null;
+    // A redacted copy of the parent isn't in the trace.
+    const isHeldBack = message.under !== null && (parent === undefined || parent.text === null);
 
     const fail = (detail: string): Verdict =>
       violation(peerName, detail, LAW, { actual: copy ?? null, expected: message });
@@ -807,10 +819,8 @@ oracleProperty({
       name: "rejects content that was redacted",
       law: LAW,
       difference: "isn't the latest version",
-      history: { constructed: STATES.changedUnheard },
-      corrupt: corrupt("acme", (seen) =>
-        seen.map((message) => (message.origin === "globex" ? { ...message, text: "leaked" } : message)),
-      ),
+      history: { constructed: STATES.busy },
+      corrupt: corrupt("acme", (seen) => seen.map((message) => ({ ...message, text: null }))),
     },
     {
       name: "rejects copies out of order",
