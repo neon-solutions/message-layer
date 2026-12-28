@@ -128,6 +128,14 @@ describe("batches", () => {
     });
   });
 
+  test("the keyword index of the memories is there", async () => {
+    const db = await database();
+    await start(db, {});
+    const indexes = async () =>
+      (await db.query("SELECT indexdef FROM pg_indexes WHERE tablename = 'memory_units'")).rows.map((row) => row.indexdef);
+    await expect.poll(indexes).toContainEqual(expect.stringContaining("USING gin (search_text)"));
+  });
+
   test("fewer messages are read once the newest is old enough", async () => {
     const { memories, say } = await start(await database(), { engine: joining({ idleMs: 2000 }) });
     await say("lynx");

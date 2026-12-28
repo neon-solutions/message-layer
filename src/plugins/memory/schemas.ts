@@ -84,7 +84,7 @@ export const MEMORY_SCHEMA = [
                             ADD COLUMN IF NOT EXISTS ${bodyHash},
                             DROP CONSTRAINT IF EXISTS memory_units_org_id_source_stream_id_content_hash_key`,
   // The whole org reads a promoted memory with its sources, so it takes no more of them.
-  `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_units_text ON memory_units(content_hash) WHERE promoted = 0`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_units_own ON memory_units(content_hash) WHERE promoted = 0`,
   // The messages that memory knows of, which of them wait to be made into memories, and the
   // `changed_seq` of the others when they were read.
   `CREATE TABLE IF NOT EXISTS memory_messages (
