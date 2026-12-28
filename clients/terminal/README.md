@@ -46,7 +46,7 @@ revoke <grantId>
 grant-check <actorId> <capability>
 
 post <streamId> <channel|thread> <text> [--auto-request]
-edit <messageId> <text>
+edit <messageId> <text>                 replaces all parts, attachments too
 redact <messageId> [reason]
 list <streamId> [afterSeq] [limit]
 subscribe <streamId> [fromSeq]          HTTP replay

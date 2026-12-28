@@ -311,12 +311,13 @@ describe("memory plugin", () => {
         () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
         (r) => r.body.units.some((unit) => unit.canonicalText === expected),
       );
-    await units("the rollout starts on monday");
+    const before = await units("the rollout starts on monday");
+    expect(before.body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on monday"]);
     await h.service.editMessage(admin, messageId, [
       { type: "text", payload: { text: "the rollout starts on friday" } },
     ]);
     const after = await units("the rollout starts on friday");
-    expect(after.body.units).toHaveLength(1);
+    expect(after.body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on friday"]);
   });
 
   test("a message that can't be indexed doesn't stop the ones after it", async () => {

@@ -382,7 +382,7 @@ const summary = await client.getUnreadSummary({
 
 #### `editMessage(messageId: string, parts: MessagePart[]): Promise<void>`
 
-Replace all parts of your own message. Reads return the new version with `editedAt` set, and the stream gets a `message.edited` event.
+Replace all parts of your own message. Reads return the new version with `editedAt` set, and the stream gets a `message.edited` event. The same parts again change nothing and send no event.
 
 ```typescript
 await client.editMessage(messageId, [{ type: "text", payload: { text: "Deploying build 43." } }]);

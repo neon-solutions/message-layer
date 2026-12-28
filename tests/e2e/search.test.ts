@@ -321,14 +321,16 @@ describe("search plugin (standalone)", () => {
     const find = async (q: string) =>
       http<{ hits: SearchHit[] }>(h.app, "GET", `/v1/search?q=${q}&entityTypes=message`, admin);
 
-    await eventually(async () => find("aubergine"), (r) => r.body.hits.length === 1);
+    const before = await eventually(async () => find("aubergine"), (r) => r.body.hits.length === 1);
+    expect(before.body.hits).toHaveLength(1);
     await h.service.editMessage(admin, messageId, [{ type: "text", payload: { text: "courgette" } }]);
     const found = await eventually(async () => find("courgette"), (r) => r.body.hits.length === 1);
     expect(found.body.hits[0]).toMatchObject({ entityId: messageId, metadata: { streamSeq: 1 } });
     expect((await find("aubergine")).body.hits).toEqual([]);
 
     await h.service.editMessage(admin, messageId, [{ type: "ui", payload: { chart: 1 } }]);
-    await eventually(async () => find("courgette"), (r) => r.body.hits.length === 0);
+    const after = await eventually(async () => find("courgette"), (r) => r.body.hits.length === 0);
+    expect(after.body.hits).toEqual([]);
   });
 
   test("nothing keeps the old text of a changed message, even one changed while the plugins were off", async () => {

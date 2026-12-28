@@ -109,15 +109,19 @@ const version = (text: string, revision: number) => ({
   revision,
 });
 
-const isWaiting = async (): Promise<void> => {
+const isWaiting = async (attemptsLeft = 500): Promise<void> => {
   const { rows } = await db.query(
     `SELECT COUNT(*)::int AS n FROM pg_stat_activity
       WHERE datname = current_database() AND wait_event_type = 'Lock'`,
   );
 
   if (rows[0]?.n === 0) {
+    if (attemptsLeft === 0) {
+      throw new Error("the slow request never waited for the lock");
+    }
+
     await setTimeout(10);
-    await isWaiting();
+    await isWaiting(attemptsLeft - 1);
   }
 };
 

@@ -156,7 +156,7 @@ Each `MessageRecord` contains `id`, `streamSeq`, `actorId`, `createdAt`, `redact
 
 ### `editMessage(messageId, parts)`
 
-Replaces all parts of your own message. The stream gets a `message.edited` event.
+Replaces all parts of your own message. The stream gets a `message.edited` event. The same parts again change nothing and send no event.
 
 ```typescript
 await client.editMessage(messageId, [{ type: "text", payload: { text: "Deploying build 43." } }]);
