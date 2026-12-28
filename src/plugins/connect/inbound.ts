@@ -213,12 +213,14 @@ const toLocalPart = async (
     return { type: "text", payload: { text: part.text } };
   }
 
+  const label = toLine(part.label, MAX_NAME_LENGTH);
+
   const isLocalMember =
     !remoteActors.has(part.actorId) && (await isMember(deps, link, part.actorId));
 
   return isLocalMember
-    ? { type: "mention", payload: { actorId: part.actorId, label: part.label } }
-    : { type: "text", payload: { text: `@${part.label}` } };
+    ? { type: "mention", payload: { actorId: part.actorId, label } }
+    : { type: "text", payload: { text: `@${label}` } };
 };
 
 type PartReader = (remoteActors: ReadonlyMap<string, string>) => Promise<MessagePart>;

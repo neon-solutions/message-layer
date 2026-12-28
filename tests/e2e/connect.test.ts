@@ -998,6 +998,27 @@ describe("overlapping work", () => {
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 2 }]);
   });
 
+  test("a received mention can always be read as jsonb, which the next start does", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const body = JSON.stringify({
+      message: {
+        id: "r1",
+        author: { id: "remote-1", name: `${"D".repeat(79)}😀`, type: "human" },
+        parts: ["\ud83d", "\u0000", `${"x".repeat(79)}😀`].map((label) => ({
+          type: "mention",
+          actorId: acme.admin.actorId,
+          label,
+        })),
+      },
+    });
+    expect((await connect.fetch(signed(globex, acme, body))).status).toBe(200);
+    const { rows } = await acme.db.query(
+      "SELECT (payload_json::jsonb)->>'label' AS label FROM message_parts ORDER BY part_index",
+    );
+    expect(rows).toEqual([{ label: "" }, { label: "" }, { label: `${"x".repeat(79)}\ufffd` }]);
+  });
+
   test("a 200 that isn't from Connect doesn't count as delivered", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);
