@@ -147,7 +147,6 @@ const resolveRequestOp = (deps: RequestDeps) =>
             requestId: input.requestId,
             approve: input.approve,
             notes,
-            context: parseJsonRecord(req.request_context_json),
           });
         }
 

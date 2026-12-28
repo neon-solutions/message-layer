@@ -117,7 +117,7 @@
     "test:live:neon": "vitest run --config vitest.live.config.ts",
     "test:postgres": "vitest run --config vitest.postgres.config.ts",
     "test:oracles": "vitest run tests/oracles",
-    "oracle:gaps": "oracle-gaps --package . --source src/plugins/webhook-ssrf-guard.ts,src/core/messages.ts,src/core/messages-write.ts,src/core/channels-delete.ts,src/core/db.ts,src/message-targets-backfill.ts",
+    "oracle:gaps": "oracle-gaps --package . --source src/plugins/webhook-ssrf-guard.ts,src/core/messages.ts,src/core/messages-write.ts,src/core/channels-delete.ts,src/core/db.ts,src/message-targets-backfill.ts,src/core/commands.ts,src/core/permission-requests-resolve.ts,src/core/messages-parts.ts",
     "test:watch": "vitest",
     "client:terminal": "tsx clients/terminal/client.ts",
     "client:terminal:demo": "tsx clients/terminal/client.ts --smoke",

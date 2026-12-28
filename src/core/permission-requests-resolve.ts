@@ -1,12 +1,13 @@
-import { Effect, Predicate, Schema } from "effect";
+import { Effect, Schema } from "effect";
 import type { RuntimeClockIdApi } from "./clock-id.js";
 import type { DatabaseApi, SqlTransaction } from "./db.js";
+import { ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
 import type { PrivacyApi } from "./privacy.js";
-import { PermissionRequestStatusSchema } from "./schemas.js";
+import { PermissionRequestStatusSchema, RegisteredCommandStatusSchema } from "./schemas.js";
 import type { PermissionRequestStatus, Principal } from "./schemas.js";
-import type { ApprovalOptions, DomainEvent, PermissionRequestContext } from "./types.js";
+import type { ApprovalOptions, DomainEvent } from "./types.js";
 import { normalizeGrantLimits } from "./utils.js";
 
 export const FullRequestRowSchema = Schema.Struct({
@@ -42,6 +43,14 @@ type ResolvedRequest = {
   readonly events: readonly DomainEvent[];
 };
 
+const RegistrationRowSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  channel_id: Schema.NullOr(Schema.String),
+  owner_actor_id: Schema.String,
+  status: RegisteredCommandStatusSchema,
+});
+
 /** Approves or denies a `command:register` request that `tx` has read as open. */
 export const resolveCommandRegisterRequest = Effect.fn(
   "permission_requests.resolve_command_register",
@@ -53,11 +62,25 @@ export const resolveCommandRegisterRequest = Effect.fn(
     readonly requestId: string;
     readonly approve: boolean;
     readonly notes: string;
-    readonly context: PermissionRequestContext;
   },
 ) {
   const status: PermissionRequestStatus = input.approve ? "approved" : "denied";
-  const commandId = Predicate.isString(input.context.commandId) ? input.context.commandId : null;
+
+  // The registration records the one request that decides it. The request's own context is what its
+  // author wrote.
+  const registration = yield* tx.queryRowOne(
+    "SELECT id,name,channel_id,owner_actor_id,status FROM registered_commands WHERE org_id=? AND permission_request_id=?",
+    [input.principal.orgId, input.requestId],
+    RegistrationRowSchema,
+  );
+
+  if (input.approve && registration?.status === "disabled") {
+    return yield* ValidationFailedError.make({
+      message: `command '${registration.name}' was deleted before its approval; deny the request to close it`,
+    });
+  }
+
+  const commandId = registration?.id ?? null;
   const now = yield* deps.clockId.nowIso;
 
   yield* tx.query(
@@ -87,7 +110,7 @@ export const resolveCommandRegisterRequest = Effect.fn(
 
   const result: ResolvePermissionRequestResult = { status, grantId: null, commandId };
 
-  if (!input.approve || commandId === null) {
+  if (!input.approve || registration === null) {
     return { result, events: [resolvedEvent] } satisfies ResolvedRequest;
   }
 
@@ -98,9 +121,9 @@ export const resolveCommandRegisterRequest = Effect.fn(
       orgId: input.principal.orgId,
       commandId,
       requestId: input.requestId,
-      name: input.context.name ?? null,
-      channelId: input.context.channelId ?? null,
-      ownerActorId: input.context.ownerActorId ?? null,
+      name: registration.name,
+      channelId: registration.channel_id,
+      ownerActorId: registration.owner_actor_id,
       resolverActorId: input.principal.actorId,
     },
   });

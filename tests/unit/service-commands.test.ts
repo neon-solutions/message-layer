@@ -194,6 +194,27 @@ describe("resolvePermissionRequest for command:register", () => {
     expect(await harness.service.listCommands(admin)).toHaveLength(0);
   });
 
+  test.each([true, false])(
+    "the open request of a command that is already active can be resolved with %s",
+    async (approve) => {
+      const { orgId, admin } = await bootstrapOrg(harness.service);
+      const app = await principalFor(harness.service, orgId, "deploybot", "app");
+      const { commandId, requestId } = await harness.service.registerCommand(app, {
+        name: "deploy",
+      });
+
+      // Earlier versions could activate a command and leave its request open.
+      await harness.db.query("UPDATE registered_commands SET status='active' WHERE id=?", [
+        commandId,
+      ]);
+
+      const result = await harness.service.resolvePermissionRequest(admin, requestId, approve);
+
+      expect(result.commandId).toBe(commandId);
+      expect(await harness.service.listCommands(admin)).toHaveLength(approve ? 1 : 0);
+    },
+  );
+
   test("command:register approval does NOT create a generic grant", async () => {
     const { orgId, admin } = await bootstrapOrg(harness.service);
     const app = await principalFor(harness.service, orgId, "bot", "app");
@@ -396,6 +417,28 @@ describe("command invocation — short/long form resolution", () => {
     expect(owners).toEqual(twins.map((twin) => twin.actorId));
   });
 
+  test.each(["ci:bot", ":bot"])("long-form finds an owner named %s", async (displayName) => {
+    const { orgId, admin, channelId } = await bootstrapChannel("public");
+    const owner = await principalFor(harness.service, orgId, displayName, "app");
+    const { requestId } = await harness.service.registerCommand(owner, { name: "deploy" });
+    await harness.service.resolvePermissionRequest(admin, requestId, true);
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const owners: unknown[] = [];
+    harness.bus.subscribe((e) => {
+      if (e.type === "command.invoked") owners.push(e.payload.ownerActorId);
+    });
+
+    await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [{ type: "command", payload: { command: `${displayName}:deploy` } }],
+      idempotencyKey: "colon-owner",
+    });
+
+    expect(owners).toEqual([owner.actorId]);
+  });
+
   test("every command of one message is resolved on its own", async () => {
     const { orgId, admin, channelId } = await bootstrapChannel("public");
     const bot1 = await principalFor(harness.service, orgId, "bot1", "app");
@@ -547,8 +590,7 @@ describe("command invocation — short/long form resolution", () => {
     await expect(append("no-such-channel", "")).rejects.toBeInstanceOf(NotFoundError);
   });
 
-  test("long-form with empty owner name (leading colon) is treated as short form and passes as unregistered", async () => {
-    // ':deploy' has colonIdx === 0 so it is treated as a short-form lookup, finds nothing, commandId=null
+  test.each([":deploy", ":bot:", "ci:bot:", "ci\0:bot:"])("%j passes as unregistered", async (command) => {
     const { admin, channelId } = await bootstrapChannel("public");
     await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
 
@@ -558,7 +600,7 @@ describe("command invocation — short/long form resolution", () => {
     await harness.service.appendMessage(admin, {
       streamId: channelId,
       streamType: "channel",
-      parts: [{ type: "command", payload: { command: ":deploy", args: {} } }],
+      parts: [{ type: "command", payload: { command, args: {} } }],
       idempotencyKey: "leading-colon",
     });
 
