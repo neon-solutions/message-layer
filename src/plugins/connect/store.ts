@@ -101,18 +101,26 @@ export const findOrLink = async (
 
 /**
  * Lets an operator correct a wrong id, keeping the messages that wait. Once anything was sent or
- * received the id stays, because the received messages' idempotency keys contain it.
+ * received the id stays, because the received messages' idempotency keys contain it. While a host
+ * holds the lease, its first message may already be on the way under the old id.
  */
 const correctId = async (deps: ConnectDeps, connection: ConnectConnection): Promise<void> => {
   await deps.db.query(
     `UPDATE connect_connections SET id = ?
       WHERE channel_id = ?
+        AND (lease_until IS NULL OR lease_until < ?)
         AND NOT EXISTS (SELECT 1 FROM connect_connections o WHERE o.id = ?)
         AND NOT EXISTS (SELECT 1 FROM connect_cursors c WHERE c.connection_id = connect_connections.id)
         AND NOT EXISTS (
           SELECT 1 FROM connect_links l
            WHERE l.connection_id = connect_connections.id AND l.remote_id <> ?)`,
-    [connection.id, connection.channelId, connection.id, CONNECTION_ACTOR],
+    [
+      connection.id,
+      connection.channelId,
+      new Date().toISOString(),
+      connection.id,
+      CONNECTION_ACTOR,
+    ],
   );
 };
 

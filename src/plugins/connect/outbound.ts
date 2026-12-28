@@ -90,6 +90,29 @@ const mentionPart = async (
     : textPart(`@${label}`);
 };
 
+const sendSignal = ({
+  signal,
+  timeoutMs,
+}: Pick<OutboundOptions, "signal" | "timeoutMs">): AbortSignal =>
+  AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+
+/** Storage adapters take no signal, and a read that never ends would block `stop` and later sends. */
+const orAbort = async <T>(work: Promise<T>, signal: AbortSignal): Promise<T> => {
+  const aborted = Promise.withResolvers<never>();
+
+  const onAbort = (): void => {
+    aborted.reject(signal.reason);
+  };
+
+  signal.addEventListener("abort", onAbort, { once: true });
+
+  try {
+    return await Promise.race([work, aborted.promise]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+};
+
 const attachmentPart = async (
   deps: ConnectDeps,
   link: Link,
@@ -98,6 +121,7 @@ const attachmentPart = async (
     readonly artifactId: string;
     readonly remainingBytes: number;
   },
+  options: OutboundOptions,
 ): Promise<{ readonly part: WirePart; readonly bytes: number }> => {
   try {
     const metadata = await deps.service.getArtifactMetadata(link.principal, input.artifactId);
@@ -114,7 +138,12 @@ const attachmentPart = async (
       };
     }
 
-    const { content } = await deps.service.downloadArtifact(link.principal, input.artifactId);
+    options.signal.throwIfAborted();
+
+    const { content } = await orAbort(
+      deps.service.downloadArtifact(link.principal, input.artifactId),
+      sendSignal(options),
+    );
 
     return {
       part: {
@@ -138,9 +167,9 @@ const buildDelivery = async (
   deps: ConnectDeps,
   link: Link,
   message: OutgoingMessage,
-  maxArtifactBytes: number,
+  options: OutboundOptions,
 ): Promise<Delivery> => {
-  let remainingBytes = maxArtifactBytes;
+  let remainingBytes = options.maxArtifactBytes;
 
   const parts = await mapInOrder(
     message.record.parts,
@@ -157,12 +186,17 @@ const buildDelivery = async (
         return textPart(`[${type} not shared]`);
       }
 
-      const { part, bytes } = await attachmentPart(deps, link, {
-        streamId: message.stream.streamId,
-        // Postgres refuses a NUL in a parameter, and the failed lookup would block the stream for good.
-        artifactId: textOf(payload, "artifactId").replaceAll("\0", ""),
-        remainingBytes,
-      });
+      const { part, bytes } = await attachmentPart(
+        deps,
+        link,
+        {
+          streamId: message.stream.streamId,
+          // Postgres refuses a NUL in a parameter, and the failed lookup would block the stream for good.
+          artifactId: textOf(payload, "artifactId").replaceAll("\0", ""),
+          remainingBytes,
+        },
+        options,
+      );
 
       remainingBytes -= bytes;
 
@@ -214,7 +248,7 @@ const postDelivery = async (
     },
     body,
     redirect: "error",
-    signal: AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)]),
+    signal: sendSignal(options),
   });
 
   const reply = String((await readBody(response.body, MAX_REPLY_BYTES)) ?? "");
@@ -244,7 +278,7 @@ const attemptDelivery = async (
   message: OutgoingMessage,
   options: SendOptions,
 ): Promise<DeliveryResult | null> => {
-  const delivery = await buildDelivery(deps, link, message, options.maxArtifactBytes);
+  const delivery = await buildDelivery(deps, link, message, options);
 
   await assertMaySend(deps, link, options.lease);
 

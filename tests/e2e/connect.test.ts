@@ -15,6 +15,7 @@ import {
 import { digestOf, readPrivateKey, signDelivery } from "../../src/plugins/connect/signing.js";
 import { acquireLease, findOrLink, rejectMessage } from "../../src/plugins/connect/store.js";
 import { InMemoryStorageAdapter } from "../../src/storage.js";
+import { S3StorageAdapter } from "../../src/storage/s3.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import { MessageLayer } from "../../src/service.js";
 import type { MessagePart, MessageRecord, Principal, Visibility } from "../../src/types.js";
@@ -145,7 +146,7 @@ async function actorNames(side: Side): Promise<Map<string, string>> {
 async function embed(
   self: Side,
   peer: Side,
-  extra: { maxArtifactBytes?: number; logger?: (line: string) => void } = {},
+  extra: { maxArtifactBytes?: number; timeoutMs?: number; logger?: (line: string) => void } = {},
 ): Promise<Connect> {
   await migrateConnect(self.db);
   return createConnect({
@@ -904,6 +905,49 @@ describe("overlapping work", () => {
     await open(CONNECTION_ID);
   });
 
+  test("an id can't change while its first message is on the way", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    const rename = async () =>
+      createConnect({
+        db: acme.db,
+        service: acme.service,
+        privateKey: acme.keys.privateKey,
+        connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
+        logger: () => undefined,
+      });
+    let answer: string | null = null;
+    await serve(globex, async (request) => {
+      const response = await globexConnect.fetch(request);
+      answer ??= await rename().then(() => "renamed", String);
+      return response;
+    });
+    await say(acme, "one");
+    await connect.flush();
+    expect(answer).toContain("already belongs to channel");
+    await say(acme, "two");
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["one", "two"]);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, lastError: null }]);
+  });
+
+  test("a crashed host's lease delays an id correction only until it runs out", async () => {
+    const { acme, globex } = await createPair();
+    await embed(acme, globex);
+    await acquireLease(acme, { ...acme, id: CONNECTION_ID }, { owner: "crashed", durationMs: 60_000 });
+    const rename = async () =>
+      createConnect({
+        db: acme.db,
+        service: acme.service,
+        privateKey: acme.keys.privateKey,
+        connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
+      });
+    await expect(rename()).rejects.toThrow("already belongs to channel");
+    await acme.db.query("UPDATE connect_connections SET lease_until='2000'");
+    expect(await (await rename()).status()).toMatchObject([{ id: "acme-initech" }]);
+  });
+
   test("a received message ties the channel to its connection too", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);
@@ -995,6 +1039,63 @@ describe("overlapping work", () => {
     await later;
     expect(arrived).toBe(true);
     expect(deliveries).toBeLessThan(100);
+  });
+
+  test("a storage read that hangs ends with the timeout or stop, and the message goes out later", async () => {
+    const { acme, globex } = await createPair();
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, async (request) => globexConnect.fetch(request));
+    let isHanging = true;
+    let reads = 0;
+    const bucket = createServer((req, res) => {
+      req.resume();
+      if (req.method === "GET") {
+        reads += 1;
+        if (isHanging) return;
+      }
+      res.end(req.method === "GET" ? "hi" : "");
+    });
+    await new Promise<void>((resolve) => bucket.listen(0, "127.0.0.1", resolve));
+    cleanups.push(async () => {
+      bucket.closeAllConnections();
+      await new Promise((resolve) => bucket.close(resolve));
+    });
+    const storage = new S3StorageAdapter({
+      bucket: "files",
+      endpoint: `http://127.0.0.1:${(bucket.address() as AddressInfo).port}`,
+      credentials: { accessKeyId: "test", secretAccessKey: "test" },
+    });
+    const service = new MessageLayer(acme.db, { storage });
+    const host = { ...acme, service };
+    const { id: artifactId } = await service.registerArtifact(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      filename: "a.txt",
+      contentType: "text/plain",
+      content: Buffer.from("hi"),
+    });
+    const hasty = await embed(host, globex, { timeoutMs: 200 });
+    await service.appendMessage(acme.admin, {
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: [{ type: "artifact", payload: { artifactId } }],
+      idempotencyKey: "file",
+    });
+    await hasty.flush();
+    expect(await hasty.status()).toMatchObject([
+      { pendingStreams: 1, lastError: expect.stringContaining("TimeoutError") },
+    ]);
+
+    const stopped = await embed(host, globex);
+    const flushing = stopped.flush();
+    await expect.poll(() => reads).toBe(2);
+    await stopped.stop();
+    await flushing;
+    expect(await read(globex)).toHaveLength(0);
+
+    isHanging = false;
+    await (await embed(host, globex)).flush();
+    expect(texts(await read(globex))).toEqual(["artifact"]);
   });
 
   test("memberships that change while an attachment is stored count", async () => {

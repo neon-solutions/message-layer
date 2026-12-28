@@ -32,7 +32,7 @@ A connection names a local channel, which has to exist, and the peer. Both sides
 - `peer.url` must be HTTPS. HTTP is accepted for loopback hosts only.
 - At least one connection is required.
 - A channel and a connection `id` belong together. Startup refuses a second connection on the channel and a different channel for the `id`, so sharing with another peer takes a new channel and a new `id`.
-- A wrong `id` can be corrected until the first message was sent or received. Restart with the right one, and messages that were waiting are sent under it.
+- A wrong `id` can be corrected until the first message was sent or received. Restart with the right one, and messages that were waiting are sent under it. Startup refuses the correction while another process is sending. If that process crashed, try again after twice `timeoutMs` plus 30 seconds.
 - `peer.url` and `peer.publicKey` can change when the peer moves or replaces its key. Undelivered messages then go to the new address.
 
 ### Server plugin
@@ -55,7 +55,7 @@ A peer needs to reach only `mountPath`. The `/v1` API trusts its `x-principal` h
 | `mountPath` | `string` | `"/connect"` | Route that receives deliveries. |
 | `retryIntervalMs` | `number` | `30000` | How often undelivered messages are retried. A connection that keeps failing is retried less often, down to once every ten intervals. |
 | `maxArtifactBytes` | `number` | `4194304` | Attachment bytes sent and accepted per message. `0` shares text only. |
-| `timeoutMs` | `number` | `15000` | Timeout for one delivery. |
+| `timeoutMs` | `number` | `15000` | Timeout for one delivery, and for reading one attachment from storage. |
 
 ### Embedded and serverless hosts
 
