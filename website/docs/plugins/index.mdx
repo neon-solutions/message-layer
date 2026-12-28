@@ -71,7 +71,18 @@ export function metricsPlugin(): ServerPlugin {
 }
 ```
 
-Pass `metricsPlugin()` inside `startServer({ config: { ...defaultServerConfig(), plugins: [metricsPlugin()] } })`. Plugins must never mutate core SQL tables directly; delegate read privacy to `ctx.service.assertCanReadStream` so private channels stay isolated.
+Pass `metricsPlugin()` inside `startServer({ config: { ...defaultServerConfig(), plugins: [metricsPlugin()] } })`. Plugins must never mutate core SQL tables directly; delegate read privacy to `ctx.service.assertCanReadStream` so private channels stay isolated. Check a capability with `hasGrant`, which looks at the principal's scopes and at the resource a grant is for:
+
+```ts
+const allowed = await ctx.service.hasGrant({
+  principal,
+  capability: "metrics:read",
+  resourceType: "org",
+  resourceId: principal.orgId,
+});
+```
+
+`checkGrant(orgId, actorId, capability)` finds a grant for any resource, so a grant for one channel passes too.
 
 ## Built-in plugin catalog
 

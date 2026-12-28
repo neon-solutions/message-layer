@@ -89,18 +89,6 @@ export const assertPrincipalInOrg = async (
   }
 };
 
-export const hasDurableStreamCapability = async (
-  principal: Principal,
-  capability: "durable_stream:read" | "durable_stream:write",
-  ctx: PluginRuntimeContext,
-): Promise<boolean> => {
-  if (principal.scopes.includes(capability)) {
-    return true;
-  }
-
-  return ctx.service.checkGrant(principal.orgId, principal.actorId, capability);
-};
-
 export type ReadStreamQuery = {
   readonly offset: number;
   readonly limit: number;

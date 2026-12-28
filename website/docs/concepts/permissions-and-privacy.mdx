@@ -42,6 +42,8 @@ A principal is authorized for a capability if either of two conditions holds:
 | `memory:promote` | `org` | Promote a derived memory unit org-wide (`memory` plugin) |
 | `webhook:subscribe` | `org` | Register webhook subscriptions (`webhooks` plugin) |
 | `webhook:read` | `org` | List all org webhook subscriptions (`webhooks` plugin) |
+| `durable_stream:read` | `org` | Read other actors' streams that aren't linked to a channel or thread (`durable-streams` plugin, and `durable-streams-storage` with a grant only) |
+| `durable_stream:write` | `org` | Append to, close or commit other actors' streams; a commit also needs `message:append` on the target (`durable-streams` plugin, and `durable-streams-storage` with a grant only) |
 | `bridge:telegram:manage` | `org` | Manage Telegram bridge setups for any human actor (`telegram-bridge` plugin) |
 
 Custom runtimes can define their own capability names on top of the same grant table. For example, `AgentKernel` checks `tool:execute:<toolName>` before letting the Pi coding agent invoke a tool.
@@ -53,7 +55,7 @@ Grants support two built-in limits:
 - `expiresAt`: ISO-8601 UTC timestamp after which the grant stops matching reads. The row stays intact for audit history.
 - `maxUses`: hard cap on consumptions.
 
-Every capability-backed write consumes one use inside the same SQL transaction as the write itself. Writes to one org commit one at a time, so two concurrent requests racing for a `maxUses: 1` grant cannot both succeed: the second is refused with `403 PERMISSION_DENIED`, or opens a permission request when it is an append with `autoRequestOnDeny: true`. When `uses_count` reaches `maxUses`, core deactivates the grant and emits `grant.revoked` with `autoRevoked: true`, unless the grant spent its last use on revoking itself.
+Every capability-backed write in core consumes one use inside the same SQL transaction as the write itself. The webhook, durable stream, and Telegram plugins check their capabilities without consuming one. Writes to one org commit one at a time, so two concurrent requests racing for a `maxUses: 1` grant cannot both succeed: the second is refused with `403 PERMISSION_DENIED`, or opens a permission request when it is an append with `autoRequestOnDeny: true`. When `uses_count` reaches `maxUses`, core deactivates the grant and emits `grant.revoked` with `autoRevoked: true`, unless the grant spent its last use on revoking itself.
 
 Need to cut off a misbehaving agent immediately? `POST /v1/actors/:actorId/revoke-grants` revokes every active grant held by that actor in one call and emits a `grant.revoked` event with `bulk: true` for each revoked grant.
 

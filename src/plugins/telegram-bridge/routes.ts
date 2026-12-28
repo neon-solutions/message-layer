@@ -5,6 +5,7 @@ import { parsePrincipalHeader } from "../../http/helpers.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { NotFoundError, PermissionError, ValidationError } from "../../types.js";
 import type { Principal } from "../../types.js";
+import { hasOrgCapability } from "../org-capability.js";
 import { decodeSqlRows } from "../sql-decode.js";
 import {
   computeWebhookSecret,
@@ -77,27 +78,19 @@ const withTelegramPrincipal = async (
   }
 };
 
-const hasManageCapability = async (
-  principal: Principal,
-  ctx: PluginRuntimeContext,
-): Promise<boolean> => {
-  if (principal.scopes.includes("bridge:telegram:manage")) {
-    return true;
-  }
-
-  return ctx.service.checkGrant(principal.orgId, principal.actorId, "bridge:telegram:manage");
-};
-
 const assertCanManageSetup = async (
   principal: Principal,
   humanActorId: string,
   ctx: PluginRuntimeContext,
 ): Promise<void> => {
-  if (principal.actorId === humanActorId || (await hasManageCapability(principal, ctx))) {
+  if (
+    principal.actorId === humanActorId ||
+    (await hasOrgCapability(ctx, principal, "bridge:telegram:manage"))
+  ) {
     return;
   }
 
-  throw new PermissionError("missing bridge:telegram:manage");
+  throw new PermissionError("missing bridge:telegram:manage for the org");
 };
 
 const createSetupRecord = async (
@@ -229,7 +222,7 @@ const handleListSetups = async (
   cfg: TelegramRuntimeConfig,
 ): Promise<Response> =>
   withTelegramPrincipal(c, ctx, async (principal) => {
-    const canManageAll = await hasManageCapability(principal, ctx);
+    const canManageAll = await hasOrgCapability(ctx, principal, "bridge:telegram:manage");
 
     const res = canManageAll
       ? await ctx.db.query(
