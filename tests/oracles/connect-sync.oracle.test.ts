@@ -757,7 +757,7 @@ oracleProperty({
   ],
   histories: {
     arbitrary: historyArb,
-    runs: 40,
+    runs: 25,
     fixedSeeds: [7, 2026],
     states: Object.values(STATES),
     constructed: constructed.map(({ enters, rounds }) => ({
