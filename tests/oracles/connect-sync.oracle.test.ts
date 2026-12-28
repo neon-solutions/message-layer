@@ -122,6 +122,7 @@ const STATES = {
   crossed: "the peer sends during a delivery",
   bothReply: "both sides reply to one message",
   parentGone: "a parent is redacted while its reply waits",
+  parentGoneDuringSend: "a parent is redacted while its reply is being sent",
   parentGoneUnheard: "a parent is redacted after the answer to its reply got lost",
   parentGoneLater: "a reply is edited after its parent is redacted",
   moderated: "an author edits what the peer's moderator redacted",
@@ -137,16 +138,18 @@ type Message = {
   readonly origin: SideName;
   readonly author: Principal;
   readonly parentId: string | null;
-  /** What the author wrote last, null once the author redacted it. */
-  text: string | null;
+  /** Every version, the latest last. */
+  readonly versions: string[];
+  /** The author redacted it. */
+  isRedacted: boolean;
   /** The text of the first post that the peer accepted. */
   arrivedText: string | null;
   /** The sender got the peer's answer to the post. */
   isHeard: boolean;
   /** The peer's moderator redacted the copy. */
   isModerated: boolean;
-  /** A post was sent although it or its parent was redacted already. */
-  isSentTooLate: boolean;
+  /** The side sent what it had to withhold, or what nobody wrote. */
+  isLeaked: boolean;
 };
 
 /** One history while it runs. */
@@ -195,7 +198,7 @@ const reachMoment = async (moment: "request" | "answer" | "statement"): Promise<
 
 const IdSchema = Schema.Struct({ id: Schema.String });
 
-const PostSchema = Schema.Struct({
+const WrittenSchema = Schema.Struct({
   id: Schema.String,
   parts: Schema.Array(Schema.Struct({ text: Schema.String })),
 });
@@ -203,8 +206,8 @@ const PostSchema = Schema.Struct({
 const decodeDelivery = Schema.decodeUnknownSync(
   Schema.fromJsonString(
     Schema.Struct({
-      message: Schema.optional(PostSchema),
-      edit: Schema.optional(IdSchema),
+      message: Schema.optional(WrittenSchema),
+      edit: Schema.optional(WrittenSchema),
       redaction: Schema.optional(IdSchema),
     }),
   ),
@@ -223,16 +226,20 @@ const readBody = async (request: IncomingMessage): Promise<Buffer> => {
 const joinText = (parts: readonly { readonly text?: unknown }[]): string =>
   parts.map(({ text }) => String(text)).join();
 
-/** True if the message or its parent is redacted where the message was posted. */
-const isWithdrawn = async ({ id, parentId, origin }: Message): Promise<boolean> => {
-  const { db } = (await openedWorld())[origin];
+/**
+ * True if the side may send this text now. A redacted message stays put, and so does a post whose
+ * parent is redacted. An edit goes out only after the sender heard that the post arrived.
+ */
+const isAllowed = async (message: Message, kind: "post" | "edit", text: string): Promise<boolean> => {
+  const { db } = (await openedWorld())[message.origin];
+  const { id, parentId, isHeard, versions } = message;
 
   const { rows } = await db.query("SELECT id FROM messages WHERE redacted=1 AND id IN (?,?)", [
     id,
-    parentId ?? id,
+    kind === "post" ? (parentId ?? id) : id,
   ]);
 
-  return rows.length > 0;
+  return rows.length === 0 && (kind === "post" || isHeard) && versions.includes(text);
 };
 
 /** Hands a request to the side's first host, unless the link has other plans. */
@@ -252,10 +259,13 @@ const deliver = async (
 
   current.inFlight = (message ?? edit ?? redaction)?.id ?? null;
 
-  const post = message === undefined ? undefined : current.messages.get(message.id);
+  const post = current.messages.get(message?.id ?? "");
+  const written = message ?? edit;
+  const sent = current.messages.get(written?.id ?? "");
+  const text = joinText(written?.parts ?? []);
 
-  if (post !== undefined && (await isWithdrawn(post))) {
-    post.isSentTooLate = true;
+  if (sent !== undefined && !(await isAllowed(sent, post === undefined ? "edit" : "post", text))) {
+    sent.isLeaked = true;
   }
 
   await reachMoment("request");
@@ -287,7 +297,7 @@ const deliver = async (
   const accepted = answer.status === 200 ? post : undefined;
 
   if (accepted !== undefined) {
-    accepted.arrivedText ??= joinText(message?.parts ?? []);
+    accepted.arrivedText ??= text;
   }
 
   await reachMoment("answer");
@@ -403,11 +413,13 @@ const SeenSchema = Schema.Struct({
 
 const FactsSchema = Schema.Struct({
   label: Schema.String,
+  origin: Schema.Literals(["acme", "globex"]),
+  /** What the author wrote last, null if the author redacted it. */
   text: Schema.NullOr(Schema.String),
   arrivedText: Schema.NullOr(Schema.String),
   isHeard: Schema.Boolean,
   isModerated: Schema.Boolean,
-  isSentTooLate: Schema.Boolean,
+  isLeaked: Schema.Boolean,
 });
 
 type Seen = typeof SeenSchema.Type;
@@ -545,11 +557,12 @@ const runHistory = async (
       origin: side.name,
       author,
       parentId: parent?.id ?? null,
-      text: label,
+      versions: [label],
+      isRedacted: false,
       arrivedText: null,
       isHeard: false,
       isModerated: false,
-      isSentTooLate: false,
+      isLeaked: false,
     });
   };
 
@@ -586,6 +599,8 @@ const runHistory = async (
 
       if (isUnheard(reply)) {
         current.reach(STATES.parentGoneUnheard);
+      } else if (reply.id === current.inFlight) {
+        current.reach(STATES.parentGoneDuringSend);
       } else if (reply.arrivedText === null) {
         current.reach(STATES.parentGone);
       }
@@ -619,15 +634,18 @@ const runHistory = async (
 
     if (op.do === "edit") {
       edits += 1;
-      message.text = `${message.label} v${edits}`;
 
-      return side.service.editMessage(message.author, target.id, [textPart(message.text)]);
+      const text = `${message.label} v${edits}`;
+
+      message.versions.push(text);
+
+      return side.service.editMessage(message.author, target.id, [textPart(text)]);
     }
 
     reportParentGone(op.on, target.id);
 
     if (isOwn) {
-      message.text = null;
+      message.isRedacted = true;
 
       return side.service.redactMessage(message.author, target.id);
     }
@@ -743,13 +761,14 @@ const drive = async (
     observe(
       "deliveries",
       [...current.messages.values()].map(
-        ({ label, text, arrivedText, isHeard, isModerated, isSentTooLate }) => ({
+        ({ label, origin, versions, isRedacted, arrivedText, isHeard, isModerated, isLeaked }) => ({
           label,
-          text,
+          origin,
+          text: isRedacted ? null : versions.at(-1),
           arrivedText,
           isHeard,
           isModerated,
-          isSentTooLate,
+          isLeaked,
         }),
       ),
     );
@@ -773,15 +792,15 @@ const at = (trace: readonly Observation[], checkpoint: string): unknown =>
 const judge = (
   message: Seen,
   copies: readonly Seen[],
-  { text, arrivedText, isHeard, isModerated, isSentTooLate }: Facts,
+  { text, arrivedText, isHeard, isModerated, isLeaked }: Facts,
   isParentGone: boolean,
 ): string | null => {
   if (message.text !== text) {
     return "the original isn't what its author wrote";
   }
 
-  if (isSentTooLate) {
-    return "a message was sent after it or its parent was redacted";
+  if (isLeaked) {
+    return "the side sent what it had to withhold, or what nobody wrote";
   }
 
   const [copy] = copies;
@@ -796,6 +815,10 @@ const judge = (
     return "the peer has two copies of a message";
   }
 
+  if (arrivedText === null) {
+    return "the peer has a message that never arrived";
+  }
+
   if (copy.under !== message.under || copy.by !== `${message.by} (${message.origin})`) {
     return "the copy has another author or parent";
   }
@@ -808,7 +831,7 @@ const judge = (
     return "the copy was redacted by nobody";
   }
 
-  // Edits of a reply are withheld if its parent was redacted before the sender heard of its arrival.
+  // The sender withholds the reply and its edits when it would have to send the reply again.
   const expected = isParentGone && !isHeard ? arrivedText : text;
 
   return copy.text === expected ? null : "the copy isn't the right version";
@@ -820,18 +843,18 @@ const checkCopies = (
   peer: readonly Seen[],
   facts: readonly Facts[],
 ): Verdict => {
-  for (const message of own.filter((candidate) => candidate.origin === origin)) {
-    const copies = peer.filter(({ label }) => label === message.label);
-    const delivery = facts.find(({ label }) => label === message.label);
-    const parent = own.find(({ label }) => label === message.under);
+  for (const delivery of facts.filter((candidate) => candidate.origin === origin)) {
+    const copies = peer.filter(({ label }) => label === delivery.label);
+    const [message, second] = own.filter(({ label }) => label === delivery.label);
+    const parent = own.find(({ label }) => label === message?.under);
 
     const detail =
-      delivery === undefined
-        ? "nobody knows about a message"
+      message === undefined || second !== undefined
+        ? "the original is gone or doubled"
         : judge(message, copies, delivery, parent?.text === null);
 
     if (detail !== null) {
-      return violation(peerOf(origin), detail, LAW, { actual: copies, expected: message });
+      return violation(peerOf(origin), detail, LAW, { actual: copies, expected: message ?? null });
     }
   }
 
@@ -955,7 +978,17 @@ const constructed = [
   },
   {
     enters: STATES.parentGone,
-    ops: [post("acme"), flush("acme"), post("acme", 0), redact("acme")],
+    ops: [post("acme"), flush("acme"), post("acme", 0), redact("acme"), flush("acme"), edit("acme")],
+  },
+  {
+    enters: STATES.parentGoneDuringSend,
+    ops: [
+      post("acme"),
+      flush("acme"),
+      post("acme", 0),
+      during("acme", "request", redact("acme")),
+      edit("acme"),
+    ],
   },
   {
     enters: STATES.parentGoneUnheard,
@@ -994,7 +1027,7 @@ oracleProperty({
   id: LAW,
   law: {
     statement:
-      "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order. A copy whose delivery the sender heard of follows every later change, and it has no content exactly when its author or the peer's moderator redacted it. Nothing is sent after it or its parent was redacted, and the originals stay as their authors wrote them.",
+      "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order. A copy whose delivery the sender heard of follows every later change, and it has no content exactly when its author or the peer's moderator redacted it. No post is sent after it or its parent was redacted, no edit of a post that was withheld, and the originals stay as their authors wrote them.",
     authority: "docs/spec/connect.md (What is shared; Delivery)",
     limits: "Text messages, two hosts per side on one database, and a link that works in the end.",
   },
@@ -1046,7 +1079,7 @@ oracleProperty({
     {
       name: "rejects a reply that is sent after its parent was redacted",
       law: LAW,
-      difference: "after it or its parent was redacted",
+      difference: "had to withhold",
       history: { constructed: STATES.parentGone },
       corrupt: (trace) =>
         trace.map((observation) =>
@@ -1055,7 +1088,7 @@ oracleProperty({
                 ...observation,
                 value: decodeFacts(observation.value).map((facts) => ({
                   ...facts,
-                  isSentTooLate: facts.label === "m2",
+                  isLeaked: facts.label === "m2",
                 })),
               }
             : observation,
@@ -1070,6 +1103,23 @@ oracleProperty({
         "globex",
         withText(({ text }) => (text === null ? null : "m2 v1")),
       ),
+    },
+    {
+      name: "rejects a copy without content of a reply that was withheld",
+      law: LAW,
+      difference: "never arrived",
+      history: { constructed: STATES.parentGone },
+      corrupt: corrupt("globex", (seen) => [
+        ...seen,
+        { label: "m2", origin: "acme", by: "member (acme)", under: "m1", text: null },
+      ]),
+    },
+    {
+      name: "rejects a missing original",
+      law: LAW,
+      difference: "gone or doubled",
+      history: { constructed: STATES.busy },
+      corrupt: corrupt("acme", (seen) => seen.slice(1)),
     },
     {
       name: "rejects an original that the peer's moderator redacted",
