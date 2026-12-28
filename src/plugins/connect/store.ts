@@ -151,7 +151,7 @@ const recordConnection = async (
 
   if (taken !== undefined) {
     throw new Error(
-      `connect: "${taken.id}" already shares channel ${taken.channel_id}; a new connection needs a new id and a new channel`,
+      `connect: "${taken.id}" already belongs to channel ${taken.channel_id}; use an id and a channel that no other connection has used`,
     );
   }
 

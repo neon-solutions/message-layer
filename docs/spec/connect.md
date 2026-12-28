@@ -101,6 +101,7 @@ Threads are matched by their parent message. If one side has several threads on 
 
 - Each connection has an `app` actor named `<peer name> (connect)`. It is a member of the channel, so the member list shows that the channel is shared. Removing it pauses sharing in both directions until it is added back.
 - Each remote author gets a local actor of the same type, created on their first message and added to the channel.
+- Both keep the name they were created with. Changing `peer.name` or the remote author's name later doesn't rename them.
 - Removing a remote author from the channel blocks them. Their next messages are rejected and counted in the sender's `status()`.
 - Received parts carry `payload.connect = { id, peer, author }`, so a reader of the message can tell where it came from.
 

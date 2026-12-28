@@ -897,10 +897,10 @@ describe("overlapping work", () => {
     expect(await acme.service.listChannelMembers(acme.admin, acme.channelId)).toHaveLength(2);
 
     await expect(open("acme-initech")).rejects.toThrow(
-      `"acme-globex" already shares channel ${acme.channelId}`,
+      `"acme-globex" already belongs to channel ${acme.channelId}`,
     );
     const general = await acme.service.createChannel(acme.admin, "general");
-    await expect(open(CONNECTION_ID, general)).rejects.toThrow("already shares channel");
+    await expect(open(CONNECTION_ID, general)).rejects.toThrow("already belongs to channel");
     await open(CONNECTION_ID);
   });
 
@@ -914,7 +914,7 @@ describe("overlapping work", () => {
       privateKey: acme.keys.privateKey,
       connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
     });
-    await expect(replace).rejects.toThrow("already shares channel");
+    await expect(replace).rejects.toThrow("already belongs to channel");
   });
 
   test("a reply finds its parent when both sides use the same id for different messages", async () => {
