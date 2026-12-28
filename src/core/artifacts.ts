@@ -46,8 +46,15 @@ const persistArtifactInTx = (
     readonly size: number;
   },
 ) =>
-  deps.db.tx((tx) =>
+  deps.db.orgTx(params.principal.orgId, (tx) =>
     Effect.gen(function* () {
+      yield* deps.privacy.assertStreamReadable(
+        params.principal,
+        params.input.streamId,
+        params.streamType,
+        tx,
+      );
+
       const first = yield* deps.grants.consumeGrantInTx(tx, {
         principal: params.principal,
         capability: "artifact:register",
@@ -297,14 +304,20 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
 
     const deletedAt = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const current = yield* loadArtifactRow(tx, principal.orgId, artifactId);
+
+        if (current.deleted) {
+          return [];
+        }
+
         yield* tx.query(
           "UPDATE artifacts SET deleted=1, deleted_at=?, deleted_by_actor_id=? WHERE id=? AND org_id=?",
           [deletedAt, principal.actorId, artifactId, principal.orgId],
         );
 
-        return yield* deps.emitter.emit(tx, {
+        const deleted = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: row.streamId,
           eventType: "artifact.deleted",
@@ -318,10 +331,12 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
             reason: resolvedReason,
           },
         });
+
+        return [deleted];
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
   });
 
 export type ArtifactApi = {

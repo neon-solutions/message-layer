@@ -58,7 +58,7 @@ export const resolveCommandRegisterRequest = Effect.fn(
   const commandId = Predicate.isString(input.context.commandId) ? input.context.commandId : null;
   const now = yield* deps.clockId.nowIso;
 
-  const events = yield* deps.db.tx((tx) =>
+  const events = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
     Effect.gen(function* () {
       const updated = yield* tx.queryRows(
         "UPDATE permission_requests SET status=?,resolution_notes=?,resolver_actor_id=?,resolved_at=? WHERE id=? AND org_id=? AND status='open' RETURNING id",
@@ -138,7 +138,7 @@ export const resolveStandardRequest = Effect.fn("permission_requests.resolve_sta
   const newGrantId = input.approve ? yield* deps.clockId.nextId : null;
   const now = yield* deps.clockId.nowIso;
 
-  const events = yield* deps.db.tx((tx) =>
+  const events = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
     Effect.gen(function* () {
       const updated = yield* tx.queryRows(
         "UPDATE permission_requests SET status=?,resolution_notes=?,resolver_actor_id=?,grant_id=?,resolved_at=? WHERE id=? AND org_id=? AND status='open' RETURNING id",

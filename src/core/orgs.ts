@@ -166,7 +166,10 @@ const deleteOrgOp = (deps: OrgDeps) =>
     }
 
     const deletedAt = yield* deps.clockId.nowIso;
-    const deletedCounts = yield* deps.db.tx((tx) => deleteOrgRowsInTx(tx, orgId));
+
+    const deletedCounts = yield* deps.db.orgTx(orgId, (tx) =>
+      deleteOrgRowsInTx(tx, orgId),
+    );
 
     // Delete blobs only after the SQL transaction commits so a rolled-back
     // org deletion never leaves live artifact rows pointing at missing blobs.
@@ -223,17 +226,11 @@ const createActorOp = (deps: OrgDeps) =>
       return yield* ValidationFailedError.make({ message: "displayName is required" });
     }
 
-    const orgRow = yield* deps.db.queryOne("SELECT 1 FROM organizations WHERE id=?", [orgId]);
-
-    if (orgRow === null) {
-      return yield* ResourceNotFoundError.make({ message: `org not found: ${orgId}` });
-    }
-
     const actorId = yield* deps.clockId.nextId;
     const membershipId = yield* deps.clockId.nextId;
     const now = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(orgId, (tx) =>
       Effect.gen(function* () {
         yield* tx.query(
           "INSERT INTO actors(id,org_id,type,display_name,created_at) VALUES (?,?,?,?,?)",
@@ -250,6 +247,10 @@ const createActorOp = (deps: OrgDeps) =>
           payload: { orgId, actorId, role: "member", scope: "org" },
         });
       }),
+    ).pipe(
+      Effect.catchTag("PermissionDeniedError", () =>
+        Effect.fail(ResourceNotFoundError.make({ message: `org not found: ${orgId}` })),
+      ),
     );
 
     yield* deps.bus.publish(event);

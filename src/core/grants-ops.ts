@@ -270,7 +270,7 @@ export const createGrantOp = (deps: GrantDeps) => {
     const grantId = yield* deps.clockId.nextId;
     const createdAt = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
       insertGrant(tx, {
         grantId,
         orgId: input.principal.orgId,
@@ -324,24 +324,19 @@ export const revokeGrantOp = (deps: GrantDeps) => {
     yield* deps.privacy.assertOrgActor(principal);
     yield* requireGrantCreate(principal);
 
-    const existing = yield* deps.db.queryRowOne(
-      "SELECT id FROM grants WHERE id=? AND org_id=?",
-      [grantId, principal.orgId],
-      IdRowSchema,
-    );
-
-    if (existing === null) {
-      return yield* ResourceNotFoundError.make({ message: `grant not found: ${grantId}` });
-    }
-
     const now = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        yield* tx.query(
-          "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE id=? AND org_id=?",
+        const revoked = yield* tx.queryRowOne(
+          "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE id=? AND org_id=? RETURNING id",
           [now, principal.actorId, reason ?? "", grantId, principal.orgId],
+          IdRowSchema,
         );
+
+        if (revoked === null) {
+          return yield* ResourceNotFoundError.make({ message: `grant not found: ${grantId}` });
+        }
 
         return yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
@@ -372,31 +367,20 @@ export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
     yield* requireGrantCreate(principal);
     yield* assertActorInPrincipalOrg(deps, principal, actorId);
 
-    const activeRows = yield* deps.db.queryRows(
-      "SELECT id FROM grants WHERE org_id=? AND actor_id=? AND active=1",
-      [principal.orgId, actorId],
-      IdRowSchema,
-    );
-
-    const ids = activeRows.map((row) => row.id);
-
-    if (ids.length === 0) {
-      return { revokedGrantIds: [] };
-    }
-
     const now = yield* deps.clockId.nowIso;
 
-    const events = yield* deps.db.tx((tx) =>
-      Effect.forEach(
-        ids,
-        (id) =>
-          Effect.gen(function* () {
-            yield* tx.query(
-              "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE id=? AND org_id=?",
-              [now, principal.actorId, reason ?? "", id, principal.orgId],
-            );
+    const { ids, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
+      Effect.gen(function* () {
+        const revoked = yield* tx.queryRows(
+          "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE org_id=? AND actor_id=? AND active=1 RETURNING id",
+          [now, principal.actorId, reason ?? "", principal.orgId, actorId],
+          IdRowSchema,
+        );
 
-            return yield* deps.emitter.emit(tx, {
+        const revokedEvents = yield* Effect.forEach(
+          revoked,
+          ({ id }) =>
+            deps.emitter.emit(tx, {
               orgId: principal.orgId,
               eventType: "grant.revoked",
               payload: {
@@ -407,10 +391,12 @@ export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
                 reason: reason ?? "",
                 bulk: true,
               },
-            });
-          }),
-        { concurrency: 1 },
-      ),
+            }),
+          { concurrency: 1 },
+        );
+
+        return { ids: revoked.map((row) => row.id), events: revokedEvents };
+      }),
     );
 
     yield* deps.bus.publishAll(events);

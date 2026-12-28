@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect";
-import type { SqlTransaction } from "./db.js";
+import type { SqlReader, SqlTransaction } from "./db.js";
 import { PermissionDeniedError } from "./errors.js";
 import type { CommandPartInput, MentionPartInput } from "./messages-parts.js";
 import type { MessageDeps } from "./messages-read.js";
@@ -7,7 +7,7 @@ import type { MessagePart, Principal, StreamType } from "./schemas.js";
 import type { AppendMessageInput, AppendMessageSuccess, DomainEvent } from "./types.js";
 import { stableJson } from "./utils.js";
 
-export const ExistingMessageRowSchema = Schema.Struct({
+const ExistingMessageRowSchema = Schema.Struct({
   id: Schema.String,
   stream_seq: Schema.Finite,
 });
@@ -255,6 +255,26 @@ const insertMessageTargetsInTx = (
     );
   });
 
+/** The message this idempotency key already names, for the author and stream it was first used in. */
+export const findReplayedMessage = (
+  db: SqlReader,
+  principal: Principal,
+  input: AppendMessageInput,
+) =>
+  db
+    .queryRowOne(
+      "SELECT id,stream_seq FROM messages WHERE org_id=? AND stream_id=? AND actor_id=? AND idempotency_key=?",
+      [principal.orgId, input.streamId, principal.actorId, input.idempotencyKey],
+      ExistingMessageRowSchema,
+    )
+    .pipe(
+      Effect.map((row): AppendMessageSuccess | null =>
+        row === null
+          ? null
+          : { messageId: row.id, streamSeq: row.stream_seq, idempotent: true },
+      ),
+    );
+
 export const insertMessageInTx = (
   deps: MessageDeps,
   tx: SqlTransaction,
@@ -268,28 +288,19 @@ export const insertMessageInTx = (
   },
 ) =>
   Effect.gen(function* () {
-    const existing = yield* tx.queryRowOne(
-      "SELECT id,stream_seq FROM messages WHERE org_id=? AND stream_id=? AND actor_id=? AND idempotency_key=?",
-      [
-        params.principal.orgId,
-        params.input.streamId,
-        params.principal.actorId,
-        params.input.idempotencyKey,
-      ],
-      ExistingMessageRowSchema,
+    yield* deps.privacy.assertStreamReadable(
+      params.principal,
+      params.input.streamId,
+      params.streamType,
+      tx,
     );
 
-    if (existing !== null) {
+    const replayed = yield* findReplayedMessage(tx, params.principal, params.input);
+
+    if (replayed !== null) {
       const emptyEvents: readonly DomainEvent[] = [];
 
-      return {
-        result: {
-          messageId: existing.id,
-          streamSeq: existing.stream_seq,
-          idempotent: true,
-        } satisfies AppendMessageSuccess,
-        events: emptyEvents,
-      };
+      return { result: replayed, events: emptyEvents };
     }
 
     const extraEvents = yield* consumeAppendGrantsInTx(deps, tx, {

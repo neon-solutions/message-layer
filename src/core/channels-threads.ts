@@ -122,8 +122,10 @@ export const createThreadOp = (deps: ChannelDeps) =>
     const threadId = yield* deps.clockId.nextId;
     const now = yield* deps.clockId.nowIso;
 
-    const events = yield* deps.db.tx((tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        yield* deps.privacy.assertStreamReadable(principal, channelId, "channel", tx);
+
         const consume = yield* deps.grants.consumeGrantInTx(tx, {
           principal,
           capability: "thread:create",

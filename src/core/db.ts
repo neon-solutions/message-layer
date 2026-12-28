@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Predicate, Schema } from "effect";
 import type { AcquiredTxClient, DbClient, QueryResultRow, SqlDatabase, SqlValue } from "../db.js";
-import { DatabaseError } from "./errors.js";
+import { DatabaseError, PermissionDeniedError } from "./errors.js";
 
 const toSanitizedDbCause = (cause: unknown): { readonly code?: string; readonly message: string } => {
   const message = cause instanceof Error ? cause.message : String(cause);
@@ -34,6 +34,9 @@ export type SqlTransaction = {
   ) => Effect.Effect<A | null, DatabaseError>;
   readonly rawClient: DbClient;
 };
+
+/** The reads that behave the same on the pool and inside a transaction. */
+export type SqlReader = Omit<SqlTransaction, "rawClient">;
 
 const decodeRow = <A, I>(
   row: QueryResultRow,
@@ -155,6 +158,28 @@ const runTransaction = <A, E>(
     releaseConnection,
   ).pipe(Effect.withSpan("db.tx"));
 
+const runOrgTransaction = <A, E>(
+  db: SqlDatabase,
+  orgId: string,
+  fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
+): Effect.Effect<A, E | DatabaseError | PermissionDeniedError> =>
+  runTransaction(db, (tx) =>
+    // NO KEY UPDATE conflicts with itself but not with the KEY SHARE lock that a foreign key to
+    // the org takes, so plugin tables that reference organizations don't wait for core writes.
+    Effect.gen(function* () {
+      const org = yield* tx.queryOne(
+        "SELECT 1 FROM organizations WHERE id=? FOR NO KEY UPDATE",
+        [orgId],
+      );
+
+      if (org === null) {
+        return yield* PermissionDeniedError.make({ message: "actor is not in org" });
+      }
+
+      return yield* fn(tx);
+    }),
+  ).pipe(Effect.withSpan("db.org_tx"));
+
 export type DatabaseApi = {
   readonly raw: SqlDatabase;
   readonly query: (
@@ -178,6 +203,15 @@ export type DatabaseApi = {
   readonly tx: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
   ) => Effect.Effect<A, E | DatabaseError>;
+  /**
+   * Runs `fn` while no other `orgTx` of the same org runs. Every event extends the org's audit
+   * hash chain, so two writes of one org can never commit side by side. What `fn` reads through
+   * `tx` stays true until it commits; a check made before `orgTx` can be stale by then.
+   */
+  readonly orgTx: <A, E>(
+    orgId: string,
+    fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E | DatabaseError | PermissionDeniedError>;
 };
 
 export class DatabaseService extends Context.Service<DatabaseService, DatabaseApi>()(
@@ -194,6 +228,8 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
         queryRows: base.queryRows,
         queryRowOne: base.queryRowOne,
         tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) => runTransaction(db, fn),
+        orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+          runOrgTransaction(db, orgId, fn),
       };
     });
 

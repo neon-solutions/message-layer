@@ -40,8 +40,8 @@ importers:
         specifier: 1.96.0
         version: 1.96.0
       '@tanstack/oracles':
-        specifier: 0.0.1
-        version: 0.0.1(fast-check@4.11.0)(vitest@5.1.2)
+        specifier: 0.0.11
+        version: 0.0.11(fast-check@4.11.0)(vitest@5.1.2)
       '@types/node':
         specifier: 22.16.5
         version: 22.16.5
@@ -1466,8 +1466,8 @@ packages:
     resolution: {integrity: sha512-O/IEdcCUKkubz60tFbGA7ceITTAJsty+lBjNoorP4Z6XRqaFb/OjQjZODophEcuq68nKm6/0r+6/lLQ+XVpk8g==}
     engines: {node: '>=18.0.0'}
 
-  '@tanstack/oracles@0.0.1':
-    resolution: {integrity: sha512-oXfwt6sh9jbdlacoOJQ0lEyvwuIGXparZ9YBwwvIjsAIu9eNpBImGb4TI/kO7MwEJaFrqwHgHuKiPtqRCNFXCw==}
+  '@tanstack/oracles@0.0.11':
+    resolution: {integrity: sha512-PGzjqCL+DLWbczxdS1bHztUe3sG1tJcDWByCrQCqIJXbz+Effp+UgFpc8XwgFaf0oBSVGgmwoTz93VMbhsf2iw==}
     engines: {node: '>=20'}
     hasBin: true
     peerDependencies:
@@ -2224,11 +2224,6 @@ packages:
 
   typescript@5.8.3:
     resolution: {integrity: sha512-p1diW6TqL9L07nNxvRMM7hMMw4c5XOo/1ibL4aAIGmSAt9slTE1Xgw5KWuof2uTOvCg9BY7ZRi+GaF+7sfgPeQ==}
-    engines: {node: '>=14.17'}
-    hasBin: true
-
-  typescript@5.9.3:
-    resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
     engines: {node: '>=14.17'}
     hasBin: true
 
@@ -4088,10 +4083,9 @@ snapshots:
     dependencies:
       tslib: 2.8.1
 
-  '@tanstack/oracles@0.0.1(fast-check@4.11.0)(vitest@5.1.2)':
+  '@tanstack/oracles@0.0.11(fast-check@4.11.0)(vitest@5.1.2)':
     dependencies:
       fast-check: 4.11.0
-      typescript-for-tanstack-oracles: typescript@5.9.3
       vitest: 5.1.2(@types/node@22.16.5)(@vitest/coverage-v8@5.1.2)(vite@7.3.2(@types/node@22.16.5)(tsx@4.20.3)(yaml@2.8.3))
 
   '@tokenizer/inflate@0.4.1':
@@ -4918,8 +4912,6 @@ snapshots:
       fsevents: 2.3.3
 
   typescript@5.8.3: {}
-
-  typescript@5.9.3: {}
 
   uint8array-extras@1.5.0: {}
 

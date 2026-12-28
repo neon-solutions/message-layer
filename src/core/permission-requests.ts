@@ -62,7 +62,7 @@ const createRequestOp = (deps: RequestDeps) =>
     const now = yield* deps.clockId.nowIso;
     const context = input.context ?? {};
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
       Effect.gen(function* () {
         yield* tx.query(
           "INSERT INTO permission_requests(id,org_id,actor_id,action,resource_type,resource_id,status,request_context_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",

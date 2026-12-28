@@ -2,7 +2,7 @@ import { Context, Effect, Layer, Schema } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import type { RuntimeClockIdApi } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
-import type { DatabaseApi } from "./db.js";
+import type { DatabaseApi, SqlTransaction } from "./db.js";
 import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
@@ -54,7 +54,7 @@ type CommandDeps = {
 };
 
 const assertUniqueCommandRegistration = (
-  deps: CommandDeps,
+  tx: SqlTransaction,
   principal: Principal,
   name: string,
   channelId: string | null,
@@ -62,14 +62,14 @@ const assertUniqueCommandRegistration = (
   Effect.gen(function* () {
     const existing =
       channelId === null
-        ? yield* deps.db.queryOne(
+        ? yield* tx.queryOne(
             `SELECT id FROM registered_commands
               WHERE org_id=? AND owner_actor_id=? AND name=? AND channel_id IS NULL
                 AND status IN ('pending', 'active')
               LIMIT 1`,
             [principal.orgId, principal.actorId, name],
           )
-        : yield* deps.db.queryOne(
+        : yield* tx.queryOne(
             `SELECT id FROM registered_commands
               WHERE org_id=? AND owner_actor_id=? AND name=? AND channel_id=?
                 AND status IN ('pending', 'active')
@@ -102,12 +102,6 @@ const registerCommandOp = (deps: CommandDeps) =>
 
     const channelId = input.channelId ?? null;
 
-    if (channelId !== null) {
-      yield* deps.privacy.assertStreamReadable(principal, channelId, "channel");
-    }
-
-    yield* assertUniqueCommandRegistration(deps, principal, name, channelId);
-
     const argsSchema = input.argsSchema ?? {};
     const commandId = yield* deps.clockId.nextId;
     const requestId = yield* deps.clockId.nextId;
@@ -122,8 +116,14 @@ const registerCommandOp = (deps: CommandDeps) =>
       ownerActorId: principal.actorId,
     };
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        if (channelId !== null) {
+          yield* deps.privacy.assertStreamReadable(principal, channelId, "channel", tx);
+        }
+
+        yield* assertUniqueCommandRegistration(tx, principal, name, channelId);
+
         yield* tx.query(
           `INSERT INTO registered_commands(id,org_id,channel_id,name,owner_actor_id,description,args_schema_json,status,permission_request_id,created_at)
            VALUES (?,?,?,?,?,?,?,?,?,?)`,
@@ -262,7 +262,7 @@ const deleteCommandOp = (deps: CommandDeps) =>
       });
     }
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         yield* tx.query("UPDATE registered_commands SET status='disabled' WHERE id=?", [commandId]);
 

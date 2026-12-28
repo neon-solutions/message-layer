@@ -317,6 +317,30 @@ describe("command invocation — short/long form resolution", () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
+  test("a retry returns the original message after its command became ambiguous", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel();
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+    const first = await principalFor(harness.service, orgId, "first", "agent");
+    const second = await principalFor(harness.service, orgId, "second", "agent");
+    const register = async (owner: typeof first) => {
+      const { requestId } = await harness.service.registerCommand(owner, { name: "deploy" });
+      await harness.service.resolvePermissionRequest(admin, requestId, true);
+    };
+    const invoke = async () =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "command", payload: { command: "deploy" } }],
+        idempotencyKey: "deploy-1",
+      });
+
+    await register(first);
+    const original = await invoke();
+    await register(second);
+
+    expect(await invoke()).toEqual({ ...original, idempotent: true });
+  });
+
   test("long-form resolves unambiguously even when short-form is ambiguous", async () => {
     const { orgId, admin, channelId } = await bootstrapChannel("public");
 

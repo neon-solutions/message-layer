@@ -179,8 +179,10 @@ export const updateCursorOp = (deps: MessageDeps) =>
     const cursorId = yield* deps.clockId.nextId;
     const now = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+
         yield* tx.query(
           `INSERT INTO cursors(id,org_id,actor_id,stream_id,last_seen_seq,last_ack_seq,updated_at)
            VALUES (?,?,?,?,?,?,?)

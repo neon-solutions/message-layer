@@ -46,7 +46,7 @@ const registerClientOp = (deps: ClientDeps) =>
     const clientId = yield* deps.clockId.nextId;
     const now = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         yield* tx.query(
           "INSERT INTO clients(id,org_id,actor_id,endpoint,metadata_json,created_at) VALUES (?,?,?,?,?,?)",
@@ -108,20 +108,24 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
 
     const promotedAt = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
-      deps.emitter.emit(tx, {
-        orgId: principal.orgId,
-        streamId: input.sourceStreamId,
-        eventType: "memory.promoted",
-        payload: {
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
+      Effect.gen(function* () {
+        yield* deps.privacy.assertStreamReadable(principal, input.sourceStreamId, streamType, tx);
+
+        return yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
-          memoryId: input.memoryId,
-          sourceStreamId: input.sourceStreamId,
-          sourceStreamType: streamType,
-          promotedByActorId: principal.actorId,
-          summary: input.summary ?? null,
-          promotedAt,
-        },
+          streamId: input.sourceStreamId,
+          eventType: "memory.promoted",
+          payload: {
+            orgId: principal.orgId,
+            memoryId: input.memoryId,
+            sourceStreamId: input.sourceStreamId,
+            sourceStreamType: streamType,
+            promotedByActorId: principal.actorId,
+            summary: input.summary ?? null,
+            promotedAt,
+          },
+        });
       }),
     );
 
