@@ -124,25 +124,30 @@ export const subscribeOp = (deps: MessageDeps) =>
       readonly limit?: number;
     } = {},
   ) {
-    yield* deps.privacy.assertOrgActor(principal);
-
-    const streamType =
-      options.streamType === undefined
-        ? yield* deps.privacy.inferStreamType(streamId)
-        : yield* decodeStreamType(options.streamType);
-
-    yield* deps.privacy.assertStreamReadable(principal, streamId, streamType);
-
     const fromSeq = options.fromSeq ?? 0;
     const limit = Math.min(Math.max(options.limit ?? 200, 1), MAX_LIST_LIMIT * 2);
 
-    const rows = yield* deps.db.queryRows(
-      `SELECT event_type,payload_json,stream_seq,created_at FROM events
-       WHERE org_id=? AND stream_id=? AND COALESCE(stream_seq,0)>?
-       ORDER BY COALESCE(stream_seq,0) ASC, created_at ASC
-       LIMIT ?`,
-      [principal.orgId, streamId, fromSeq, limit],
-      SubscribedEventRowSchema,
+    // One snapshot, or the events could be newer than the access check.
+    const rows = yield* deps.db.snapshot((tx) =>
+      Effect.gen(function* () {
+        yield* deps.privacy.assertOrgActor(principal, tx);
+
+        const streamType =
+          options.streamType === undefined
+            ? yield* deps.privacy.inferStreamType(streamId, tx)
+            : yield* decodeStreamType(options.streamType);
+
+        yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+
+        return yield* tx.queryRows(
+          `SELECT event_type,payload_json,stream_seq,created_at FROM events
+           WHERE org_id=? AND stream_id=? AND COALESCE(stream_seq,0)>?
+           ORDER BY COALESCE(stream_seq,0) ASC, created_at ASC
+           LIMIT ?`,
+          [principal.orgId, streamId, fromSeq, limit],
+          SubscribedEventRowSchema,
+        );
+      }),
     );
 
     return rows.map((row): DomainEvent => ({

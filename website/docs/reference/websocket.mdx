@@ -26,7 +26,7 @@ Every frame is a UTF-8 JSON object:
 | `type` | Fields | Behavior |
 | --- | --- | --- |
 | `subscribe` | `streamId: string`, `streamType?: "channel" \| "thread"`, `fromSeq?: number` | Checks stream privacy, replays up to 200 durable events with non-null `streamSeq > fromSeq` from SQL, then streams live events from the in-process `EventBus` |
-| `unsubscribe` | `streamId: string` | Stops live forwarding for `streamId` and replies with `unsubscribed` |
+| `unsubscribe` | `streamId: string` | Stops live forwarding for `streamId` and replies with `unsubscribed`, after any replay in progress |
 | `ping` | none | Replies with `{ "type": "pong" }` |
 
 ## Server-to-client frames
@@ -42,6 +42,8 @@ Every frame is a UTF-8 JSON object:
 
 ## Delivery semantics
 
+- Live events follow the replay in the order they were published. An event that commits while the replay is on its way is delivered after it. So is an event without a `streamSeq`, such as a redaction. Events without a `streamSeq` from before you subscribed are not replayed.
+- The server handles the `subscribe` and `unsubscribe` frames of one stream in the order you send them. No event of the stream follows `unsubscribed` until you subscribe again.
 - Subscribing to a private channel or thread you do not belong to emits an `error` frame with `code: "PERMISSION_DENIED"` and leaves the connection open for other streams.
 - If read access to an active subscription is revoked mid-stream, the server emits an `error` frame (`code: "PERMISSION_DENIED"`, `streamId`) followed by `unsubscribed` and drops only that subscription.
 - WebSocket replay returns at most 200 events per `subscribe` frame. If a client is more than 200 events behind, catch up first with `GET /v1/streams/:streamId/subscribe` (`listStreamEvents`), paging with `fromSeq: lastStreamSeq - 1` when a full 200-event page is returned, before subscribing live.
