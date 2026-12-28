@@ -119,7 +119,7 @@ test.each([
   ["durable-streams", "/du/durable-stream-", ""],
   ["durable-streams-storage", "/dss/", "/manifest.json"],
 ] as const)("a close that %s can't back up is finished by the next close", async (plugin, before, after) => {
-  const { append, call, orgId, path, storage } = await openStream(plugin);
+  const { append, call, grantWrite, orgId, path, storage } = await openStream(plugin);
   const key = `${orgId}${before}${path.slice(1)}${after}`;
 
   await append("a");
@@ -136,7 +136,7 @@ test.each([
   const backup = await storage.get(key);
 
   expect(backup).not.toBeNull();
-  expect(await call("POST", `${path}/close`)).toEqual(again);
+  expect(await call("POST", `${path}/close`, {}, await grantWrite())).toEqual(again);
   expect(await storage.get(key)).toEqual(backup);
 });
 
@@ -146,7 +146,11 @@ test("a close replaces a manifest that misses chunks", async () => {
 
   await append("a");
   await append("b");
-  await storage.put(key, Buffer.from('{"chunkCount":1}'), { contentType: "application/json" });
+  await storage.put(
+    key,
+    Buffer.from('{"chunkCount":1,"closedAt":"2026-12-01T00:00:00.000Z"}'),
+    { contentType: "application/json" },
+  );
   expect((await call("POST", `${path}/close`)).status).toBe(200);
 
   const manifest = await storage.get(key);
@@ -154,7 +158,7 @@ test("a close replaces a manifest that misses chunks", async () => {
   expect(JSON.parse(String(manifest?.content))).toMatchObject({ chunkCount: 2, byteCount: 2 });
 });
 
-test("a close succeeds while another one is halfway through writing the manifest's files", async () => {
+test("a close replaces a manifest that a crash left half written", async () => {
   const folder = await mkdtemp(join(tmpdir(), "stream-commits-"));
 
   try {

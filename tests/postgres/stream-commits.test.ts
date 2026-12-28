@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import { assert, asyncProperty } from "fast-check";
 import type { Observation } from "@tanstack/oracles";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
@@ -137,5 +138,48 @@ test("a commit that waits for an upload holds up nobody else in the org", async 
   } finally {
     storage.finish.resolve(undefined);
     await slow.close();
+  }
+});
+
+/** Storage that takes a while and counts the uploads of one object that overlap. */
+class OverlapCounter extends InMemoryStorageAdapter {
+  public overlaps = 0;
+  private readonly uploading = new Set<string>();
+
+  public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
+    const [key] = args;
+
+    this.overlaps += this.uploading.has(key) ? 1 : 0;
+    this.uploading.add(key);
+    await setTimeout(20);
+    this.uploading.delete(key);
+    await super.put(...args);
+  }
+}
+
+const close = { kind: "close" } as const;
+
+// Files, unlike objects, get garbled when two writers have them open at once.
+test.each(["rows", "objects"] as const)("requests at once never write one backup of %s together", async (store) => {
+  const storage = new OverlapCounter();
+  const counted = await openServers(db, storage);
+
+  try {
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await expectSerial(
+        {
+          store,
+          rounds: [
+            [{ kind: "append", chunks: 2 }],
+            [close, { kind: "commit", by: "owner", key: "default" }, close, close],
+          ],
+        },
+        counted,
+      );
+    }
+
+    expect(storage.overlaps).toBe(0);
+  } finally {
+    await counted.close();
   }
 });

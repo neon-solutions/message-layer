@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Option, Schema } from "effect";
 import type { DbClient } from "../../db.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import type { StorageAdapter } from "../../storage.js";
@@ -229,34 +229,52 @@ export const closeDssStreamTx = async (
     return { ...locked, status: "closed", updated_at: now, closed_at: now };
   });
 
+const decodeManifest = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ closedAt: NullableString })),
+);
+
 /**
- * Stores the manifest of a closed stream. The stream gets no more chunks, so every close stores the
- * same counts, and the next close can still do it when the storage fails.
+ * Stores the manifest of a closed stream, unless this close has one. The stream gets no more chunks,
+ * so the next close can still do it when the storage fails. Holds the stream's lock, because two
+ * closes that write the same file at once can garble it.
  */
-export const storeDssManifest = async (
-  row: DssStreamRow,
+export const ensureDssManifest = async (
+  closed: DssStreamRow,
   principal: Principal,
   ctx: PluginRuntimeContext,
-): Promise<void> => {
-  const manifest = {
-    streamId: row.id,
-    orgId: row.org_id,
-    actorId: principal.actorId,
-    contentType: row.content_type,
-    chunkCount: row.chunk_count,
-    byteCount: row.byte_count,
-    targetStreamId: row.target_stream_id,
-    targetStreamType: row.target_stream_type,
-    metadata: safeJsonObject(row.metadata_json),
-    closedAt: row.closed_at,
-  };
+): Promise<void> =>
+  ctx.db.tx(async (tx) => {
+    await lockDssStream(tx, closed.id);
 
-  await ctx.service.storage.put(
-    dssManifestKey(row.org_id, row.id),
-    Buffer.from(JSON.stringify(manifest), "utf8"),
-    { contentType: "application/json" },
-  );
-};
+    const { storage } = ctx.service;
+    const key = dssManifestKey(closed.org_id, closed.id);
+
+    // One that a crash left half written can't be read, and is replaced.
+    const stored = await storage.get(key).catch(() => null);
+    const manifest = decodeManifest(stored?.content.toString("utf8"));
+
+    // An earlier close that failed can have left a manifest with fewer chunks.
+    if (Option.exists(manifest, ({ closedAt }) => closedAt === closed.closed_at)) {
+      return;
+    }
+
+    const content = {
+      streamId: closed.id,
+      orgId: closed.org_id,
+      actorId: principal.actorId,
+      contentType: closed.content_type,
+      chunkCount: closed.chunk_count,
+      byteCount: closed.byte_count,
+      targetStreamId: closed.target_stream_id,
+      targetStreamType: closed.target_stream_type,
+      metadata: safeJsonObject(closed.metadata_json),
+      closedAt: closed.closed_at,
+    };
+
+    await storage.put(key, Buffer.from(JSON.stringify(content), "utf8"), {
+      contentType: "application/json",
+    });
+  });
 
 /**
  * Posts all chunks as one message and marks the stream committed, in one transaction. Answers

@@ -245,7 +245,7 @@ const handleClose = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respon
     return c.json({
       durableStreamId: streamId,
       status: closed.status,
-      backupKey: await ensureDurableBackup(closed, deps.ctx),
+      backupKey: closed.backup_key ?? (await ensureDurableBackup(streamId, deps.ctx)),
       offset: closed.latest_offset,
     });
   });
@@ -282,7 +282,7 @@ const handleCommit = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respo
       return c.json({ error: "stream not found", code: "NOT_FOUND" }, 404);
     }
 
-    const backupKey = await ensureDurableBackup(committed, deps.ctx);
+    const backupKey = committed.backup_key ?? (await ensureDurableBackup(streamId, deps.ctx));
 
     return c.json({
       durableStreamId: streamId,

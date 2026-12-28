@@ -3,6 +3,7 @@ import { Schema } from "effect";
 import type { DbClient } from "../../db.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { deriveStorageKey } from "../../storage.js";
+import type { StorageAdapter } from "../../storage.js";
 import { PermissionError, StreamTypeSchema, ValidationError } from "../../types.js";
 import type { AppendMessageSuccess, Principal, StreamType } from "../../types.js";
 import { hasOrgCapability } from "../org-capability.js";
@@ -231,9 +232,10 @@ export const appendDurableChunksTx = async (
 
 const backupDurableStream = async (
   streamRow: DurableStreamRow,
-  ctx: PluginRuntimeContext,
+  tx: DbClient,
+  storage: StorageAdapter,
 ): Promise<string> => {
-  const chunks = await readAllDurableChunks(ctx.db, streamRow.id);
+  const chunks = await readAllDurableChunks(tx, streamRow.id);
 
   const backupPayload = {
     stream: {
@@ -258,7 +260,7 @@ const backupDurableStream = async (
 
   const key = deriveStorageKey(streamRow.org_id, `durable-stream-${streamRow.id}`);
 
-  await ctx.service.storage.put(key, Buffer.from(JSON.stringify(backupPayload), "utf8"), {
+  await storage.put(key, Buffer.from(JSON.stringify(backupPayload), "utf8"), {
     contentType: "application/json",
   });
 
@@ -329,21 +331,23 @@ export const commitDurableStream = async (
 
 /**
  * Stores the backup of a closed or committed stream, unless it has one. The stream gets no more
- * chunks, so the next close or commit can still do it when the storage fails.
+ * chunks, so the next close or commit can still do it when the storage fails. Holds the stream's
+ * lock, because a close and a commit that write the same file at once can garble it.
  */
 export const ensureDurableBackup = async (
-  row: DurableStreamRow,
+  streamId: string,
   ctx: PluginRuntimeContext,
-): Promise<string> => {
-  if (row.backup_key !== null) {
-    return row.backup_key;
-  }
+): Promise<string> =>
+  ctx.db.tx(async (tx) => {
+    const locked = await lockDurableStream(tx, streamId);
 
-  const backupKey = await backupDurableStream(row, ctx);
+    if (locked.backup_key !== null) {
+      return locked.backup_key;
+    }
 
-  await ctx.db.tx(async (tx) =>
-    tx.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [backupKey, row.id]),
-  );
+    const backupKey = await backupDurableStream(locked, tx, ctx.service.storage);
 
-  return backupKey;
-};
+    await tx.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [backupKey, streamId]);
+
+    return backupKey;
+  });
