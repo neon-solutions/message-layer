@@ -1,11 +1,13 @@
-import { setTimeout } from "node:timers/promises";
+import { Pool } from "pg";
 import { beforeEach, expect, test } from "vitest";
 import { connect, createPostgresDatabase } from "../src/db.js";
 import { InProcessEventBus } from "../src/event-bus.js";
 import { createApp } from "../src/http.js";
 import { applyPluginsToApp } from "../src/plugins.js";
 import { neonDurableStreamsPlugin } from "../src/plugins/neon-durable-streams.js";
+import type { NeonDurableStreamsPluginOptions } from "../src/plugins/neon-durable-streams.js";
 import { MessageLayer } from "../src/service.js";
+import { openSockets, socketsToClose } from "./helpers/open-sockets.js";
 import { startLocalPostgresServer } from "./helpers/pg-wire-pglite.js";
 
 // `pg` reports a lost connection as an "error" event, which ends the process when nobody listens.
@@ -19,22 +21,27 @@ beforeEach(async () => {
 });
 
 test("the server goes away while a connection is idle", async () => {
+  const before = openSockets();
   const db = await createPostgresDatabase(postgres.connectionString);
 
   await postgres.close();
 
-  // A pool that has seen the loss opens a new connection. One that hasn't reports the lost one.
-  await setTimeout(200);
+  await socketsToClose(before);
+
+  // The pool opens a new connection.
   await expect(db.query("SELECT 1")).rejects.toThrow("ECONNREFUSED");
+  await expect(db.tx((tx) => tx.query("SELECT 1"))).rejects.toThrow("ECONNREFUSED");
   await db.close?.();
 });
 
 test("the server goes away during a transaction", async () => {
+  const before = openSockets();
   const db = await createPostgresDatabase(postgres.connectionString);
 
   await expect(
     db.tx(async (tx) => {
       await postgres.close();
+      await socketsToClose(before);
       await tx.query("SELECT 1");
     }),
   ).rejects.toThrow();
@@ -42,14 +49,20 @@ test("the server goes away during a transaction", async () => {
   await db.close?.();
 });
 
-test("the server goes away while a connection of the durable streams plugin is idle", async () => {
+const setUpDurableStreams = async (options: NeonDurableStreamsPluginOptions) => {
   const db = await connect();
   const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus });
   const app = createApp(service);
   const logs: string[] = [];
 
-  const disposePlugins = await applyPluginsToApp(
+  const close = async () => {
+    await app.dispose();
+    await service.dispose();
+    await db.close?.();
+  };
+
+  const plugins = applyPluginsToApp(
     {
       app,
       db,
@@ -64,8 +77,15 @@ test("the server goes away while a connection of the durable streams plugin is i
         plugins: [],
       },
     },
-    [neonDurableStreamsPlugin({ autoMigrate: true })],
+    [neonDurableStreamsPlugin({ ...options, autoMigrate: true })],
   );
+
+  return { plugins, logs, close };
+};
+
+test("the server goes away while a connection of the durable streams plugin is idle", async () => {
+  const { plugins, logs, close } = await setUpDurableStreams({});
+  const disposePlugins = await plugins;
 
   await postgres.close();
 
@@ -76,7 +96,19 @@ test("the server goes away while a connection of the durable streams plugin is i
     );
 
   await disposePlugins();
-  await app.dispose();
-  await service.dispose();
-  await db.close?.();
+  await close();
+});
+
+test("the server goes away while the durable streams plugin migrates", async () => {
+  const pool = new Pool({ connectionString: postgres.connectionString });
+
+  pool.on("acquire", () => {
+    void postgres.close();
+  });
+
+  const { plugins, close } = await setUpDurableStreams({ pool });
+
+  await expect(plugins).rejects.toThrow();
+  await pool.end();
+  await close();
 });

@@ -38,12 +38,6 @@ const pool = new Pool({
 
 attachDatabasePool(pool);
 
-// Neon closes idle connections when a compute scales to zero. Unheard, the event would end the
-// process.
-pool.on("error", (error) => {
-  console.error(`lost an idle Postgres connection: ${error.message}`);
-});
-
 let appPromise: Promise<NeonBaasApp> | null = null;
 
 const getApp = async (): Promise<NeonBaasApp> => {

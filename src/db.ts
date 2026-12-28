@@ -1,6 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { Result, Schema } from "effect";
 import { Pool } from "pg";
+import type { PoolClient } from "pg";
 import { formatSchemaError } from "./core/schemas.js";
 import { CORE_SCHEMA_SQL } from "./db-schema.js";
 
@@ -175,12 +176,24 @@ class PgliteClient implements SqlDatabase {
   }
 }
 
-/**
- * The pool listens to its idle connections only, so one that is lost during a transaction would end
- * the process. The next query of the transaction fails and reports the loss.
- */
 const ignoreLoss = (): void => {
-  // See above.
+  // The next query on the connection fails and reports the loss.
+};
+
+const listenToClient = (client: PoolClient): void => {
+  if (!client.listeners("error").includes(ignoreLoss)) {
+    client.on("error", ignoreLoss);
+  }
+};
+
+/**
+ * The pool listens to its idle connections only, so one that is lost while it is in use would end
+ * the process. "acquire" fires before the pool stops listening.
+ */
+export const listenToBusyConnections = (pool: Pool): void => {
+  if (!pool.listeners("acquire").includes(listenToClient)) {
+    pool.on("acquire", listenToClient);
+  }
 };
 
 class PostgresClient implements SqlDatabase {
@@ -192,6 +205,7 @@ class PostgresClient implements SqlDatabase {
 
   constructor(pool: Pool, ownsPool: boolean) {
     this.pool = pool;
+    listenToBusyConnections(pool);
     this.ownsPool = ownsPool;
   }
 
@@ -210,8 +224,6 @@ class PostgresClient implements SqlDatabase {
   public async acquireTxClient(): Promise<AcquiredTxClient> {
     const client = await this.pool.connect();
 
-    client.on("error", ignoreLoss);
-
     const txClient: DbClient = {
       query: async (sql: string, params: readonly SqlValue[] = []) => {
         const result = await client.query<QueryResultRow>(
@@ -227,7 +239,6 @@ class PostgresClient implements SqlDatabase {
       client: txClient,
       release: async (discard) => {
         client.release(discard);
-        client.off("error", ignoreLoss);
       },
     };
   }

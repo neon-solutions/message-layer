@@ -1,4 +1,3 @@
-import { setTimeout } from "node:timers/promises";
 import { Client, Pool } from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createPostgresDatabase, createPostgresDatabaseFromPool } from "../../src/db.js";
@@ -6,6 +5,7 @@ import type { DbClient, SqlDatabase } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
 import { MessageLayer } from "../../src/service.js";
 import type { Principal } from "../../src/types.js";
+import { openSockets, socketsToClose } from "../helpers/open-sockets.js";
 
 // A restart, a failover or a scale to zero closes the connections of the pool. `pg` reports each
 // as an "error" event, and Node ends the process when nobody listens. Vitest fails the run then.
@@ -39,26 +39,21 @@ const backendOf = async (client: DbClient): Promise<number> => {
 };
 
 const disconnect = async (pid: number): Promise<void> => {
+  const before = openSockets();
+
   await observer.query("SELECT pg_terminate_backend($1)", [pid]);
-
-  await expect
-    .poll(async () => {
-      const { rowCount } = await observer.query("SELECT 1 FROM pg_stat_activity WHERE pid=$1", [pid]);
-
-      return rowCount;
-    })
-    .toBe(0);
-
-  // The backend is gone before its last bytes reach this process.
-  await setTimeout(50);
+  await socketsToClose(before - 1);
 };
 
-/** The backend that waits for the org that `holder` has locked. */
+/** The backend that waits for a lock of `holder`. */
 const waitingBackend = async (): Promise<number> => {
+  const held = await holder.query<{ pid: number }>("SELECT pg_backend_pid() AS pid");
+
   const find = async () => {
     const { rows } = await observer.query<{ pid: number }>(
       `SELECT pid FROM pg_stat_activity
-        WHERE wait_event_type='Lock' AND query LIKE '%FROM organizations%FOR NO KEY UPDATE%'`,
+        WHERE datname=current_database() AND $1 = ANY(pg_blocking_pids(pid))`,
+      [held.rows.at(0)?.pid],
     );
 
     return rows.at(0)?.pid;
@@ -173,7 +168,7 @@ describe("a transaction that ran into the pool's query timeout", () => {
 
       await holder.query("BEGIN");
       await holder.query("SELECT 1 FROM organizations WHERE id=$1 FOR UPDATE", [orgId]);
-      await expect(append(service, "timed-out")).rejects.toThrow();
+      await expect(append(service, "timed-out")).rejects.toThrow("Query read timeout");
       await holder.query("ROLLBACK");
 
       await append(new MessageLayer(elsewhere, { bus: new InProcessEventBus() }), "from-elsewhere");
@@ -197,7 +192,7 @@ describe("a transaction that ran into the pool's query timeout", () => {
 
       await expect(
         db.tx((tx) => tx.query("UPDATE organizations SET name='Failed' WHERE id=?", [orgId])),
-      ).rejects.toThrow();
+      ).rejects.toThrow("Query read timeout");
 
       await holder.query("ROLLBACK");
       await db.tx((tx) => tx.query("SELECT 1"));
