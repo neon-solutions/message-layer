@@ -101,7 +101,7 @@ Threads are matched by their parent message. If one side has several threads on 
 Remote text is untrusted input. An agent that acts on channel messages should check `payload.connect`:
 
 - A remote author can't remove it. A local author can add it to their own message, so don't treat it as proof of who wrote something. The message's actor is.
-- Search and memory results have the author's actor id and the text, without `payload.connect`.
+- Search and memory results don't include it, and memory merges the same text from several authors into one unit. When the author matters, read the source message.
 
 ## Delivery
 
