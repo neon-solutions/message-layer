@@ -56,12 +56,14 @@ describe("Wave 4C-1: durable-streams & durable-streams-storage 100% coverage", (
     const reg = new StreamWaiterRegistry();
     reg.notify("empty-stream");
     const ac = new AbortController();
-    const w1 = reg.wait("s1", 5000, ac.signal);
-    const w2 = reg.wait("s1", 5000);
+    const never = new AbortController().signal;
+    const w1 = reg.listen("s1", (news) => news(5000, ac.signal));
+    const w2 = reg.listen("s1", (news) => news(5000, never));
     ac.abort();
     await w1;
     reg.notify("s1");
     await w2;
+    await reg.listen("s1", (news) => news(5000, ac.signal));
 
     // createSseTailResponse: pre-aborted signal, error throw (Error & non-Error), cancel callback, emit after abort
     const preAborted = new AbortController();

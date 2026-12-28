@@ -14,7 +14,7 @@ import {
   parseReadStreamQuery,
   withDurablePrincipal,
 } from "./shared.js";
-import type { StreamWaiterRegistry } from "./shared.js";
+import type { NextNews, StreamWaiterRegistry } from "./shared.js";
 import {
   appendDurableChunksTx,
   assertDurableReadAccess,
@@ -25,6 +25,7 @@ import {
   loadDurableStream,
   readDurableChunks,
 } from "./store.js";
+import type { DurableStreamRow } from "./store.js";
 
 type RouteDeps = {
   readonly ctx: PluginRuntimeContext;
@@ -125,24 +126,37 @@ const handleAppend = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respo
 
 const readStreamWithLiveWait = async (
   deps: RouteDeps,
-  row: NonNullable<Awaited<ReturnType<typeof loadDurableStream>>>,
+  row: DurableStreamRow,
   query: ReturnType<typeof parseReadStreamQuery>,
   signal: AbortSignal,
 ) => {
-  const initial = await readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit);
+  const readChunks = async () =>
+    readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit);
 
-  if (initial.length === 0 && query.live && row.status === "open") {
-    await deps.waiters.wait(row.id, query.timeoutMs, signal);
-
-    const [chunks, latest] = await Promise.all([
-      readDurableChunks(deps.ctx.db, row.id, query.offset, query.limit),
-      loadDurableStream(deps.ctx.db, row.id),
-    ]);
-
-    return { chunks, latest: latest ?? row };
+  if (!query.live) {
+    return { chunks: await readChunks(), latest: row };
   }
 
-  return { chunks: initial, latest: row };
+  const reload = async () => (await loadDurableStream(deps.ctx.db, row.id)) ?? row;
+
+  return deps.waiters.listen(row.id, async (news) => {
+    const chunks = await readChunks();
+
+    if (chunks.length > 0) {
+      return { chunks, latest: row };
+    }
+
+    const current = await reload();
+
+    if (current.status === "open") {
+      await news(query.timeoutMs, signal);
+    }
+
+    // Status first: a stream that is closed gets no more chunks.
+    const latest = await reload();
+
+    return { chunks: await readChunks(), latest };
+  });
 };
 
 const handleRead = async (c: HttpRouteContext, deps: RouteDeps): Promise<Response> =>
@@ -193,9 +207,9 @@ const handleTail = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respons
     return createSseTailResponse(c.req.raw.signal, async (emit, signal) => {
       emit("ready", { durableStreamId: streamId, offset: startOffset });
       let offset = startOffset;
+      let isClosed = false;
 
-      while (!signal.aborted) {
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail polls sequentially in a bounded long-lived loop
+      const sendNews = async (news: NextNews): Promise<boolean> => {
         const chunks = await readDurableChunks(deps.ctx.db, streamId, offset, 200);
         const lastChunk = chunks.at(-1);
 
@@ -209,19 +223,33 @@ const handleTail = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respons
               createdAt: chunk.created_at,
             })),
           });
-          continue;
+
+          return false;
         }
 
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail checks stream close state sequentially
+        if (isClosed) {
+          emit("eof", { durableStreamId: streamId, offset });
+
+          return true;
+        }
+
         const current = await loadDurableStream(deps.ctx.db, streamId);
 
-        if (current === null || current.status !== "open") {
-          emit("eof", { durableStreamId: streamId, offset });
-          break;
+        // The last chunk can arrive just before the close, so a closed stream is read once more.
+        isClosed = current?.status !== "open";
+
+        if (!isClosed) {
+          await news(deps.longPollTimeoutMs, signal);
         }
 
-        // oxlint-disable-next-line no-await-in-loop -- SSE tail waits for new chunks without unbounded recursion
-        await deps.waiters.wait(streamId, deps.longPollTimeoutMs, signal);
+        return false;
+      };
+
+      let isDone = false;
+
+      while (!isDone && !signal.aborted) {
+        // oxlint-disable-next-line no-await-in-loop -- one batch after the other, in order
+        isDone = await deps.waiters.listen(streamId, sendNews);
       }
     });
   });
