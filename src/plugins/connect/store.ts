@@ -344,7 +344,8 @@ export const pendingStreams = async (
          JOIN channels c ON c.id = k.channel_id
          JOIN threads t
            ON t.org_id = c.org_id AND t.channel_id = c.id AND t.visibility = c.visibility
-         JOIN messages p ON p.id = t.parent_message_id AND p.stream_seq > k.shared_after_seq
+         JOIN messages p
+           ON p.id = t.parent_message_id AND p.stream_seq > k.shared_after_seq AND p.redacted = 0
          LEFT JOIN connect_links a
            ON a.connection_id = k.id AND a.kind = 'actor' AND a.local_id = p.actor_id
         WHERE k.id = ?

@@ -80,7 +80,7 @@ const service = new MessageLayer(db, { storage: new S3StorageAdapter({ bucket })
 - Every other part type arrives as the text `[<type> not shared]`.
 - An attachment over the size limit arrives as `[attachment <filename> not shared: too large]`. A deleted attachment, or one that belongs to another channel or thread, arrives as `[attachment not shared]`. One the recipient's own limits refuse arrives as `[attachment <filename> refused]`.
 - Private threads in a public channel stay local.
-- Redacted messages are not sent, and the peer rejects replies in their threads. Redacting a message after it was delivered does not redact the peer's copy.
+- Redacted messages and replies in their threads are not sent. Redacting a message after it was delivered does not redact the peer's copy.
 
 Threads are matched by their parent message. If one side has several threads on the same message, they arrive in one thread.
 

@@ -347,6 +347,8 @@ describe("two servers sharing a channel", () => {
       { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
       typo,
     );
+    const typoThread = await acmeServer.service.createThread(acme.admin, acme.channelId, typo);
+    await post(acmeServer, acme.admin, typoThread, "about the typo", "thread");
     await post(acmeServer, acme.admin, acme.channelId, "shared");
 
     await start(globex, acme);
@@ -354,6 +356,10 @@ describe("two servers sharing a channel", () => {
       expect(texts(await read(globex))).toEqual(["shared"]);
     });
     expect(await globex.service.listThreads(globex.admin, globex.channelId)).toEqual([]);
+    const { status } = await embed(acme, globex);
+    await eventually(async () => {
+      expect(await status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+    });
   });
 
   test("private threads in a public channel stay local, public ones are shared", async () => {
