@@ -90,12 +90,12 @@ const storeVectors = async (
     `UPDATE search_documents d
         SET embedding = CAST(NULLIF(v.embedding, 'null') AS vector), embedded_hash = v.body_hash
        FROM jsonb_to_recordset(CAST(? AS JSONB)) AS v(id TEXT, body_hash TEXT, embedding TEXT)
-      WHERE d.id = v.id`,
+      WHERE d.id = v.id AND d.body_hash = v.body_hash`,
     [JSON.stringify(rows)],
   );
 };
 
-/** Gives every document without a vector one. Stops early once `signal` aborts. */
+/** Gives every document without a vector one. Rejects once `signal` aborts. */
 export const embedPending = async (
   db: SqlDatabase,
   embedder: Embedder,
@@ -123,10 +123,11 @@ export const embedPending = async (
         return [null];
       }
 
-      // One text can get the whole batch refused.
-      const vectors = await Promise.all(documents.map(async (one) => embed([one])));
+      // One text can get the whole batch refused, so look for it half by half.
+      const middle = Math.ceil(documents.length / 2);
+      const firstHalf = await embed(documents.slice(0, middle));
 
-      return vectors.flat();
+      return [...firstHalf, ...(await embed(documents.slice(middle)))];
     }
   };
 
@@ -135,6 +136,8 @@ export const embedPending = async (
       `SELECT id, body, body_hash FROM search_documents WHERE ${PENDING} ORDER BY id LIMIT ?`,
       [embedder.batchSize * CONCURRENT_BATCHES],
     );
+
+    signal.throwIfAborted();
 
     const pending = decodeSqlRows(PendingRowSchema, rows, "search_documents");
 
@@ -149,9 +152,7 @@ export const embedPending = async (
 
     const failure = stored.find((result) => result.status === "rejected");
 
-    if (signal.aborted) {
-      return;
-    }
+    signal.throwIfAborted();
 
     if (failure !== undefined) {
       throw failure.reason;

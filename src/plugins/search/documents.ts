@@ -2,19 +2,8 @@ import type { DbClient, SqlDatabase, SqlValue } from "../../db.js";
 import type { Principal } from "../../types.js";
 import { SOURCE_VERSION_SQL, STALE_SOURCES_SQL } from "../memory/schemas.js";
 
-/**
- * The documents are derived, so a table with another layout is dropped and built again.
- * `search_text` leaves out what is over 200,000 characters: Postgres refuses a tsvector over 1 MB.
- */
+/** `search_text` leaves out what is over 200,000 characters: Postgres refuses a tsvector over 1 MB. */
 export const SEARCH_SCHEMA = [
-  `DO $$ BEGIN
-     IF to_regclass('search_documents') IS NOT NULL AND NOT EXISTS (
-       SELECT 1 FROM pg_attribute
-        WHERE attrelid = to_regclass('search_documents') AND attname = 'search_text' AND NOT attisdropped
-     ) THEN
-       DROP TABLE search_documents;
-     END IF;
-   END $$`,
   `CREATE TABLE IF NOT EXISTS search_documents (
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,

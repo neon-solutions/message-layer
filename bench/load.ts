@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { SqlDatabase, SqlValue } from "../src/db.js";
+import type { DbClient, SqlDatabase, SqlValue } from "../src/db.js";
 import type { Principal } from "../src/types.js";
 import { parseDate } from "./longmemeval.js";
 import type { Question } from "./longmemeval.js";
@@ -18,7 +18,7 @@ export type LoadedQuestion = {
 
 type Rows = Record<string, SqlValue>[];
 
-const insert = async (db: SqlDatabase, table: string, rows: Rows): Promise<void> => {
+const insert = async (db: DbClient, table: string, rows: Rows): Promise<void> => {
   for (let start = 0; start < rows.length; start += 1000) {
     await db.query(
       `INSERT INTO ${table} (${Object.keys(rows[0] ?? {}).join(",")})
@@ -102,25 +102,28 @@ export const loadQuestion = async (db: SqlDatabase, question: Question): Promise
     return loaded;
   }
 
-  await db.query("INSERT INTO organizations(id,name,created_at) VALUES (?,?,?)", [
-    orgId,
-    question.question_id,
-    createdAt,
-  ]);
-  await insert(
-    db,
-    "actors",
-    Object.entries(actors).map(([role, id]) => ({
-      id,
-      org_id: orgId,
-      type: role === "user" ? "human" : "agent",
-      display_name: role,
-      created_at: createdAt,
-    })),
-  );
-  await insert(db, "channels", channels);
-  await insert(db, "messages", messages);
-  await insert(db, "message_parts", parts);
+  // At once, since a run takes an org that is there for a complete one.
+  await db.tx(async (tx) => {
+    await tx.query("INSERT INTO organizations(id,name,created_at) VALUES (?,?,?)", [
+      orgId,
+      question.question_id,
+      createdAt,
+    ]);
+    await insert(
+      tx,
+      "actors",
+      Object.entries(actors).map(([role, id]) => ({
+        id,
+        org_id: orgId,
+        type: role === "user" ? "human" : "agent",
+        display_name: role,
+        created_at: createdAt,
+      })),
+    );
+    await insert(tx, "channels", channels);
+    await insert(tx, "messages", messages);
+    await insert(tx, "message_parts", parts);
+  });
 
   return loaded;
 };

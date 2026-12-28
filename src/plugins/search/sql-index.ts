@@ -1,6 +1,7 @@
 import { Schema } from "effect";
 import type { DbClient, SqlDatabase, SqlValue } from "../../db.js";
 import type { PluginLogger } from "../../plugins.js";
+import { createRetry } from "../retry.js";
 import { decodeSqlRows } from "../sql-decode.js";
 import type { Embedder } from "./embeddings.js";
 import type { RankedDocument, SearchIndex, SearchRequest } from "./search-index.js";
@@ -34,7 +35,6 @@ const CANDIDATES = 100;
 
 /** Reciprocal rank fusion, with the constant of the paper: Cormack et al., SIGIR 2009. */
 const RRF_K = 60;
-const RETRY_MS = 30_000;
 
 /** Someone waits for the results, and keyword search has some without the query's vector. */
 const QUERY_TIMEOUT_MS = 3000;
@@ -75,7 +75,6 @@ const buildIndex = async (
   }
 };
 
-/** Returns how many documents there are. */
 const buildIndexes = async (
   db: SqlDatabase,
   dialect: SearchDialect,
@@ -190,21 +189,30 @@ export const createSqlSearchIndex = async (
   let running: Promise<void> | undefined = undefined;
   let changed = false;
   const stopped = new AbortController();
-  let retry: NodeJS.Timeout | undefined = undefined;
+  const retry = createRetry();
 
   const catchUp = async (): Promise<void> => {
     changed = false;
 
-    if (embedder !== undefined) {
-      await embedPending(db, embedder, logger, stopped.signal);
+    const [embedding] = await Promise.allSettled([
+      embedder === undefined ? undefined : embedPending(db, embedder, logger, stopped.signal),
+    ]);
+
+    if (stopped.signal.aborted) {
+      return;
     }
 
+    // Also without vectors: keyword search is what is left while the provider is down.
     // Counting reads the whole table, so it waits until a tenth of it may be new.
     if (dialect.rebuildAsDataGrows && changes * 10 >= indexed) {
       const counted = changes;
 
       indexed = await buildIndexes(db, dialect, embedder !== undefined);
       changes -= counted;
+    }
+
+    if (embedding.status === "rejected") {
+      throw embedding.reason;
     }
 
     if (changed && !stopped.signal.aborted) {
@@ -215,10 +223,9 @@ export const createSqlSearchIndex = async (
   const run = async (): Promise<void> => {
     try {
       await catchUp();
+      retry.succeeded();
     } catch (error) {
-      logger(`[search] indexing failed, trying again in ${RETRY_MS / 1000} s: ${String(error)}`);
-      clearTimeout(retry);
-      retry = setTimeout(start, RETRY_MS).unref();
+      logger(`[search] indexing failed, trying again in ${retry.later(start)} s: ${String(error)}`);
     } finally {
       running = undefined;
     }
@@ -226,7 +233,10 @@ export const createSqlSearchIndex = async (
 
   const start = (): void => {
     changed = true;
-    running ??= run();
+
+    if (!retry.waiting()) {
+      running ??= run();
+    }
   };
 
   return {
@@ -256,7 +266,7 @@ export const createSqlSearchIndex = async (
     async dispose() {
       stopped.abort();
       await running;
-      clearTimeout(retry);
+      retry.stop();
     },
   };
 };

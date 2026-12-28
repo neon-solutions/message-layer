@@ -1,7 +1,7 @@
 import { vector } from "@electric-sql/pglite/vector";
 import { afterEach, describe, expect, test } from "vitest";
 import { createPgliteDatabase, type SqlDatabase } from "../../src/db.js";
-import { lakebaseSearch, openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
+import { EmbeddingRejectedError, lakebaseSearch, openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
 import type { Embedder, SearchIndexFactory } from "../../src/plugins/search.js";
 import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
 import { MessageLayerClient } from "../../src/sdk/index.js";
@@ -340,11 +340,16 @@ describe("hybrid search", () => {
     await expect.poll(async () => (await search("automobile")).found).toEqual([automobile]);
     expect(await search("car")).toEqual({ found: [], degraded: true });
     expect(logs).toContainEqual(expect.stringContaining("searched by keyword only"));
-    await expect.poll(() => logs).toContainEqual(expect.stringContaining("indexing failed, trying again in 30 s"));
+    await expect.poll(() => logs).toContainEqual(expect.stringContaining("indexing failed, trying again in 1 s"));
+
+    const asked = () => provider.requests.filter((request) => request.input.includes("the automobile is parked outside")).length;
+    const before = asked();
+    await say("our puppy sleeps");
+    await expect.poll(async () => (await search("puppy")).found).toHaveLength(1);
+    expect(asked()).toBe(before);
 
     provider.intercept = () => undefined;
-    await say("our puppy sleeps");
-    await expect.poll(async () => (await search("car")).found[0]).toBe(automobile);
+    await expect.poll(async () => (await search("car")).found[0], { timeout: 5000 }).toBe(automobile);
   });
 
   test("a text that the provider refuses is found by keyword, and doesn't hold up the others", async () => {
@@ -362,6 +367,68 @@ describe("hybrid search", () => {
     await expect.poll(() => logs).toContainEqual(expect.stringContaining("is found by keyword only: embeddings request failed: HTTP 400"));
     expect((await search("car")).found).toEqual([automobile]);
     expect((await search("forbidden")).found).toContain(forbidden);
+  });
+
+  test("a vector that comes after its message was edited is not stored", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const real = embedder(provider);
+    const asked: { release: () => void }[] = [];
+    const { principal, say, server } = await start(
+      db,
+      postgresSearch({
+        embedder: {
+          ...real,
+          embed: async (texts, input, signal) => {
+            if (asked.length > 0) throw new Error("down");
+            await new Promise<void>((release) => asked.push({ release }));
+            return real.embed(texts, input, signal);
+          },
+        },
+      }),
+    );
+    const messageId = await say("an automobile");
+    await expect.poll(() => asked).toHaveLength(1);
+    await server.service.editMessage(principal, messageId, [{ type: "text", payload: { text: "a puppy" } }]);
+    await expect.poll(async () => vectorsOf(db)).toEqual({ "a puppy": false });
+    asked[0]?.release();
+
+    await expect.poll(() => provider.requests).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(await vectorsOf(db)).toEqual({ "a puppy": false });
+  });
+
+  test("a refused batch is split without more requests at once", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const before = await start(db, postgresSearch());
+    await Promise.all(Array.from({ length: 16 }, async (_, i) => before.say(`automobile ${i}`)));
+    await expect.poll(async () => (await before.search("automobile")).found).toHaveLength(16);
+
+    const real = embedder(provider);
+    let [now, most] = [0, 0];
+    const { settled } = await start(
+      db,
+      postgresSearch({
+        embedder: {
+          ...real,
+          embed: async (texts, input, signal) => {
+            now += 1;
+            most = Math.max(most, now);
+            try {
+              if (texts.includes("automobile 7")) throw new EmbeddingRejectedError("no sevens");
+              return await real.embed(texts, input, signal);
+            } finally {
+              now -= 1;
+            }
+          },
+        },
+      }),
+      before.principal.orgId,
+    );
+    await settled();
+    expect(Object.entries(await vectorsOf(db)).filter(([, embedded]) => embedded !== true)).toEqual([["automobile 7", false]]);
+    expect(most).toBe(1);
   });
 
   test("another model embeds every document again, the same one none", async () => {
@@ -434,15 +501,52 @@ describe("index maintenance", () => {
     const { logs, say, search, settled } = await start(db, async (ctx) =>
       createSqlSearchIndex(ctx, rebuiltDialect, undefined),
     );
-    const failures = () => logs.filter((line) => line.includes("[search] indexing failed, trying again in 30 s"));
+    const failures = () => logs.filter((line) => line.includes("[search] indexing failed, trying again in"));
 
     await say("lynx");
     await expect.poll(failures).not.toEqual([]);
-    const before = failures().length;
-    await say("another lynx");
-    await expect.poll(async () => (await search("lynx")).found).toHaveLength(2);
-    await settled();
-    expect(failures().length).toBeGreaterThan(before);
+    await expect.poll(() => failures().length, { timeout: 5000 }).toBeGreaterThan(1);
+    expect(failures()[1]).toContain("trying again in 2 s");
+    expect((await search("lynx")).found).toHaveLength(1);
+  });
+
+  test("the keyword index is rebuilt while the embeddings provider is down", async () => {
+    const provider = await embeddings();
+    provider.intercept = () => ({ status: 429, body: "slow down" });
+    const db = await database();
+    const rebuilds: string[] = [];
+    const { say } = await start(db, async (ctx) =>
+      createSqlSearchIndex(
+        {
+          ...ctx,
+          db: {
+            ...ctx.db,
+            query: async (sql, params) => {
+              if (sql.startsWith("REINDEX")) rebuilds.push(sql);
+              return ctx.db.query(sql.replace("CONCURRENTLY", ""), params);
+            },
+          },
+        },
+        { ...rebuiltDialect, vector: { ...rebuiltDialect.vector, index: { name: "idx_search_documents_vector", definition: "hnsw (embedding vector_cosine_ops)" } } },
+        embedder(provider),
+      ),
+    );
+    await say("lynx");
+    await expect.poll(() => rebuilds.join(), { timeout: 5000 }).toContain("idx_search_documents_text");
+  });
+
+  test("tries again to remove a redacted message that couldn't be removed", async () => {
+    const db = await database();
+    const { logs, principal, say, search, server } = await start(db, postgresSearch());
+    const messageId = await say("lynx");
+    await expect.poll(async () => (await search("lynx")).found).toEqual([messageId]);
+
+    await db.query("ALTER TABLE search_documents RENAME TO lost");
+    await server.service.redactMessage(principal, messageId);
+    await expect.poll(() => logs).toContainEqual(expect.stringContaining("[search] update failed, trying again in 1 s"));
+    await db.query("ALTER TABLE lost RENAME TO search_documents");
+
+    await expect.poll(async () => (await search("lynx")).found, { timeout: 5000 }).toEqual([]);
   });
 
   test("goes on with the next message after one couldn't be indexed", async () => {

@@ -1,5 +1,7 @@
 import type { ServerPlugin } from "../plugins.js";
 import { registerMemoryIndexProvider } from "./memory.js";
+import { createRetry } from "./retry.js";
+import type { Retry } from "./retry.js";
 import { SEARCH_SCHEMA, indexEverything, indexMemories } from "./search/documents.js";
 import { indexEvent } from "./search/indexer.js";
 import { postgresSearch } from "./search/postgres.js";
@@ -32,6 +34,7 @@ export type SearchPluginOptions = {
 export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin => {
   const createIndex = options.index ?? postgresSearch();
   const stopListening: (() => void)[] = [];
+  const retries = new Set<Retry>();
   let queue: Promise<void> = Promise.resolve();
   let index: SearchIndex | undefined = undefined;
 
@@ -48,14 +51,28 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
       registerSearchRoutes(ctx, ready);
       ready.documentsChanged();
 
-      /** One at a time, in the order of the events. */
-      const enqueue = async (write: () => Promise<void>): Promise<void> => {
-        const next = queue.then(write);
+      /**
+       * A write takes its source as it is by then, so one that failed can run again later without
+       * undoing what came after it.
+       */
+      const run = async (write: () => Promise<void>, retry: Retry): Promise<void> => {
+        try {
+          await write();
+          retries.delete(retry);
+          ready.documentsChanged();
+        } catch (error) {
+          retries.add(retry);
 
-        // Keep the chain advancing even if a previous write failed.
-        queue = next.catch(() => undefined);
-        await next;
-        ready.documentsChanged();
+          const seconds = retry.later(() => void enqueue(write, retry));
+
+          ctx.logger(`[search] update failed, trying again in ${seconds} s: ${String(error)}`);
+        }
+      };
+
+      /** One at a time, in the order of the events. */
+      const enqueue = async (write: () => Promise<void>, retry = createRetry()): Promise<void> => {
+        queue = queue.then(async () => run(write, retry));
+        await queue;
       };
 
       stopListening.push(
@@ -74,6 +91,11 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
       }
 
       await queue;
+
+      for (const retry of retries) {
+        retry.stop();
+      }
+
       await index?.dispose();
     },
   };

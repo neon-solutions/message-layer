@@ -91,7 +91,7 @@ type Embedder = {
 };
 ```
 
-Throw `EmbeddingRejectedError` for texts that the provider will never accept. Other errors are tried again after 30 seconds.
+Throw `EmbeddingRejectedError` for texts that the provider will never accept. After other errors it tries again, first after a second, then at longer intervals of up to a minute.
 
 For another search engine, implement `SearchIndexFactory`. It ranks rows of `search_documents`, and the plugin loads, checks and formats the hits:
 

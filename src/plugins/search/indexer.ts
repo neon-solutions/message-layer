@@ -26,7 +26,6 @@ const indexDeletedChannel = async (db: SqlDatabase, event: DomainEvent): Promise
   }
 };
 
-/** Brings the documents of what an event is about up to date. */
 export const indexEvent = async (db: SqlDatabase, event: DomainEvent): Promise<void> => {
   const { actorId, channelId, messageId } = event.payload;
 
