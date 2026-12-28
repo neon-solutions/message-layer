@@ -1,6 +1,6 @@
 import type { DbClient, SqlDatabase, SqlValue } from "../../db.js";
 import type { Principal } from "../../types.js";
-import { SOURCE_VERSION_SQL, isCurrentMemory } from "../memory/schemas.js";
+import { SOURCE_VERSION_SQL, isCurrentMemory, sourceMessageIds } from "../memory/schemas.js";
 import { MESSAGE_TEXT } from "../message-text.js";
 import { READABLE_STREAMS_INDEXES, readableStreams } from "../readable-streams.js";
 import type { Condition } from "../readable-streams.js";
@@ -245,8 +245,7 @@ export const indexMemories = async (db: DbClient, scope: Scope): Promise<void> =
               u.source_stream_type, u.source_visibility, u.promoted, u.summary, u.canonical_text, NULL,
               CAST(jsonb_build_object(
                 'memoryId', u.id, 'keywords', CAST(u.keywords_json AS JSONB),
-                'sourceMessageIds', (SELECT jsonb_agg(s.message_id ORDER BY s.created_at, s.message_id)
-                                       FROM memory_source_messages s WHERE s.memory_id = u.id),
+                'sourceMessageIds', ${sourceMessageIds("u.id")},
                 'promoted', u.promoted = 1, 'promotionSummary', u.promotion_summary,
                 'createdAt', u.created_at) AS TEXT),
               NULL, u.created_at, u.updated_at

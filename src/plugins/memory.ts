@@ -61,7 +61,7 @@ const start = async (
   { engine = sentenceMemory(), index: createIndex = postgresSearch() }: MemoryPluginOptions,
 ): Promise<Running> => {
   const { bus, db, logger } = ctx;
-  const gone = await catchUp(db, engine.id);
+  const missed = await catchUp(db, engine.id);
   const index = await createIndex({ db, logger, table: MEMORY_UNITS });
   const writes = createWriteQueue("memory", logger);
 
@@ -99,7 +99,8 @@ const start = async (
 
   registerMemoryRoutes(ctx, index);
   index.documentsChanged();
-  await deleted(gone);
+  await deleted(missed.deleted);
+  await changed(missed.kept);
 
   const unsubscribe = bus.subscribe(async (event) => writes.enqueue(async () => apply(event)));
 

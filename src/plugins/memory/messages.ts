@@ -26,10 +26,20 @@ const WaitingRowSchema = Schema.Struct({
 
 type WaitingRow = typeof WaitingRowSchema.Type;
 
-/** The changes to the memories of one stream wait for each other, on all servers. */
-const lockStream = async (tx: DbClient, streamId: string): Promise<void> => {
-  await tx.query("SELECT pg_advisory_xact_lock(hashtextextended('memory of ' || ?, 0))", [streamId]);
+const ENGINE_LOCK = "hashtextextended('memory engine', 0)";
+
+/** The changes to the memories of one stream wait for each other, and for `catchUp`, on all servers. */
+const lockStreams = async (tx: DbClient, streamIds: readonly string[]): Promise<void> => {
+  await tx.query(
+    `SELECT pg_advisory_xact_lock_shared(${ENGINE_LOCK}),
+            pg_advisory_xact_lock(hashtextextended('memory of ' || id, 0))
+       FROM (SELECT jsonb_array_elements_text(CAST(? AS JSONB)) AS id ORDER BY 1) streams`,
+    [JSON.stringify(streamIds)],
+  );
 };
+
+/** Whether the parameter is the engine that started last. Servers with another one stop reading. */
+const IS_ACTIVE_ENGINE = "EXISTS (SELECT 1 FROM memory_engine WHERE id = ?)";
 
 const idsOf = (rows: readonly QueryResultRow[], table: string): string[] =>
   decodeSqlRows(IdRowSchema, rows, table).map((row) => row.id);
@@ -64,7 +74,8 @@ export const forgetMessages = async (
                                  WHERE message_id IN (SELECT id FROM changed))
        RETURNING memory_id, message_id
      ), again AS (
-       UPDATE memory_messages q SET waiting = (m.redacted = 0), claimed_until = NULL
+       UPDATE memory_messages q
+          SET waiting = (m.redacted = 0), changed_seq = m.changed_seq, claim_id = NULL, claimed_until = NULL
          FROM messages m
         WHERE m.id = q.message_id
           AND q.message_id IN (SELECT id FROM changed UNION SELECT message_id FROM gone)
@@ -94,27 +105,36 @@ export const forgetMessage = async (
   messageId: string,
 ): Promise<Forgotten> =>
   db.tx(async (tx) => {
-    await lockStream(tx, streamId);
+    await lockStreams(tx, [streamId]);
 
     return forgetMessages(tx, [messageId]);
   });
 
 export const forgetStreams = async (
-  db: DbClient,
+  db: SqlDatabase,
   streamIds: readonly string[],
-): Promise<readonly string[]> => {
-  const { rows } = await db.query(
-    `DELETE FROM memory_units
-      WHERE source_stream_id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB))) RETURNING id`,
-    [JSON.stringify(streamIds)],
-  );
-
-  return idsOf(rows, "memory_units");
-};
-
-/** Brings memory up to what happened while it was off. Returns the memories that are gone. */
-export const catchUp = async (db: SqlDatabase, engineId: string): Promise<readonly string[]> =>
+): Promise<readonly string[]> =>
   db.tx(async (tx) => {
+    await lockStreams(tx, streamIds);
+
+    const { rows } = await tx.query(
+      `WITH streams AS (SELECT jsonb_array_elements_text(CAST(? AS JSONB)) AS id
+       ), read AS (DELETE FROM memory_messages WHERE stream_id IN (SELECT id FROM streams))
+       DELETE FROM memory_units WHERE source_stream_id IN (SELECT id FROM streams) RETURNING id`,
+      [JSON.stringify(streamIds)],
+    );
+
+    return idsOf(rows, "memory_units");
+  });
+
+/** Brings memory up to what happened while it was off. */
+export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgotten> =>
+  db.tx(async (tx) => {
+    await tx.query(`SELECT pg_advisory_xact_lock(${ENGINE_LOCK})`);
+    await tx.query(
+      "DELETE FROM memory_messages q WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = q.message_id)",
+    );
+
     const orphans = await tx.query(
       `DELETE FROM memory_units u
         WHERE NOT EXISTS (SELECT 1 FROM memory_source_messages s JOIN messages m ON m.id = s.message_id
@@ -131,7 +151,7 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<readon
 
       deleted.push(...idsOf(rows, "memory_units"));
       await tx.query(
-        `UPDATE memory_messages q SET waiting = (m.redacted = 0), claimed_until = NULL
+        `UPDATE memory_messages q SET waiting = (m.redacted = 0), claim_id = NULL, claimed_until = NULL
            FROM messages m WHERE m.id = q.message_id`,
       );
       await tx.query("DELETE FROM memory_engine");
@@ -139,9 +159,12 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<readon
     }
 
     const stale = await tx.query(
-      `SELECT DISTINCT s.message_id AS id
+      `SELECT s.message_id AS id
          FROM memory_source_messages s LEFT JOIN messages m ON m.id = s.message_id
-        WHERE m.id IS NULL OR m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq`,
+        WHERE m.id IS NULL OR m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq
+       UNION
+       SELECT m.id FROM memory_messages q JOIN messages m ON m.id = q.message_id
+        WHERE NOT q.waiting AND q.changed_seq IS DISTINCT FROM m.changed_seq`,
     );
 
     const forgotten = await forgetMessages(tx, idsOf(stale.rows, "memory_source_messages"));
@@ -153,7 +176,7 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<readon
        ON CONFLICT DO NOTHING`,
     );
 
-    return [...deleted, ...forgotten.deleted];
+    return { deleted: [...deleted, ...forgotten.deleted], kept: forgotten.kept };
   });
 
 export const listWaitingStreams = async (db: DbClient): Promise<readonly string[]> => {
@@ -165,11 +188,12 @@ export const listWaitingStreams = async (db: DbClient): Promise<readonly string[
 };
 
 export type Batch = {
+  /** Only the server that claimed the messages has it. */
+  readonly claimId: string;
   readonly streamId: string;
   readonly messages: readonly MemoryMessage[];
   /** All messages of the batch, also those without text, and the version that was read. */
   readonly read: readonly { readonly id: string; readonly changed_seq: number | null }[];
-  readonly claimedUntil: string;
 };
 
 const ClaimedRowSchema = Schema.Struct({ until: Schema.String });
@@ -194,8 +218,8 @@ export type NextBatch =
   | { readonly kind: "wait"; readonly ms: number }
   | { readonly kind: "batch"; readonly batch: Batch };
 
-/** As many of the first rows as `maxChars` holds, at least one. */
-const takeChars = (rows: readonly WaitingRow[], maxChars: number): readonly WaitingRow[] => {
+/** As many of the first rows as `maxChars` holds, at least one, and whether that is all it holds. */
+const takeChars = (rows: readonly WaitingRow[], maxChars: number) => {
   let chars = 0;
 
   const end = rows.findIndex((row) => {
@@ -204,7 +228,9 @@ const takeChars = (rows: readonly WaitingRow[], maxChars: number): readonly Wait
     return chars > maxChars;
   });
 
-  return end === -1 ? rows : rows.slice(0, Math.max(1, end));
+  return end === -1
+    ? { rows, isFull: chars === maxChars }
+    : { rows: rows.slice(0, Math.max(1, end)), isFull: true };
 };
 
 const toMessage = (row: WaitingRow): MemoryMessage[] =>
@@ -223,10 +249,10 @@ const toMessage = (row: WaitingRow): MemoryMessage[] =>
 export const claimBatch = async (
   db: SqlDatabase,
   streamId: string,
-  { idleMs, maxChars, maxMessages }: MemoryEngine["batch"],
+  { batch: { idleMs, maxChars, maxMessages }, id: engineId }: Pick<MemoryEngine, "batch" | "id">,
 ): Promise<NextBatch> =>
   db.tx(async (tx): Promise<NextBatch> => {
-    await lockStream(tx, streamId);
+    await lockStreams(tx, [streamId]);
 
     const now = Date.now();
 
@@ -235,8 +261,9 @@ export const claimBatch = async (
               m.actor_id, a.display_name, a.type AS actor_type
          FROM memory_messages q JOIN messages m ON m.id = q.message_id JOIN actors a ON a.id = m.actor_id
         WHERE q.stream_id = ? AND q.waiting AND COALESCE(q.claimed_until, '') < ? AND m.redacted = 0
+          AND ${IS_ACTIVE_ENGINE}
         ORDER BY q.stream_seq LIMIT ?`,
-      [maxChars, streamId, new Date(now).toISOString(), maxMessages],
+      [maxChars, streamId, new Date(now).toISOString(), engineId, maxMessages],
     );
 
     const waiting = decodeSqlRows(WaitingRowSchema, result.rows, "memory_messages");
@@ -245,32 +272,35 @@ export const claimBatch = async (
       return waitForClaims(tx, streamId, now);
     }
 
-    const rows = takeChars(waiting, maxChars);
-    const isFull = waiting.length === maxMessages || rows.length < waiting.length;
+    const { isFull, rows } = takeChars(waiting, maxChars);
     const newest = Math.max(...waiting.map((row) => Date.parse(row.created_at)));
-    const readyAt = isFull ? 0 : newest + idleMs;
+    const readyAt = isFull || waiting.length === maxMessages ? 0 : newest + idleMs;
 
     if (readyAt > now) {
       return { kind: "wait", ms: readyAt - now };
     }
 
-    const claimedUntil = new Date(now + CLAIM_MS).toISOString();
+    const claimId = randomUUID();
     const read = rows.map(({ id, changed_seq }) => ({ id, changed_seq }));
 
     await tx.query(
-      `UPDATE memory_messages SET claimed_until = ?
+      `UPDATE memory_messages SET claim_id = ?, claimed_until = ?
         WHERE message_id IN (SELECT id FROM jsonb_to_recordset(CAST(? AS JSONB)) AS r(id TEXT))`,
-      [claimedUntil, JSON.stringify(read)],
+      [claimId, new Date(now + CLAIM_MS).toISOString(), JSON.stringify(read)],
     );
 
-    return { kind: "batch", batch: { streamId, messages: rows.flatMap((row) => toMessage(row)), read, claimedUntil } };
+    return { kind: "batch", batch: { claimId, streamId, messages: rows.flatMap((row) => toMessage(row)), read } };
   });
 
-export const releaseBatch = async (db: DbClient, batch: Batch): Promise<void> => {
-  await db.query(
-    "UPDATE memory_messages SET claimed_until = NULL WHERE stream_id = ? AND claimed_until = ?",
-    [batch.streamId, batch.claimedUntil],
-  );
+export const releaseBatch = async (db: SqlDatabase, batch: Batch): Promise<void> => {
+  await db.tx(async (tx) => {
+    await lockStreams(tx, [batch.streamId]);
+    await tx.query(
+      `UPDATE memory_messages SET claim_id = NULL, claimed_until = NULL
+        WHERE stream_id = ? AND waiting AND claim_id = ?`,
+      [batch.streamId, batch.claimId],
+    );
+  });
 };
 
 const StreamRowSchema = Schema.Struct({
@@ -281,19 +311,27 @@ const StreamRowSchema = Schema.Struct({
 
 type StreamRow = typeof StreamRowSchema.Type;
 
-/** Locks the messages of a batch until the end of `tx`. Null if one of them changed since. */
-const lockUnchanged = async (tx: DbClient, batch: Batch): Promise<StreamRow | null> => {
-  await lockStream(tx, batch.streamId);
+/**
+ * Null if a message changed since it was read, or another engine took over. A change after this
+ * waits for the lock of the stream before it takes back what is stored, and nothing returns that
+ * until then. A lock on the messages could deadlock with core.
+ */
+const loadStreamOfUnchanged = async (
+  tx: DbClient,
+  engineId: string,
+  batch: Batch,
+): Promise<StreamRow | null> => {
+  await lockStreams(tx, [batch.streamId]);
 
-  const locked = await tx.query(
+  const unchanged = await tx.query(
     `SELECT m.id FROM jsonb_to_recordset(CAST(? AS JSONB)) AS r(id TEXT, changed_seq INTEGER)
-       JOIN memory_messages q ON q.message_id = r.id AND q.claimed_until = ?
+       JOIN memory_messages q ON q.message_id = r.id AND q.claim_id = ?
        JOIN messages m ON m.id = r.id AND m.redacted = 0 AND m.changed_seq IS NOT DISTINCT FROM r.changed_seq
-      ORDER BY m.id FOR SHARE OF m`,
-    [JSON.stringify(batch.read), batch.claimedUntil],
+      WHERE ${IS_ACTIVE_ENGINE}`,
+    [JSON.stringify(batch.read), batch.claimId, engineId],
   );
 
-  if (locked.rows.length < batch.read.length) {
+  if (unchanged.rows.length < batch.read.length) {
     return null;
   }
 
@@ -311,12 +349,13 @@ const toRows = (batch: Batch, orgId: string, memories: readonly DerivedMemory[])
   const versions = new Map(batch.read.map((message) => [message.id, message.changed_seq]));
 
   const derived = memories.map((memory) => {
-    const text = memory.text.replaceAll("\0", " ").trim();
-    const from = memory.sourceMessageIds.flatMap((id) => messages.get(id) ?? []);
+    const text = memory.text.replaceAll("\0", " ").toWellFormed().trim();
+    const sourceIds = [...new Set(memory.sourceMessageIds)];
+    const from = sourceIds.flatMap((id) => messages.get(id) ?? []);
     const newest = from.toSorted((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
 
     // Without its sources, nothing would find it when one of them is redacted.
-    if (newest === undefined || from.length < memory.sourceMessageIds.length) {
+    if (newest === undefined || from.length < sourceIds.length) {
       throw new Error("the memory engine returned a memory without source messages of its batch");
     }
 
@@ -344,20 +383,18 @@ const toRows = (batch: Batch, orgId: string, memories: readonly DerivedMemory[])
   );
 
   // The same text twice is one memory, with the sources of both.
-  return {
-    units: [...new Map(units.map((unit) => [unit.content_hash, unit])).values()],
-    sources: [...new Map(sources.map((one) => [`${one.content_hash}|${one.message_id}`, one])).values()],
-  };
+  return { units: [...new Map(units.map((unit) => [unit.content_hash, unit])).values()], sources };
 };
 
-/** Returns the ids of the memories, or null if a message changed since it was read. */
+/** Returns the ids of the memories, or null if the batch has to be read again. */
 export const storeMemories = async (
   db: SqlDatabase,
+  engineId: string,
   batch: Batch,
   memories: readonly DerivedMemory[],
 ): Promise<readonly string[] | null> =>
   db.tx(async (tx) => {
-    const stream = await lockUnchanged(tx, batch);
+    const stream = await loadStreamOfUnchanged(tx, engineId, batch);
 
     if (stream === null) {
       return null;
@@ -386,14 +423,15 @@ export const storeMemories = async (
        SELECT u.id, u.org_id, r.message_id, r.actor_id, ?, r.changed_seq, r.derivation_id
          FROM jsonb_to_recordset(CAST(? AS JSONB)) AS r(
            content_hash TEXT, message_id TEXT, actor_id TEXT, changed_seq INTEGER, derivation_id TEXT)
-         JOIN memory_units u ON u.org_id = ? AND u.source_stream_id = ? AND u.content_hash = r.content_hash
-       ON CONFLICT (memory_id, message_id) DO UPDATE
-         SET changed_seq = EXCLUDED.changed_seq, derivation_id = EXCLUDED.derivation_id`,
+         JOIN memory_units u ON u.org_id = ? AND u.source_stream_id = ? AND u.content_hash = r.content_hash`,
       [now, JSON.stringify(sources), stream.org_id, batch.streamId],
     );
     await tx.query(
-      "UPDATE memory_messages SET waiting = FALSE, claimed_until = NULL WHERE stream_id = ? AND claimed_until = ?",
-      [batch.streamId, batch.claimedUntil],
+      `UPDATE memory_messages q
+          SET waiting = FALSE, changed_seq = r.changed_seq, claim_id = NULL, claimed_until = NULL
+         FROM jsonb_to_recordset(CAST(? AS JSONB)) AS r(id TEXT, changed_seq INTEGER)
+        WHERE q.message_id = r.id`,
+      [JSON.stringify(batch.read)],
     );
 
     return idsOf(rows, "memory_units");

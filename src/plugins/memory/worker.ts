@@ -55,7 +55,10 @@ const readBatch = async (
 ): Promise<number | null> => {
   stopped.throwIfAborted();
 
-  const next = await claimBatch(db, streamId, { ...engine.batch, maxMessages: lane.maxMessages });
+  const next = await claimBatch(db, streamId, {
+    id: engine.id,
+    batch: { ...engine.batch, maxMessages: lane.maxMessages },
+  });
 
   if (next.kind !== "batch") {
     return next.kind === "wait" ? next.ms : null;
@@ -64,9 +67,9 @@ const readBatch = async (
   const { batch } = next;
 
   try {
-    const stored = await storeMemories(db, batch, await derive(engine, batch, stopped));
+    const stored = await storeMemories(db, engine.id, batch, await derive(engine, batch, stopped));
 
-    // Null if a message changed meanwhile. The next batch has its new text.
+    // Null if a message or the engine changed meanwhile. The next batch has the new text.
     await (stored === null ? releaseBatch(db, batch) : onStored(stored));
 
     lane.maxMessages = Math.min(lane.maxMessages * 2, engine.batch.maxMessages);

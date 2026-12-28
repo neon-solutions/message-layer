@@ -43,7 +43,8 @@ The model reads the messages of a channel or thread once there are `maxMessages`
 - **The text of messages goes to the provider of the model**, private channels included.
 - **The first start with an engine reads every stored message**, and so does the first one with another `id`. With a model, that costs tokens for the whole history. Promoted units stay.
 - An observation has all messages of its batch as sources. Redacting one of them removes the observations of the batch, and the model reads the other messages again.
-- When the model fails, the plugin tries again after a second, then at longer intervals of up to a minute.
+- When the model fails, the plugin reads fewer messages at a time. A message that fails on its own is tried again after 10 minutes, and the others go on before that.
+- While servers are replaced, only those with the engine that started last read messages. What arrives on another server is read after the next message of its channel on a new one, or when one starts.
 
 For another library or prompt, implement `MemoryEngine`:
 

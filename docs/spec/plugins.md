@@ -306,7 +306,8 @@ Messages wait in `memory_messages` until the engine's batch is full or old enoug
 a batch before it reads it, so several servers read each message once. Units are stored only if no
 message of the batch has changed meanwhile. A unit whose source was edited, redacted or deleted is
 left out of every response, then deleted, and the other messages of its batch wait to be read
-again. At start the plugin makes up for what happened while it was off. Another `engine.id` deletes
+again. At start the plugin makes up for what happened while it was off. The engine that
+started last is the one that reads: servers with another `engine.id` stop. A new `engine.id` deletes
 the units that aren't promoted and reads all messages again.
 
 Source `streamId`, `streamType`, and `visibility` are snapshotted at

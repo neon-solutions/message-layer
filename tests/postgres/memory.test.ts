@@ -1,14 +1,29 @@
 import { Client } from "pg";
 import { expect, test } from "vitest";
-import { createPostgresDatabase } from "../../src/db.js";
-import { memoryPlugin } from "../../src/plugins/memory.js";
+import { createPostgresDatabase, type SqlDatabase } from "../../src/db.js";
+import { memoryPlugin, sentenceMemory } from "../../src/plugins/memory.js";
 import type { MemoryEngine } from "../../src/plugins/memory.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import type { Principal } from "../../src/types.js";
 
 const url = process.env.POSTGRES_TEST_URL;
 
-test("two servers that read the same messages while they change make each memory once", async () => {
+const ENGINE: Pick<MemoryEngine, "id" | "batch"> = {
+  id: "joining",
+  batch: { maxMessages: 5, maxChars: 10_000, idleMs: 0 },
+};
+
+type Setup = {
+  db: SqlDatabase;
+  logs: string[];
+  start: (engine: MemoryEngine | null) => Promise<RunningServer>;
+  service: RunningServer["service"];
+  principal: Principal;
+  say: (streamId: string, text: string) => Promise<string>;
+};
+
+/** Runs in its own schema, whose tables are there. Two servers can't create those at once. */
+const inSchema = async (run: (setup: Setup) => Promise<void>): Promise<void> => {
   if (url === undefined || url.length === 0) {
     throw new Error("set POSTGRES_TEST_URL to an empty Postgres database (see CONTRIBUTING.md)");
   }
@@ -20,18 +35,8 @@ test("two servers that read the same messages while they change make each memory
   const own = new URL(url);
   own.searchParams.set("options", `-c search_path=${schema}`);
   const logs: string[] = [];
-  const read: string[] = [];
-  const engine: MemoryEngine = {
-    id: "joining",
-    batch: { maxMessages: 5, maxChars: 10_000, idleMs: 0 },
-    derive: async (messages) => {
-      read.push(...messages.map((message) => message.text));
-      await new Promise((resolve) => setTimeout(resolve, 5));
-      return [{ text: messages.map(({ text }) => text).join("|"), sourceMessageIds: messages.map(({ id }) => id) }];
-    },
-  };
   const servers: RunningServer[] = [];
-  const start = async (plugins: Parameters<typeof memoryPlugin>[0] | null): Promise<RunningServer> => {
+  const start: Setup["start"] = async (engine) => {
     const server = await startServer({
       port: 0,
       db: await createPostgresDatabase(own.href),
@@ -40,7 +45,7 @@ test("two servers that read the same messages while they change make each memory
         port: 0,
         storage: { adapter: "postgres", path: url },
         artifacts: { kind: "memory" },
-        plugins: plugins === null ? [] : [memoryPlugin(plugins)],
+        plugins: engine === null ? [] : [memoryPlugin({ engine })],
       },
     });
     servers.push(server);
@@ -48,20 +53,19 @@ test("two servers that read the same messages while they change make each memory
   };
 
   try {
-    // Creates the tables, which two servers can't do at once.
-    const first = await start({ engine });
+    const first = await start({ ...ENGINE, derive: async () => [] });
     await first.close();
     await first.db.close?.();
     servers.pop();
-    const { service } = await start(null);
+    const { db, service } = await start(null);
     const orgId = await service.createOrg("Acme");
     const principal: Principal = {
       actorId: await service.createActor(orgId, "human", "Ada"),
       orgId,
-      scopes: ["channel:create", "message:append", "message:redact"],
+      scopes: ["channel:create", "channel:admin", "message:append", "message:redact"],
       provider: "test",
     };
-    const say = async (streamId: string, text: string): Promise<string> => {
+    const say: Setup["say"] = async (streamId, text) => {
       const { messageId } = await service.appendMessage(principal, {
         streamId,
         streamType: "channel",
@@ -69,6 +73,31 @@ test("two servers that read the same messages while they change make each memory
         parts: [{ type: "text", payload: { text } }],
       });
       return messageId;
+    };
+    await run({ db, logs, principal, say, service, start });
+  } finally {
+    for (const server of servers) {
+      await server.close();
+      await server.db.close?.();
+    }
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+};
+
+const waiting = async (db: SqlDatabase): Promise<number> =>
+  (await db.query("SELECT 1 FROM memory_messages WHERE waiting")).rows.length;
+
+test("two servers that read the same messages while they change make each memory once", async () => {
+  await inSchema(async ({ db, logs, principal, say, service, start }) => {
+    const read: string[] = [];
+    const engine: MemoryEngine = {
+      ...ENGINE,
+      derive: async (messages) => {
+        read.push(...messages.map((message) => message.text));
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return [{ text: messages.map(({ text }) => text).join("|"), sourceMessageIds: messages.map(({ id }) => id) }];
+      },
     };
     const messages: string[] = [];
     for (const channel of Array.from({ length: 6 }, (_, i) => i)) {
@@ -78,7 +107,7 @@ test("two servers that read the same messages while they change make each memory
       }
     }
 
-    const [one, two] = await Promise.all([start({ engine }), start({ engine })]);
+    const [one, two] = await Promise.all([start(engine), start(engine)]);
     const changed = messages.filter((_, i) => i % 10 === 0);
     await Promise.all(
       changed.map(async (id, i) => {
@@ -89,29 +118,41 @@ test("two servers that read the same messages while they change make each memory
       }),
     );
 
-    const db = await createPostgresDatabase(own.href);
-    try {
-      const waiting = async () => (await db.query("SELECT 1 FROM memory_messages WHERE waiting")).rows.length;
-      await expect.poll(waiting, { timeout: 20_000 }).toBe(0);
-      const { rows } = await db.query("SELECT canonical_text FROM memory_units");
-      const texts = rows.flatMap((row) => String(row.canonical_text).split("|")).toSorted();
-      const expected = messages.flatMap((_, i) => {
-        if (i % 10 !== 0) return [`lynx ${Math.floor(i / 20)}-${i % 20}`];
-        return (i / 10) % 3 === 0 ? [] : [`edited ${i / 10}`];
-      });
-      expect(texts).toEqual(expected.toSorted());
-      // Batches with a changed message are read again, the others once.
-      expect(read.length).toBeLessThan(messages.length * 2);
-      expect(logs.filter((line) => line.includes("failed"))).toEqual([]);
-    } finally {
-      await db.close?.();
-    }
-  } finally {
-    for (const server of servers) {
-      await server.close();
-      await server.db.close?.();
-    }
-    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
-    await admin.end();
-  }
+    await expect.poll(async () => waiting(db), { timeout: 20_000 }).toBe(0);
+    const { rows } = await db.query("SELECT canonical_text FROM memory_units");
+    const texts = rows.flatMap((row) => String(row.canonical_text).split("|")).toSorted();
+    const expected = messages.flatMap((_, i) => {
+      if (i % 10 !== 0) return [`lynx ${Math.floor(i / 20)}-${i % 20}`];
+      return (i / 10) % 3 === 0 ? [] : [`edited ${i / 10}`];
+    });
+    expect(texts).toEqual(expected.toSorted());
+    // Batches with a changed message are read again, the others once.
+    expect(read.length).toBeLessThan(messages.length * 2);
+    expect(logs.filter((line) => line.includes("failed"))).toEqual([]);
+  });
+});
+
+test("reading messages doesn't wait for a transaction of core that holds them", async () => {
+  await inSchema(async ({ db, principal, say, service, start }) => {
+    const channel = await service.createChannel(principal, "general", "public");
+    for (const text of ["lynx", "ocelot", "serval"]) await say(channel, text);
+    const reading = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const { db: other } = await start({
+      ...ENGINE,
+      derive: async (messages, signal) => {
+        reading.resolve();
+        await held.promise;
+        return sentenceMemory().derive(messages, signal);
+      },
+    });
+    await reading.promise;
+
+    await db.tx(async (tx) => {
+      await tx.query("SELECT id FROM messages FOR UPDATE");
+      held.resolve();
+      await expect.poll(async () => waiting(other), { timeout: 5000 }).toBe(0);
+    });
+
+  });
 });

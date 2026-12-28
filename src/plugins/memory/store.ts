@@ -3,7 +3,7 @@ import type { PluginRuntimeContext } from "../../plugins.js";
 import { PermissionError } from "../../types.js";
 import type { Principal } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { MemoryRowSchema, isCurrentMemory, mapRow } from "./schemas.js";
+import { MemoryRowSchema, isCurrentMemory, mapRow, sourceMessageIds } from "./schemas.js";
 import type { MemoryUnit } from "./schemas.js";
 
 /** The memories `u` that `condition` holds for, without those whose messages changed. */
@@ -13,8 +13,7 @@ const loadUnits = async (
   params: readonly SqlValue[],
 ): Promise<MemoryUnit[]> => {
   const { rows } = await db.query(
-    `SELECT u.*, CAST((SELECT json_agg(s.message_id ORDER BY s.created_at, s.message_id)
-                         FROM memory_source_messages s WHERE s.memory_id = u.id) AS TEXT) AS source_message_ids
+    `SELECT u.*, CAST(${sourceMessageIds("u.id")} AS TEXT) AS source_message_ids
        FROM memory_units u WHERE ${isCurrentMemory("u.id")} AND ${condition}`,
     params,
   );

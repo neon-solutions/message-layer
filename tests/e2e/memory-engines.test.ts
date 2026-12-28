@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { createPgliteDatabase, type SqlDatabase } from "../../src/db.js";
 import { memoryPlugin, sentenceMemory } from "../../src/plugins/memory.js";
 import type { MemoryEngine, MemoryMessage, MemoryPluginOptions } from "../../src/plugins/memory.js";
@@ -140,9 +140,8 @@ describe("batches", () => {
     const { memories, say } = await start(await database(), { engine });
     await say("a lynx");
     await say("an ocelot and a serval");
-    await expect.poll(memories).toEqual(["a lynx"]);
-    await say("a puma");
     await expect.poll(memories).toEqual(["a lynx", "an ocelot"]);
+    expect(engine.batches.map((messages) => messages.map((message) => message.text))).toEqual([["a lynx"], ["an ocelot "]]);
   });
 
   test("messages without text are not passed on, and hold nothing up", async () => {
@@ -157,6 +156,39 @@ describe("batches", () => {
     await say("lynx");
     await expect.poll(memories).toEqual(["lynx"]);
     expect(engine.batches).toHaveLength(1);
+  });
+
+  test("a batch is full once it holds as much text as asked for", async () => {
+    const { memories, say } = await start(await database(), { engine: joining({ maxMessages: 10, maxChars: 10 }) });
+    await say("lynx");
+    await say("ocelot");
+    await expect.poll(memories).toEqual(["lynx + ocelot"]);
+  });
+
+  test("two servers that claim batches of a stream in the same millisecond keep both", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.now() });
+    cleanups.push(async () => void vi.useRealTimers());
+    const db = await database();
+    const off = await start(db, null);
+    for (const text of ["lynx", "ocelot"]) await off.say(text);
+    const slow = Promise.withResolvers<void>();
+    const reading = Promise.withResolvers<void>();
+    const batch = { maxMessages: 1, maxChars: 1000, idleMs: 0 };
+    const waits: MemoryEngine = {
+      ...sentenceMemory(),
+      batch,
+      derive: async (messages, signal) => {
+        reading.resolve();
+        await slow.promise;
+        return sentenceMemory().derive(messages, signal);
+      },
+    };
+    await start(db, { engine: waits }, off);
+    await reading.promise;
+    const two = await start(db, { engine: { ...sentenceMemory(), batch } }, off);
+    await expect.poll(two.memories).toEqual(["ocelot"]);
+    slow.resolve();
+    await expect.poll(two.memories).toEqual(["lynx", "ocelot"]);
   });
 
   test("reads four streams at a time, and the others in turn", async () => {
@@ -224,6 +256,29 @@ describe("messages that change", () => {
     expect(rows).toEqual([{ body: "the ocelot sleeps" }]);
   });
 
+  test("redacting a message drops a text that was made from it twice", async () => {
+    const engine: MemoryEngine = {
+      id: "pairs",
+      batch: { maxMessages: 3, maxChars: 1000, idleMs: 60_000 },
+      derive: async (messages) => {
+        const [first, second, third] = messages.map((message) => message.id);
+        return first === undefined || second === undefined || third === undefined
+          ? []
+          : [[first, second], [second, third]].map((sourceMessageIds) => ({ text: "the code is 1234", sourceMessageIds }));
+      },
+    };
+    const { client, general, memories, principal, say, server } = await start(await database(), { engine });
+    await say("what is the code?");
+    const secret = await say("1234");
+    await say("thank you");
+    await expect.poll(memories).toEqual(["the code is 1234"]);
+    expect((await client.listMemory(general))[0]?.sourceMessageIds).toHaveLength(3);
+    await server.service.redactMessage(principal, secret);
+    expect(await memories()).toEqual([]);
+    await expect.poll(async () => (await server.db.query("SELECT 1 FROM memory_units")).rows).toEqual([]);
+    expect(await memories()).toEqual([]);
+  });
+
   test("a message that is edited while the engine reads it is read again", async () => {
     const asked: { release: () => void }[] = [];
     const engine: MemoryEngine = {
@@ -282,7 +337,71 @@ describe("messages that change", () => {
   });
 });
 
+describe("while memory was off", () => {
+  test("an edit of a message that had nothing to remember is read", async () => {
+    const db = await database();
+    const first = await start(db, {});
+    const messageId = await first.say("ok");
+    await expect.poll(async () => (await db.query("SELECT waiting FROM memory_messages")).rows).toEqual([{ waiting: false }]);
+    await first.close();
+    const off = await start(db, null, first);
+    await off.edit(messageId, "the lynx sleeps");
+    await off.close();
+    const second = await start(db, {}, first);
+    await expect.poll(second.memories).toEqual(["the lynx sleeps"]);
+  });
+
+  test("a redaction leaves what another message said too in the search results", async () => {
+    const db = await database();
+    const first = await start(db, {});
+    const [redacted, kept] = [await first.say("the lynx sleeps"), await first.say("the lynx sleeps")];
+    await expect.poll(async () => (await first.client.listMemory(first.general))[0]?.sourceMessageIds).toEqual([redacted, kept]);
+    await first.close();
+    const off = await start(db, null, first);
+    await off.server.service.redactMessage(off.principal, redacted);
+    await off.close();
+    const second = await start(db, {}, first);
+    await expect
+      .poll(async () => (await second.client.search("lynx", { entityTypes: ["memory"] })).hits)
+      .toMatchObject([{ metadata: { sourceMessageIds: [kept] } }]);
+  });
+});
+
 describe("another engine", () => {
+  test("a server with the engine from before stops reading", async () => {
+    const db = await database();
+    const before = await start(db, { engine: { ...sentenceMemory(), id: "before" } });
+    const after = await start(db, { engine: joining({ maxMessages: 2 }) }, before);
+    await before.say("the lynx sleeps");
+    await after.say("the ocelot sleeps");
+    await expect.poll(after.memories).toEqual(["the lynx sleeps + the ocelot sleeps"]);
+  });
+
+  test("a batch that the engine from before still reads is not stored", async () => {
+    const db = await database();
+    const reading = Promise.withResolvers<void>();
+    const slow = Promise.withResolvers<void>();
+    const engine: MemoryEngine = {
+      ...sentenceMemory(),
+      id: "before",
+      derive: async (messages, signal) => {
+        reading.resolve();
+        await slow.promise;
+        return sentenceMemory().derive(messages, signal);
+      },
+    };
+    const before = await start(db, { engine });
+    await before.say("the lynx sleeps");
+    await reading.promise;
+    const after = await start(db, { engine: joining({ maxMessages: 1 }) }, before);
+    await expect.poll(after.memories).toEqual(["the lynx sleeps"]);
+    const { rows } = await db.query("SELECT id FROM memory_units");
+    slow.resolve();
+    await after.say("the ocelot sleeps");
+    await expect.poll(after.memories).toHaveLength(2);
+    expect((await db.query("SELECT id FROM memory_units")).rows).toEqual(expect.arrayContaining(rows));
+  });
+
   test("makes the memories again from the stored messages, and keeps the promoted ones", async () => {
     const db = await database();
     const first = await start(db, {});
@@ -379,6 +498,12 @@ describe("sentenceMemory", () => {
     const long = Array.from({ length: 12 }, (_, i) => `Sentence number ${i + 10} says something about the lynx.`);
     await say(`${long.join(" ")} Ok`);
     await expect.poll(memories).toEqual([...long, "a short message. With two sentences."]);
+  });
+
+  test("a summary doesn't end in half an emoji", async () => {
+    const { client, general, say } = await start(await database(), {});
+    await say(`${"x".repeat(136)}🚗 fast`);
+    await expect.poll(async () => (await client.listMemory(general)).map((unit) => unit.summary)).toEqual([`${"x".repeat(136)}…`]);
   });
 
   test("a memory has up to 16 keywords and a short summary", async () => {

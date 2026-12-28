@@ -26,6 +26,12 @@ export const isCurrentMemory = (memoryId: string): string =>
         AND (m.id IS NULL OR m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq)
       OFFSET 0)`;
 
+/** The ids of a memory's messages as JSON, in the order they were read. */
+export const sourceMessageIds = (memoryId: string): string =>
+  `(SELECT jsonb_agg(s.message_id ORDER BY s.created_at, s.message_id)
+      FROM (SELECT message_id, MIN(created_at) AS created_at FROM memory_source_messages
+             WHERE memory_id = ${memoryId} GROUP BY message_id) s)`;
+
 const { bodyHash, searchText } = textColumns("canonical_text");
 
 export const MEMORY_UNITS: SearchTable = {
@@ -62,22 +68,28 @@ export const MEMORY_SCHEMA = [
     message_id TEXT NOT NULL,
     actor_id TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    PRIMARY KEY (memory_id, message_id),
     FOREIGN KEY (memory_id) REFERENCES memory_units(id) ON DELETE CASCADE
   )`,
   SOURCE_VERSION_SQL,
-  // Sources with the same one belong together: the memory was made from all of them at once.
-  `ALTER TABLE memory_source_messages ADD COLUMN IF NOT EXISTS derivation_id TEXT`,
+  // Sources with the same one belong together: the memory was made from all of them at once. The
+  // same text can be made more than once, also from the same message.
+  `ALTER TABLE memory_source_messages ADD COLUMN IF NOT EXISTS derivation_id TEXT,
+                                      DROP CONSTRAINT IF EXISTS memory_source_messages_pkey`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_sources
+     ON memory_source_messages(memory_id, message_id, derivation_id)`,
   `ALTER TABLE memory_units ADD COLUMN IF NOT EXISTS ${searchText},
                             ADD COLUMN IF NOT EXISTS ${bodyHash}`,
-  // The messages that memory knows of, and which of them wait to be made into memories.
+  // The messages that memory knows of, which of them wait to be made into memories, and the
+  // `changed_seq` of the others when they were read. Without a foreign key, no lock of this
+  // table meets one of core.
   `CREATE TABLE IF NOT EXISTS memory_messages (
     message_id TEXT PRIMARY KEY,
     stream_id TEXT NOT NULL,
     stream_seq INTEGER NOT NULL,
     waiting BOOLEAN NOT NULL DEFAULT TRUE,
-    claimed_until TEXT,
-    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+    changed_seq INTEGER,
+    claim_id TEXT,
+    claimed_until TEXT
   )`,
   `CREATE TABLE IF NOT EXISTS memory_engine (id TEXT PRIMARY KEY)`,
   ...READABLE_STREAMS_INDEXES,
@@ -168,7 +180,10 @@ const STOPWORDS = new Set([
 ]);
 
 export const summarize = (canonical: string): string =>
-  canonical.length <= 140 ? canonical : `${canonical.slice(0, 137)}…`;
+  canonical.length <= 140
+    ? canonical
+    : // The cut can split an emoji.
+      `${canonical.slice(0, 137).replace(/\p{Surrogate}$/u, "")}…`;
 
 export const extractKeywords = (canonical: string): string[] => {
   const seen = new Set<string>();
