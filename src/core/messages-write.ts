@@ -1,4 +1,5 @@
 import { Effect, Schema } from "effect";
+import type { DbClient } from "../db.js";
 import type { SqlTransaction } from "./db.js";
 import { PermissionDeniedError } from "./errors.js";
 import type { DatabaseError, ValidationFailedError } from "./errors.js";
@@ -385,6 +386,17 @@ const insertMessageInTx = (
       events: emitted,
     } satisfies AppendOutcome;
   });
+
+export type WriteOptions = {
+  /**
+   * Runs in the transaction of the write, before anything is written. If it throws, nothing is
+   * written and the caller gets that error. A row it locks stays locked until the write is visible.
+   */
+  readonly guard?: (tx: DbClient) => Promise<void>;
+};
+
+export const runGuard = (tx: SqlTransaction, { guard }: WriteOptions) =>
+  guard === undefined ? Effect.void : Effect.promise(async () => guard(tx.rawClient));
 
 export const appendMessageInTx = (
   deps: MessageDeps,

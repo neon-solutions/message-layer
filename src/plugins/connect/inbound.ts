@@ -12,16 +12,22 @@ import {
   buildParts,
 } from "./inbound-parts.js";
 import type { Target } from "./inbound-parts.js";
-import { BusyError, withClaim } from "./claims.js";
+import { withClaim } from "./claims.js";
 import type { Claim } from "./claims.js";
-import { droppedArtifacts, findDelivered, findReceived, unlinkArtifact } from "./received.js";
+import { findDelivered, findReceived, retireArtifacts, unlinkArtifact } from "./received.js";
 import type { Received } from "./received.js";
 import { DeliverySchema, IdRowSchema, OriginSchema } from "./schemas.js";
 import type { Delivery, PostDelivery, WireMessage, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, verifyDelivery } from "./signing.js";
-import { findOrLink, findSharedMessage, idempotencyKey, remotePrincipal } from "./store.js";
-import type { ConnectDeps, Link } from "./store.js";
+import {
+  BusyError,
+  findOrLink,
+  findSharedMessage,
+  idempotencyKey,
+  remotePrincipal,
+} from "./store.js";
+import type { ConnectDeps, Guard, Link } from "./store.js";
 import { readBody, toLine } from "./text.js";
 
 const MAX_TEXT_BODY_BYTES = 1024 * 1024;
@@ -45,18 +51,21 @@ const resolveAuthor = async (
   const actorId = await findOrLink(
     deps,
     { connectionId: link.id, kind: "actor", remoteId: author.id },
-    async () => {
-      const created = await deps.service.createActor(
-        link.orgId,
-        author.type,
-        `${authorName(author.name)} (${link.peer.name})`,
-      );
+    {
+      create: async () => {
+        const created = await deps.service.createActor(
+          link.orgId,
+          author.type,
+          `${authorName(author.name)} (${link.peer.name})`,
+        );
 
-      await deps.service.addChannelMember(link.principal, link.channelId, created);
+        await deps.service.addChannelMember(link.principal, link.channelId, created);
 
-      return created;
+        return created;
+      },
+      discard: async (created) =>
+        deps.service.removeChannelMember(link.principal, link.channelId, created),
     },
-    async (created) => deps.service.removeChannelMember(link.principal, link.channelId, created),
   );
 
   await assertNotRemoved(deps, link, actorId);
@@ -110,14 +119,16 @@ const resolveTarget = async (
   const threadId = await findOrLink(
     deps,
     { connectionId: link.id, kind: "thread", remoteId: parentId },
-    async () =>
-      (await findThread(deps, link, parentId)) ??
-      deps.service.createThread(
-        remotePrincipal(link, actorId),
-        link.channelId,
-        parentId,
-        link.visibility,
-      ),
+    {
+      create: async () =>
+        (await findThread(deps, link, parentId)) ??
+        deps.service.createThread(
+          remotePrincipal(link, actorId),
+          link.channelId,
+          parentId,
+          link.visibility,
+        ),
+    },
   );
 
   return { streamId: threadId, streamType: "thread" };
@@ -150,39 +161,35 @@ const acceptPost = async (
     return delivered;
   }
 
-  const parts = await buildParts(deps, link, message, { actorId, target });
+  const { guard } = claim;
+  const parts = await buildParts(deps, link, message, { actorId, target, guard });
 
-  await claim.renew();
-
-  const appended = await deps.service.appendMessage(remotePrincipal(link, actorId), {
-    ...target,
-    parts,
-    idempotencyKey: idempotencyKey(link.id, message.id),
-    autoRequestOnDeny: false,
-  });
+  const appended = await deps.service.appendMessage(
+    remotePrincipal(link, actorId),
+    {
+      ...target,
+      parts,
+      idempotencyKey: idempotencyKey(link.id, message.id),
+      autoRequestOnDeny: false,
+    },
+    { guard },
+  );
 
   return appended.messageId;
-};
-
-type ReceivedChange = {
-  readonly received: Received;
-  readonly remoteId: string;
-  readonly claim: Claim;
 };
 
 /** Runs again when a retry finds the change already applied, since the host may have stopped here. */
 const deleteDroppedAttachments = async (
   deps: ConnectDeps,
   link: Link,
-  { received, remoteId, claim }: ReceivedChange,
+  message: { readonly id: string | null; readonly remoteId: string },
+  { guard }: Claim,
 ): Promise<void> => {
-  await claim.renew();
-
-  const dropped = await droppedArtifacts(deps, link, { id: received.id, remoteId });
+  const dropped = await retireArtifacts(deps, link, message, guard);
 
   await mapInOrder(dropped, async (artifact) => {
     await deps.service.deleteArtifact(
-      remotePrincipal(link, received.actor_id),
+      remotePrincipal(link, artifact.created_by_actor_id),
       artifact.local_id,
     );
     await unlinkArtifact(deps, link, artifact.remote_id);
@@ -197,17 +204,20 @@ const revisionOf = (received: Received): number =>
 const applyEdit = async (
   deps: ConnectDeps,
   link: Link,
-  { received, edit, claim }: Omit<ReceivedChange, "remoteId"> & { readonly edit: WireMessage },
+  { received, edit, guard }: {
+    readonly received: Received;
+    readonly edit: WireMessage;
+    readonly guard: Guard;
+  },
 ): Promise<void> => {
   const { actor_id: actorId, stream_id: streamId, stream_type: streamType } = received;
 
   await assertNotRemoved(deps, link, actorId);
 
   const target: Target = { streamId, streamType };
-  const parts = await buildParts(deps, link, edit, { actorId, target });
+  const parts = await buildParts(deps, link, edit, { actorId, target, guard });
 
-  await claim.renew();
-  await deps.service.editMessage(remotePrincipal(link, actorId), received.id, parts);
+  await deps.service.editMessage(remotePrincipal(link, actorId), received.id, parts, { guard });
 };
 
 /** Null when this instance doesn't have the message, for example because it refused it. */
@@ -226,11 +236,11 @@ const acceptEdit = async (
   try {
     // A retry can arrive after a newer version, and a moderator here may have redacted the message.
     if (received.redacted === 0 && edit.revision > revisionOf(received)) {
-      await applyEdit(deps, link, { received, edit, claim });
+      await applyEdit(deps, link, { received, edit, guard: claim.guard });
     }
   } finally {
     // Also after a refused edit, whose own attachments are then in no version.
-    await deleteDroppedAttachments(deps, link, { received, remoteId: edit.id, claim });
+    await deleteDroppedAttachments(deps, link, { id: received.id, remoteId: edit.id }, claim);
   }
 
   return received.id;
@@ -247,12 +257,14 @@ const acceptRedaction = async (
 
   if (received === null) {
     await claim.markRedacted();
+    // A post that didn't get to the end may have stored some already.
+    await deleteDroppedAttachments(deps, link, { id: null, remoteId }, claim);
 
     return null;
   }
 
   await deps.service.redactMessage(remotePrincipal(link, received.actor_id), received.id);
-  await deleteDroppedAttachments(deps, link, { received, remoteId, claim });
+  await deleteDroppedAttachments(deps, link, { id: received.id, remoteId }, claim);
 
   return received.id;
 };

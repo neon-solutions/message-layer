@@ -24,8 +24,11 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
     FOREIGN KEY (connection_id) REFERENCES connect_connections(id)
       ON UPDATE CASCADE ON DELETE CASCADE
   )`,
+  // The position of the last reply that was sent, whether or not the peer answered.
+  "ALTER TABLE connect_cursors ADD COLUMN IF NOT EXISTS attempted_seq INTEGER",
   // kind 'actor': remote actor id -> local actor. kind 'thread': local parent message id -> local
-  // thread. kind 'artifact': remote message id and content digest -> local artifact.
+  // thread. kind 'artifact': remote message id and content digest -> local artifact. Its
+  // own id takes the digest's place once it is about to be deleted.
   `CREATE TABLE IF NOT EXISTS connect_links (
     connection_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('actor','thread','artifact')),
@@ -174,6 +177,11 @@ export const LocalIdRowSchema = Schema.Struct({ local_id: Schema.String });
 export const ActorLinkRowSchema = Schema.Struct({
   local_id: Schema.String,
   remote_id: Schema.String,
+});
+
+export const RetiredArtifactRowSchema = Schema.Struct({
+  ...ActorLinkRowSchema.fields,
+  created_by_actor_id: Schema.String,
 });
 
 export const IdRowSchema = Schema.Struct({ id: Schema.String });

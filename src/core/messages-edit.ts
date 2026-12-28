@@ -10,7 +10,9 @@ import {
   insertMessagePartsInTx,
   insertMessageTargetsInTx,
   nextSeqTx,
+  runGuard,
 } from "./messages-write.js";
+import type { WriteOptions } from "./messages-write.js";
 import { MessagePartTypeSchema, StreamTypeSchema } from "./schemas.js";
 import type { MessagePart, Principal } from "./schemas.js";
 import type { DomainEvent } from "./types.js";
@@ -169,6 +171,7 @@ export const editMessageOp = (deps: MessageDeps) =>
     principal: Principal,
     messageId: string,
     input: readonly MessagePart[],
+    options: WriteOptions = {},
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
@@ -177,6 +180,8 @@ export const editMessageOp = (deps: MessageDeps) =>
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        yield* runGuard(tx, options);
+
         const message = yield* loadEditable(tx, principal, messageId);
 
         const resolved = yield* deps.privacy.assertStreamReadable(

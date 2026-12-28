@@ -609,10 +609,13 @@ describe("edits and redactions", () => {
     const { acme, globex } = await createPair();
     let gate = Promise.withResolvers<void>();
     let isStoring = Promise.withResolvers<void>();
+    let slowFile = "";
     class SlowStorage extends InMemoryStorageAdapter {
       public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
-        isStoring.resolve();
-        await gate.promise;
+        if (args[1].toString().includes(slowFile)) {
+          isStoring.resolve();
+          await gate.promise;
+        }
         await super.put(...args);
       }
     }
@@ -685,6 +688,26 @@ describe("edits and redactions", () => {
     });
     expect([refused, await files()]).toEqual([422, []]);
     expect(await send({ redaction: { id: "r1" } })).toBe(200);
+
+    // A redaction that takes over leaves nothing for the slow request to finish.
+    const redactMeanwhile = (id: string) => async () => {
+      await acme.db.query("UPDATE connect_receiving SET claimed_until='2000' WHERE claimed_by IS NOT NULL");
+      expect(await send({ redaction: { id } })).toBe(200);
+      expect(await files()).toEqual([]);
+    };
+    const [stored, storing] = [version(1).parts, version(2).parts];
+    const post = { ...version(0), id: "r2", parts: stored };
+    const lateEdit = { edit: { ...post, revision: 2, parts: [...stored, ...storing] } };
+    expect(await whileStoring({ message: post }, async () => undefined)).toBe(200);
+    expect([await whileStoring(lateEdit, redactMeanwhile("r2")), await files()]).toEqual([503, []]);
+
+    const latePost = { message: { ...version(0), id: "r3", parts: [...stored, ...storing] } };
+    const count = (await read(acme)).length;
+    slowFile = "v2";
+    expect([await whileStoring(latePost, redactMeanwhile("r3")), await files()]).toEqual([503, []]);
+    expect(await read(acme)).toHaveLength(count);
+    expect(await send(latePost)).toBe(200);
+    expect(await read(acme)).toHaveLength(count);
   });
 
   test("a peer that doesn't know edits counts as a rejection and doesn't hold back later messages", async () => {
@@ -1118,6 +1141,47 @@ describe("overlapping work", () => {
     ]);
     await connect.flush();
     expect(bodies).toHaveLength(2);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+
+    // Version 0.3 withheld replies too, but left nothing that says so.
+    await acme.db.query("DELETE FROM connect_withheld");
+    await acme.db.query("UPDATE messages SET changed_seq=NULL WHERE id=?", [topic]);
+    await acme.service.editMessage(acme.admin, reply.messageId, [
+      { type: "text", payload: { text: "reply, corrected again" } },
+    ]);
+    await connect.flush();
+    expect(bodies).toHaveLength(2);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+  });
+
+  test("a reply whose answer got lost keeps getting edits after its parent is redacted", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    let isLosing = false;
+    await serve(globex, async (request) => {
+      const response = await globexConnect.fetch(request);
+      return isLosing ? new Response("gone", { status: 502 }) : response;
+    });
+    const { messageId: topic } = await say(acme, "topic");
+    await connect.flush();
+    const thread = await acme.service.createThread(acme.admin, acme.channelId, topic);
+    const reply = await acme.service.appendMessage(acme.admin, {
+      streamId: thread,
+      streamType: "thread",
+      parts: [{ type: "text", payload: { text: "reply" } }],
+      idempotencyKey: "reply",
+    });
+    isLosing = true;
+    await connect.flush();
+    isLosing = false;
+    await acme.service.redactMessage(acme.admin, topic);
+    await acme.service.editMessage(acme.admin, reply.messageId, [
+      { type: "text", payload: { text: "reply, corrected" } },
+    ]);
+    await connect.flush();
+    const [remoteThread] = await globex.service.listThreads(globex.admin, globex.channelId);
+    expect(texts(await read(globex, remoteThread!.id))).toEqual(["reply, corrected"]);
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 
@@ -1618,17 +1682,29 @@ describe("overlapping work", () => {
     await embed(acme, globex);
     const key = { connectionId: CONNECTION_ID, kind: "actor", remoteId: "r" } as const;
     const discarded: string[] = [];
-    const linked = await findOrLink(
-      acme,
-      key,
-      async () => {
-        await findOrLink(acme, key, async () => "first");
+    const linked = await findOrLink(acme, key, {
+      create: async () => {
+        await findOrLink(acme, key, { create: async () => "first" });
         return "second";
       },
-      async (id) => void discarded.push(id),
-    );
+      discard: async (id) => void discarded.push(id),
+    });
     expect(linked).toBe("first");
     expect(discarded).toEqual(["second"]);
+  });
+
+  test("an error while a link is stored keeps what was created, since the link may exist", async () => {
+    const { acme, globex } = await createPair();
+    await embed(acme, globex);
+    const key = { connectionId: CONNECTION_ID, kind: "artifact", remoteId: "r:1" } as const;
+    const discarded: string[] = [];
+    const linking = findOrLink(acme, key, {
+      create: async () => "created",
+      discard: async (id) => void discarded.push(id),
+      guard: async (tx) => void (await tx.query("SELECT 1 / 0")),
+    });
+    await expect(linking).rejects.toThrow("division by zero");
+    expect(discarded).toEqual([]);
   });
 
   test("two flushes rejecting the same message count it once", async () => {

@@ -99,7 +99,8 @@ export const listChanges = async (
 /**
  * True if the message is redacted, for a post in a thread if the thread's parent is, and for an
  * edit if the post was withheld for that reason. Another edit under a redacted parent goes out,
- * because the peer has the old version.
+ * because the peer has the old version. A parent without `changed_seq` was redacted by a version
+ * that didn't record what it withheld, so no edit under it goes out.
  */
 export const isWithdrawn = async (
   deps: ConnectDeps,
@@ -108,24 +109,31 @@ export const isWithdrawn = async (
   { id, kind }: Pick<Change, "id" | "kind">,
 ): Promise<boolean> => {
   const { rows } = await deps.db.query(
-    `SELECT id FROM messages
-      WHERE redacted = 1
-        AND (id = ? OR id = (SELECT parent_message_id FROM threads WHERE id = ?))
+    `SELECT id FROM messages WHERE id = ? AND redacted = 1
+     UNION ALL
+     SELECT p.id FROM threads t JOIN messages p ON p.id = t.parent_message_id
+      WHERE t.id = ? AND p.redacted = 1 AND (p.changed_seq IS NULL OR CAST(? AS TEXT) = 'post')
      UNION ALL
      SELECT message_id FROM connect_withheld WHERE connection_id = ? AND message_id = ?`,
-    [id, kind === "post" ? streamId : "", link.id, id],
+    [id, streamId, kind, link.id, id],
   );
 
   return rows.length > 0;
 };
 
+/** Records nothing for a post that was sent before without an answer: the peer may have it. */
 export const recordWithheld = async (
   deps: ConnectDeps,
   link: Pick<Link, "id">,
-  messageId: string,
+  streamId: string,
+  { id, seq }: Pick<Change, "id" | "seq">,
 ): Promise<void> => {
   await deps.db.query(
-    "INSERT INTO connect_withheld(connection_id,message_id) VALUES (?,?) ON CONFLICT DO NOTHING",
-    [link.id, messageId],
+    `INSERT INTO connect_withheld(connection_id,message_id)
+     SELECT ?, ? WHERE NOT EXISTS (
+       SELECT 1 FROM connect_cursors
+        WHERE connection_id = ? AND stream_id = ? AND attempted_seq >= ?)
+     ON CONFLICT DO NOTHING`,
+    [link.id, id, link.id, streamId, seq],
   );
 };

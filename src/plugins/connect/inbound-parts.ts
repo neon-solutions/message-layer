@@ -6,7 +6,7 @@ import type { WireMessage, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf } from "./signing.js";
 import { findOrLink, isActive, isMember, remoteIdsByActor, remotePrincipal } from "./store.js";
-import type { ConnectDeps, Link } from "./store.js";
+import type { ConnectDeps, Guard, Link } from "./store.js";
 import { toLine } from "./text.js";
 
 export const MAX_NAME_LENGTH = 80;
@@ -58,6 +58,7 @@ const storeAttachment = async (
     readonly target: Target;
     readonly part: Extract<WirePart, { readonly type: "artifact" }>;
     readonly remoteId: string;
+    readonly guard: Guard;
   },
 ): Promise<MessagePart> => {
   const { filename, contentType } = input.part;
@@ -68,18 +69,19 @@ const storeAttachment = async (
     const artifactId = await findOrLink(
       deps,
       { connectionId: link.id, kind: "artifact", remoteId: input.remoteId },
-      async () => {
-        const artifact = await deps.service.registerArtifact(author, {
-          ...input.target,
-          filename,
-          contentType,
-          content,
-        });
+      {
+        create: async () => {
+          const artifact = await deps.service.registerArtifact(author, {
+            ...input.target,
+            filename,
+            contentType,
+            content,
+          });
 
-        return artifact.id;
-      },
-      async (created) => {
-        await deps.service.deleteArtifact(author, created);
+          return artifact.id;
+        },
+        discard: async (created) => deps.service.deleteArtifact(author, created),
+        guard: input.guard,
       },
     );
 
@@ -123,7 +125,7 @@ export const buildParts = async (
   deps: ConnectDeps,
   link: Link,
   message: WireMessage,
-  { actorId, target }: { readonly actorId: string; readonly target: Target },
+  input: { readonly actorId: string; readonly target: Target; readonly guard: Guard },
 ): Promise<MessagePart[]> => {
   const readers = await mapInOrder(message.parts, async (part): Promise<PartReader> => {
     if (part.type !== "artifact") {
@@ -132,14 +134,14 @@ export const buildParts = async (
 
     // By content rather than position, since an edit can put another file at the same position.
     const remoteId = artifactLinkId(message.id, digestOf(Buffer.from(JSON.stringify(part))));
-    const stored = await storeAttachment(deps, link, { actorId, target, part, remoteId });
+    const stored = await storeAttachment(deps, link, { ...input, part, remoteId });
 
     return async () => stored;
   });
 
   // Storing attachments takes a while, so everyone's membership is read after it.
   await assertNotPaused(deps, link);
-  await assertNotRemoved(deps, link, actorId);
+  await assertNotRemoved(deps, link, input.actorId);
 
   const remoteActors = await remoteIdsByActor(deps, link);
 

@@ -15,6 +15,7 @@ import type { MessageLayerDomainError } from "./errors.js";
 import { GrantService } from "./grants.js";
 import { buildMessageLayerLive } from "./layer.js";
 import type { MessageLayerServices } from "./layer.js";
+import type { WriteOptions } from "./messages-write.js";
 import { MessageService } from "./messages.js";
 import { OrgService } from "./orgs.js";
 import { PermissionRequestService } from "./permission-requests.js";
@@ -195,23 +196,22 @@ export class MessageLayer {
   public async appendMessage(
     principal: Principal,
     input: AppendMessageInput & { readonly autoRequestOnDeny?: false | undefined },
+    options?: WriteOptions,
   ): Promise<AppendMessageSuccess>;
+  public async appendMessage(principal: Principal, input: AppendMessageInput, options?: WriteOptions): Promise<AppendMessageResult>;
   public async appendMessage(
     principal: Principal,
     input: AppendMessageInput,
-  ): Promise<AppendMessageResult>;
-  public async appendMessage(
-    principal: Principal,
-    input: AppendMessageInput,
+    options?: WriteOptions,
   ): Promise<AppendMessageResult> {
     return this.runEffect(
-      Effect.flatMap(MessageService, (svc) => svc.appendMessage(principal, input)),
+      Effect.flatMap(MessageService, (svc) => svc.appendMessage(principal, input, options)),
     );
   }
 
-  public async editMessage(principal: Principal, messageId: string, parts: MessageParts) {
+  public async editMessage(principal: Principal, messageId: string, parts: MessageParts, options?: WriteOptions) {
     return this.runEffect(
-      Effect.flatMap(MessageService, (svc) => svc.editMessage(principal, messageId, parts)),
+      Effect.flatMap(MessageService, (svc) => svc.editMessage(principal, messageId, parts, options)),
     );
   }
 

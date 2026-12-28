@@ -334,7 +334,8 @@ describe("search plugin (standalone)", () => {
   test("nothing keeps the old text of a changed message, even one changed while the plugins were off", async () => {
     const plugins: PluginSpec[] = ["memory", "search"];
     const running = await makeHarness(plugins);
-    const { db, service } = running;
+    const { db } = running;
+    let { service } = running;
     const orgId = await service.createOrg("Changed");
     const actorId = await service.createActor(orgId, "human", "editor");
     const admin: Principal = {
@@ -377,8 +378,32 @@ describe("search plugin (standalone)", () => {
     await running.dispose();
     await service.editMessage(admin, edited, [{ type: "ui", payload: { chart: 1 } }]);
     const restarted = await makeHarness(plugins, db);
+    ({ service } = restarted);
     await expectStored(["thread untitled", "thread untitled"]);
-    await restarted.close();
+
+    // Without memory, its units keep the old text, and search must not show it.
+    const [first, second, third] = [await say("figs are sweet"), await say("grapes are sweet"), await say("herbs are green")];
+    await expectStored(
+      ["figs are sweet", "grapes are sweet", "herbs are green"].flatMap(about).concat("thread untitled", "thread untitled"),
+    );
+    await restarted.dispose();
+    await service.editMessage(admin, first, [{ type: "text", payload: { text: "figs are dry" } }]);
+    await service.redactMessage(admin, second);
+    const memories = async () => (await stored()).filter((line) => line.startsWith("memory"));
+    const alone = await makeHarness(["search"], db);
+    ({ service } = alone);
+    expect(await memories()).toEqual(["memory herbs are green"]);
+    await service.editMessage(admin, third, [{ type: "text", payload: { text: "herbs are dry" } }]);
+    await expect.poll(memories, { timeout: 5000 }).toEqual([]);
+    await alone.dispose();
+    const both = await makeHarness(plugins, db);
+    await expectStored([
+      ...["figs are dry", "herbs are dry"].flatMap(about),
+      "thread untitled",
+      "thread untitled",
+      "thread untitled",
+    ]);
+    await both.close();
   });
 
   test("autosuggest returns actor / channel / thread labels only", async () => {

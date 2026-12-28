@@ -11,7 +11,8 @@ import { decodeMessageParts } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
 import type { MessageDeps } from "./messages-read.js";
-import { appendMessageInTx, nextSeqTx } from "./messages-write.js";
+import { appendMessageInTx, nextSeqTx, runGuard } from "./messages-write.js";
+import type { WriteOptions } from "./messages-write.js";
 import { PermissionRequestService } from "./permission-requests.js";
 import { PrivacyService, decodeStreamType } from "./privacy.js";
 import { StreamTypeSchema } from "./schemas.js";
@@ -55,6 +56,7 @@ const appendMessageOp = (deps: MessageDeps) =>
   Effect.fn("messages.append")(function* (
     principal: Principal,
     input: AppendMessageInput,
+    options: WriteOptions = {},
   ): Effect.fn.Return<
     AppendMessageResult,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
@@ -64,7 +66,9 @@ const appendMessageOp = (deps: MessageDeps) =>
     const validated = yield* validateAppendInput(input);
 
     const { result, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
-      appendMessageInTx(deps, tx, { principal, input, ...validated }),
+      runGuard(tx, options).pipe(
+        Effect.andThen(appendMessageInTx(deps, tx, { principal, input, ...validated })),
+      ),
     );
 
     yield* deps.bus.publishAll(events);
@@ -148,6 +152,7 @@ export type MessageApi = {
   readonly appendMessage: (
     principal: Principal,
     input: AppendMessageInput,
+    options?: WriteOptions,
   ) => Effect.Effect<
     AppendMessageResult,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
@@ -156,6 +161,7 @@ export type MessageApi = {
     principal: Principal,
     messageId: string,
     parts: readonly MessagePart[],
+    options?: WriteOptions,
   ) => Effect.Effect<
     void,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError

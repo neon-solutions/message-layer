@@ -340,8 +340,8 @@ manages: actors (`human` / `agent` / `app`), channels, threads, messages
 | `channel.created`              | upsert `channel` document          |
 | `thread.created`               | upsert `thread` document           |
 | `message.appended`             | upsert `message` document          |
-| `message.edited`               | replace the `message` document     |
-| `message.redacted`             | delete the `message` document      |
+| `message.edited`               | replace the `message` document, delete `memory` documents made from the old version |
+| `message.redacted`             | delete the `message` document and `memory` documents made from it |
 | `MemoryIndexEvent` (composition) | upsert / delete `memory` document |
 
 Every result is privacy-filtered by delegating to the same core service

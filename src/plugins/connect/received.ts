@@ -1,7 +1,7 @@
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
-import { ActorLinkRowSchema, IdRowSchema, ReceivedRowSchema } from "./schemas.js";
+import { IdRowSchema, ReceivedRowSchema, RetiredArtifactRowSchema } from "./schemas.js";
 import { idempotencyKey } from "./store.js";
-import type { ConnectDeps, Link } from "./store.js";
+import type { ConnectDeps, Guard, Link } from "./store.js";
 
 export const findDelivered = async (
   deps: ConnectDeps,
@@ -41,29 +41,39 @@ export const findReceived = async (
 export const artifactLinkId = (remoteMessageId: string, digest: string): string =>
   `${remoteMessageId}:${digest}`;
 
-/** Attachments received with an earlier version of a message that its current version doesn't have. */
-export const droppedArtifacts = async (
+/**
+ * Takes the attachments that the current version of a message doesn't have, or all of them if this
+ * instance has no such message. From then on a delivery with the same file stores it again, so it
+ * is safe to delete these however long that takes.
+ */
+export const retireArtifacts = async (
   deps: ConnectDeps,
   link: Link,
-  message: { readonly id: string; readonly remoteId: string },
-): Promise<readonly (typeof ActorLinkRowSchema.Type)[]> => {
-  const prefix = artifactLinkId(message.remoteId, "");
+  message: { readonly id: string | null; readonly remoteId: string },
+  guard: Guard,
+): Promise<readonly (typeof RetiredArtifactRowSchema.Type)[]> =>
+  deps.db.tx(async (tx) => {
+    await guard(tx);
 
-  const { rows } = await deps.db.query(
-    `SELECT l.local_id, l.remote_id FROM connect_links l
-      WHERE l.connection_id = ? AND l.kind = 'artifact' AND STARTS_WITH(l.remote_id, ?)
-        AND NOT EXISTS (
-          SELECT 1 FROM message_parts p
-           WHERE p.message_id = ? AND p.part_type = 'artifact'
-             AND STRPOS(p.payload_json, l.local_id) > 0)`,
-    [link.id, prefix, message.id],
-  );
+    const prefix = artifactLinkId(message.remoteId, "");
 
-  // The peer's ids can contain a colon, so another message's id can start with the prefix too.
-  return decodeSqlRows(ActorLinkRowSchema, rows, "connect_links").filter(
-    (row) => row.remote_id.lastIndexOf(":") === prefix.length - 1,
-  );
-};
+    // The peer's ids can contain a colon, so another message's id can start with the prefix too.
+    const { rows } = await tx.query(
+      `UPDATE connect_links l SET remote_id = CAST(? AS TEXT) || l.local_id
+         FROM artifacts a
+        WHERE a.id = l.local_id AND l.connection_id = ? AND l.kind = 'artifact'
+          AND STARTS_WITH(l.remote_id, ?)
+          AND STRPOS(SUBSTR(l.remote_id, LENGTH(?) + 1), ':') = 0
+          AND NOT EXISTS (
+            SELECT 1 FROM message_parts p
+             WHERE p.message_id = ? AND p.part_type = 'artifact'
+               AND STRPOS(p.payload_json, l.local_id) > 0)
+        RETURNING l.local_id, l.remote_id, a.created_by_actor_id`,
+      [prefix, link.id, prefix, prefix, message.id],
+    );
+
+    return decodeSqlRows(RetiredArtifactRowSchema, rows, "connect_links");
+  });
 
 export const unlinkArtifact = async (
   deps: ConnectDeps,

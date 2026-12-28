@@ -1,26 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { decodeFirstSqlRow } from "../sql-decode.js";
 import { ClaimRowSchema } from "./schemas.js";
-import type { ConnectDeps, Link } from "./store.js";
+import { BusyError } from "./store.js";
+import type { ConnectDeps, Guard, Link } from "./store.js";
 
 const CLAIM_MS = 60_000;
 
 export type Claim = {
   /** The peer redacted the message before it arrived here. */
   readonly isRedacted: boolean;
-  /** Call right before a write. Throws if another request took over because this one was slow. */
-  readonly renew: () => Promise<void>;
+  readonly guard: Guard;
   /** Refuses the message if it still arrives, for example from a request the peer gave up on. */
   readonly markRedacted: () => Promise<void>;
 };
-
-/** Another request works on the same message, so the peer should try again. */
-export class BusyError extends Error {
-  constructor() {
-    super("another delivery of this message is in progress");
-    this.name = "BusyError";
-  }
-}
 
 const nowAnd = (ms: number): string => new Date(Date.now() + ms).toISOString();
 
@@ -69,7 +61,8 @@ const release = async (
 
 /**
  * Runs `work` while no other request changes the same message, on any host. A peer that timed out
- * sends again while its first request may still be storing attachments here.
+ * sends again while its first request may still be storing attachments here. After a minute another
+ * request can take over, so everything `work` writes has to go through `guard`.
  */
 export const withClaim = async <T>(
   deps: ConnectDeps,
@@ -80,27 +73,30 @@ export const withClaim = async <T>(
   const owner = randomUUID();
   const isRedacted = await acquire(deps, link, remoteId, owner);
 
-  try {
-    return await work({
-      isRedacted,
-      renew: async () => {
-        const { rows } = await deps.db.query(
-          `UPDATE connect_receiving SET claimed_until = ?
-            WHERE connection_id=? AND remote_id=? AND claimed_by=? RETURNING redacted`,
-          [nowAnd(CLAIM_MS), link.id, remoteId, owner],
-        );
+  const guard: Guard = async (tx) => {
+    const { rows } = await tx.query(
+      `SELECT 1 FROM connect_receiving
+        WHERE connection_id=? AND remote_id=? AND claimed_by=? FOR UPDATE`,
+      [link.id, remoteId, owner],
+    );
 
-        if (rows.length === 0) {
-          throw new BusyError();
-        }
-      },
-      markRedacted: async () => {
-        await deps.db.query(
-          "UPDATE connect_receiving SET redacted=1 WHERE connection_id=? AND remote_id=?",
-          [link.id, remoteId],
-        );
-      },
+    if (rows.length === 0) {
+      throw new BusyError();
+    }
+  };
+
+  const markRedacted = async (): Promise<void> => {
+    await deps.db.tx(async (tx) => {
+      await guard(tx);
+      await tx.query(
+        "UPDATE connect_receiving SET redacted=1 WHERE connection_id=? AND remote_id=?",
+        [link.id, remoteId],
+      );
     });
+  };
+
+  try {
+    return await work({ isRedacted, guard, markRedacted });
   } finally {
     await release(deps, link, remoteId, owner);
   }
