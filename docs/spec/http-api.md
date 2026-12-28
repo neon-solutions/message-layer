@@ -761,6 +761,10 @@ Concatenate all chunks and append a final text message to the configured
 target stream (`targetStreamId` / `targetStreamType`), then mark stream as
 `committed`.
 
+A stream gets one message. A chunk that arrives during a commit is either in the
+message or refused with `400`, and every other commit answers with the same
+`committedMessageId`. A commit that is refused leaves the stream as it was.
+
 **Request**
 | Field          | Type   | Required | Description |
 |----------------|--------|----------|-------------|
