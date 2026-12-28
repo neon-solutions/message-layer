@@ -1,7 +1,7 @@
 import { Predicate } from "effect";
 import type { SqlDatabase } from "../../db.js";
 import type { DomainEvent } from "../../types.js";
-import { deletedStreams } from "../deleted-channel.js";
+import { deletedStreams } from "../deleted-streams.js";
 import {
   deleteDocumentsOfStreams,
   deleteMemoriesOfMessage,

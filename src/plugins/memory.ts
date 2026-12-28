@@ -1,7 +1,7 @@
 import { Predicate } from "effect";
 import type { PluginRuntimeContext, ServerPlugin } from "../plugins.js";
 import type { DomainEvent } from "../types.js";
-import { deletedStreams } from "./deleted-channel.js";
+import { deletedStreams } from "./deleted-streams.js";
 import type { MemoryEngine } from "./memory/engine.js";
 import {
   addMessage,
@@ -73,7 +73,12 @@ const start = async (
     await Promise.all(units.map(async (unit) => notifyProviders({ kind: "upsert", unit })));
   };
 
-  const worker = createMemoryWorker({ db, engine, logger, onStored: changed });
+  /** On its own, since what changed them is done, and trying that again would tell nobody. */
+  const tellChanged = (memoryIds: readonly string[]): void => {
+    void writes.enqueue(async () => changed(memoryIds));
+  };
+
+  const worker = createMemoryWorker({ db, engine, logger, onStored: tellChanged });
 
   const apply = async (event: DomainEvent): Promise<void> => {
     const { streamId, type } = event;
@@ -91,7 +96,7 @@ const start = async (
         const forgotten = await forgetMessage(db, streamId, messageId);
 
         await deleted(forgotten.deleted);
-        await changed(forgotten.kept);
+        tellChanged(forgotten.kept);
         worker.wake(streamId);
       }
     }

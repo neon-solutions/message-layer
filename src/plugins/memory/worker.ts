@@ -29,7 +29,7 @@ type Reader = {
   readonly db: SqlDatabase;
   readonly engine: MemoryEngine;
   readonly logger: PluginLogger;
-  readonly onStored: (memoryIds: readonly string[]) => Promise<void>;
+  readonly onStored: (memoryIds: readonly string[]) => void;
 };
 
 const derive = async (
@@ -70,7 +70,11 @@ const readBatch = async (
     const stored = await storeMemories(db, engine.id, batch, await derive(engine, batch, stopped));
 
     // Null if a message or the engine changed meanwhile. The next batch has the new text.
-    await (stored === null ? releaseBatch(db, batch) : onStored(stored));
+    if (stored === null) {
+      await releaseBatch(db, batch);
+    } else {
+      onStored(stored);
+    }
 
     lane.maxMessages = Math.min(lane.maxMessages * 2, engine.batch.maxMessages);
   } catch (error) {

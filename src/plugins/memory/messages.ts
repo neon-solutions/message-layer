@@ -164,7 +164,8 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgot
         WHERE m.id IS NULL OR m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq
        UNION
        SELECT m.id FROM memory_messages q JOIN messages m ON m.id = q.message_id
-        WHERE NOT q.waiting AND q.changed_seq IS DISTINCT FROM m.changed_seq`,
+        WHERE CASE WHEN q.waiting THEN m.redacted = 1
+                   ELSE q.changed_seq IS DISTINCT FROM m.changed_seq END`,
     );
 
     const forgotten = await forgetMessages(tx, idsOf(stale.rows, "memory_source_messages"));
@@ -198,19 +199,19 @@ export type Batch = {
 
 const ClaimedRowSchema = Schema.Struct({ until: Schema.String });
 
-/** When the first message that is claimed is free again, if there is one. */
+/** When the first message that another server claimed is free again, if there is one. */
 const waitForClaims = async (tx: DbClient, streamId: string, now: number): Promise<NextBatch> => {
   const { rows } = await tx.query(
     `SELECT claimed_until AS until FROM memory_messages
-      WHERE stream_id = ? AND waiting AND claimed_until IS NOT NULL ORDER BY claimed_until LIMIT 1`,
-    [streamId],
+      WHERE stream_id = ? AND waiting AND claimed_until > ? ORDER BY claimed_until LIMIT 1`,
+    [streamId, new Date(now).toISOString()],
   );
 
   const claimed = decodeFirstSqlRow(ClaimedRowSchema, rows, "memory_messages");
 
   return claimed === null
     ? { kind: "none" }
-    : { kind: "wait", ms: Math.max(1, Date.parse(claimed.until) - now) };
+    : { kind: "wait", ms: Date.parse(claimed.until) - now };
 };
 
 export type NextBatch =
@@ -260,7 +261,7 @@ export const claimBatch = async (
       `SELECT m.id, m.changed_seq, m.created_at, left(${MESSAGE_TEXT}, ?) AS text,
               m.actor_id, a.display_name, a.type AS actor_type
          FROM memory_messages q JOIN messages m ON m.id = q.message_id JOIN actors a ON a.id = m.actor_id
-        WHERE q.stream_id = ? AND q.waiting AND COALESCE(q.claimed_until, '') < ? AND m.redacted = 0
+        WHERE q.stream_id = ? AND q.waiting AND COALESCE(q.claimed_until, '') <= ? AND m.redacted = 0
           AND ${IS_ACTIVE_ENGINE}
         ORDER BY q.stream_seq LIMIT ?`,
       [maxChars, streamId, new Date(now).toISOString(), engineId, maxMessages],

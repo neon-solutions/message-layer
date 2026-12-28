@@ -41,6 +41,10 @@ export const MEMORY_UNITS: SearchTable = {
   current: isCurrentMemory("d.id"),
 };
 
+/**
+ * No table refers to one of core, since the locks that this takes can deadlock with core deleting a
+ * channel or an org. What was deleted is found by its messages.
+ */
 export const MEMORY_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS memory_units (
     id TEXT PRIMARY KEY,
@@ -59,8 +63,7 @@ export const MEMORY_SCHEMA = [
     promotion_summary TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (org_id, source_stream_id, content_hash),
-    FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
+    UNIQUE (org_id, source_stream_id, content_hash)
   )`,
   `CREATE TABLE IF NOT EXISTS memory_source_messages (
     memory_id TEXT NOT NULL,
@@ -78,10 +81,10 @@ export const MEMORY_SCHEMA = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_sources
      ON memory_source_messages(memory_id, message_id, derivation_id)`,
   `ALTER TABLE memory_units ADD COLUMN IF NOT EXISTS ${searchText},
-                            ADD COLUMN IF NOT EXISTS ${bodyHash}`,
+                            ADD COLUMN IF NOT EXISTS ${bodyHash},
+                            DROP CONSTRAINT IF EXISTS memory_units_org_id_fkey`,
   // The messages that memory knows of, which of them wait to be made into memories, and the
-  // `changed_seq` of the others when they were read. Without a foreign key, no lock of this
-  // table meets one of core.
+  // `changed_seq` of the others when they were read.
   `CREATE TABLE IF NOT EXISTS memory_messages (
     message_id TEXT PRIMARY KEY,
     stream_id TEXT NOT NULL,

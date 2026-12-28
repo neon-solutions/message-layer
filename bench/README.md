@@ -68,7 +68,7 @@ Both engines with `lakebaseSearch({ embedder })` on Neon, 30 questions, 14,609 m
 
 | Engine | session all@5 | session all@10 | session ndcg@10 | answered | Memories |
 | --- | --- | --- | --- | --- | --- |
-| `sentenceMemory()` | 0.933 | 1.000 | 0.957 | 0.733 (22) | 123,323 |
-| `mastraMemory()` | 0.900 | 0.967 | 0.917 | 0.867 (26) | 9,569 |
+| `sentenceMemory()` | 0.933 | 1.000 | 0.957 | 0.800 (24) | 123,323 |
+| `mastraMemory()` | 0.900 | 0.967 | 0.917 | 0.833 (25) | 9,569 |
 
-Three of the four questions between them are about preferences, where `mastraMemory()` answers 4 of 5 and `sentenceMemory()` 1 of 5. 30 questions are too few to say that one engine is better.
+On these questions neither engine is measurably better. `mastraMemory()` needs a tenth of the memories, and a model that reads every message.

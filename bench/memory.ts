@@ -100,14 +100,19 @@ const chat = async (prompt: string): Promise<string> => {
 
 /** The best memories that fit, from old to new. */
 const contextOf = (hits: readonly MemoryHit[]): string => {
-  const limit = Number(values.context);
-  let length = 0;
+  let left = Number(values.context);
 
   return hits
-    .filter(({ unit }) => (length += unit.canonicalText.length) <= limit)
-    .toSorted((a, b) => a.unit.createdAt.localeCompare(b.unit.createdAt))
-    .map(({ unit }) => `[${unit.createdAt.slice(0, 16)}] ${unit.canonicalText}`)
-    .join("\n");
+    .map(({ unit }) => `[${unit.createdAt.slice(0, 16)}] ${unit.canonicalText}\n`)
+    .filter((line) => {
+      const fits = line.length <= left;
+
+      left -= fits ? line.length : 0;
+
+      return fits;
+    })
+    .toSorted()
+    .join("");
 };
 
 /** Whether the model answers the question right from the memories. The same model is the judge. */

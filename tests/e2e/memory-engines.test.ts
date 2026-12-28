@@ -4,6 +4,7 @@ import { memoryPlugin, sentenceMemory } from "../../src/plugins/memory.js";
 import type { MemoryEngine, MemoryMessage, MemoryPluginOptions } from "../../src/plugins/memory.js";
 import { mastraMemory } from "../../src/plugins/memory/mastra.js";
 import { openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
+import type { SearchIndexFactory } from "../../src/plugins/search.js";
 import { MessageLayerClient } from "../../src/sdk/index.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import { vector } from "../../src/storage/pglite.js";
@@ -311,6 +312,27 @@ describe("messages that change", () => {
     expect((await server.db.query("SELECT 1 FROM memory_messages")).rows).toEqual([]);
   });
 
+  test("deleting an org deletes its memories, and their search documents", async () => {
+    const { client, principal, say, server } = await start(await database(), {});
+    await say("the lynx sleeps");
+    await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(1);
+    server.bus.publish({
+      type: "audit.logged",
+      payload: { kind: "other", channelId: principal.orgId },
+      orgId: principal.orgId,
+      streamId: null,
+      streamSeq: null,
+      eventId: "other",
+      createdAt: new Date().toISOString(),
+    });
+    expect((await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(1);
+
+    await server.service.deleteOrg(principal, principal.orgId);
+    for (const table of ["memory_units", "memory_messages", "search_documents"]) {
+      await expect.poll(async () => (await server.db.query(`SELECT 1 FROM ${table}`)).rows).toEqual([]);
+    }
+  });
+
   test("what happened while memory was off is made up for when it starts", async () => {
     const db = await database();
     const first = await start(db, {});
@@ -337,6 +359,84 @@ describe("messages that change", () => {
   });
 });
 
+describe("telling the search plugin", () => {
+  test("works while search starts", async () => {
+    const db = await database();
+    const off = await start(db, null);
+    await off.say("the lynx sleeps");
+    const searching = Promise.withResolvers<void>();
+    const engine: MemoryEngine = {
+      ...sentenceMemory(),
+      derive: async (messages, signal) => {
+        await searching.promise;
+        return sentenceMemory().derive(messages, signal);
+      },
+    };
+    const index: SearchIndexFactory = async (ctx) => {
+      searching.resolve();
+      await expect.poll(async () => (await db.query("SELECT 1 FROM memory_units")).rows).toHaveLength(1);
+      return postgresSearch()(ctx);
+    };
+    const server = await startServer({
+      port: 0,
+      db,
+      logger: () => undefined,
+      config: {
+        port: 0,
+        storage: { adapter: "pglite", path: "memory://" },
+        artifacts: { kind: "memory" },
+        plugins: [memoryPlugin({ engine }), searchPlugin({ index })],
+      },
+    });
+    cleanups.push(async () => server.close());
+    const client = new MessageLayerClient({ baseUrl: server.address, principal: off.principal });
+    await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(1);
+  });
+
+  /** What the plugin reads back after it stored a memory. */
+  const breakKeywords = async (db: SqlDatabase) => {
+    await db.query(`CREATE FUNCTION break() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.keywords_json = 'no'; RETURN NEW; END $$`);
+    await db.query("CREATE TRIGGER break BEFORE INSERT ON memory_units FOR EACH ROW EXECUTE FUNCTION break()");
+  };
+  const found = async (client: MessageLayerClient) => (await client.search("lynx", { entityTypes: ["memory"] })).hits;
+  const FAILED = expect.stringContaining("[memory] update failed, trying again in 1 s");
+
+  test("is tried again after a memory was stored", async () => {
+    const db = await database();
+    const { client, logs, say } = await start(db, {});
+    await breakKeywords(db);
+    await say("the lynx sleeps");
+    await expect.poll(() => logs).toContainEqual(FAILED);
+    await db.query("UPDATE memory_units SET keywords_json = '[]'");
+    await expect.poll(async () => found(client), { timeout: 5000 }).toHaveLength(1);
+  });
+
+  test("is tried again after one of a memory's messages was redacted", async () => {
+    const db = await database();
+    const { client, logs, principal, say, server } = await start(db, {});
+    const [redacted, kept] = [await say("the lynx sleeps"), await say("the lynx sleeps")];
+    await expect.poll(async () => found(client)).toMatchObject([{ metadata: { sourceMessageIds: [redacted, kept] } }]);
+    await db.query("UPDATE memory_units SET keywords_json = 'no'");
+    await server.service.redactMessage(principal, redacted);
+    await expect.poll(() => logs).toContainEqual(FAILED);
+    await db.query("UPDATE memory_units SET keywords_json = '[]'");
+    await expect.poll(async () => found(client), { timeout: 5000 }).toMatchObject([{ metadata: { sourceMessageIds: [kept] } }]);
+  });
+});
+
+test("the first promotion of a memory counts", async () => {
+  const { client, general, principal, say, server } = await start(await database(), {});
+  await say("the lynx sleeps");
+  await expect.poll(async () => client.listMemory(general)).toHaveLength(1);
+  const [unit] = await client.listMemory(general);
+  const memoryId = unit?.id ?? "";
+  await server.service.recordMemoryPromotion(principal, { memoryId, sourceStreamId: general, sourceStreamType: "channel", summary: "first" });
+  await server.service.recordMemoryPromotion(principal, { memoryId, sourceStreamId: general, sourceStreamType: "channel", summary: "second" });
+  await say("the ocelot sleeps");
+  await expect.poll(async () => client.listMemory(general)).toHaveLength(2);
+  expect(await client.listPromotedMemory()).toMatchObject([{ promotionSummary: "first" }]);
+});
+
 describe("while memory was off", () => {
   test("an edit of a message that had nothing to remember is read", async () => {
     const db = await database();
@@ -349,6 +449,20 @@ describe("while memory was off", () => {
     await off.close();
     const second = await start(db, {}, first);
     await expect.poll(second.memories).toEqual(["the lynx sleeps"]);
+  });
+
+  test("a redacted message that a crashed server had claimed no longer waits", async () => {
+    const db = await database();
+    const first = await start(db, { engine: joining() });
+    const messageId = await first.say("the lynx sleeps");
+    await expect.poll(async () => (await db.query("SELECT 1 FROM memory_messages")).rows).toHaveLength(1);
+    await first.close();
+    await db.query("UPDATE memory_messages SET claim_id = 'crashed', claimed_until = '2026-01-01T00:00:00.000Z'");
+    const off = await start(db, null, first);
+    await off.server.service.redactMessage(off.principal, messageId);
+    await off.close();
+    await start(db, { engine: joining() }, first);
+    expect((await db.query("SELECT waiting, claim_id FROM memory_messages")).rows).toEqual([{ waiting: false, claim_id: null }]);
   });
 
   test("a redaction leaves what another message said too in the search results", async () => {

@@ -150,6 +150,7 @@ test("reading messages doesn't wait for a transaction of core that holds them", 
 
     await db.tx(async (tx) => {
       await tx.query("SELECT id FROM messages FOR UPDATE");
+      await tx.query("SELECT id FROM organizations FOR UPDATE");
       held.resolve();
       await expect.poll(async () => waiting(other), { timeout: 5000 }).toBe(0);
     });

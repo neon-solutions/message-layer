@@ -553,7 +553,8 @@ routes when added to `config.plugins`. **Memory units** are short texts
 that an engine made from messages, each with the ids of those messages.
 Identical text in the same stream is a single unit with the messages of
 both. A unit is left out of every response once one of its messages was
-edited, redacted or deleted.
+edited, redacted or deleted, and comes back if the engine made the same text
+from other messages alone.
 
 The source `streamId`, `streamType`, and `visibility` are snapshotted at
 insertion time. Reads delegate to the core `assertCanReadStream`; promotion

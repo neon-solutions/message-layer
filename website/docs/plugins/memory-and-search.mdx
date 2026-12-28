@@ -8,7 +8,7 @@ description: Derive privacy-scoped memory units from messages, and search messag
 Import: `import { memoryPlugin, registerMemoryIndexProvider } from "message-layer/plugins/memory"`
 Name: `"memory"`
 
-The `memory` plugin turns messages into **memory units**: short texts that are found by keyword and, with an embedder, by meaning. Each unit keeps the messages it was made from in `sourceMessageIds`. When one of them is redacted or edited, the unit is gone from every response at once, and the plugin makes new ones from what is left.
+The `memory` plugin turns messages into **memory units**: short texts that are found by keyword and, with an embedder, by meaning. Each unit keeps the messages it was made from in `sourceMessageIds`. When one of them is redacted or edited, the unit is gone from every response at once, and the plugin makes new ones from what is left. A unit whose text was also made from other messages alone comes back with those.
 
 Source `streamId`, `streamType` and `visibility` are snapshotted on insert so derived knowledge respects the same privacy boundary as its source stream. Reads delegate to core's `assertCanReadStream`.
 

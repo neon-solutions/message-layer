@@ -49,21 +49,20 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
     schemaSql: { name: "search", sql: SEARCH_SCHEMA },
 
     async setup(ctx) {
-      await indexEverything(ctx.db);
-
-      const table = await searchDocuments(ctx.db);
-      const ready = await createIndex({ db: ctx.db, logger: ctx.logger, table });
       const queue = createWriteQueue("search", ctx.logger);
+      const scan = indexEverything(ctx.db);
 
-      index = ready;
       writes = queue;
-      registerSearchRoutes(ctx, ready, table.current);
-      ready.documentsChanged();
+
+      // Memory may already make memories, which the scan can miss.
+      void queue.enqueue(async () => {
+        await Promise.allSettled([scan]);
+      });
 
       const enqueue = async (write: () => Promise<void>): Promise<void> =>
         queue.enqueue(async () => {
           await write();
-          ready.documentsChanged();
+          index?.documentsChanged();
         });
 
       stopListening.push(
@@ -76,6 +75,14 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
           ),
         ),
       );
+
+      await scan;
+
+      const table = await searchDocuments(ctx.db);
+
+      index = await createIndex({ db: ctx.db, logger: ctx.logger, table });
+      registerSearchRoutes(ctx, index, table.current);
+      index.documentsChanged();
     },
 
     async dispose() {
