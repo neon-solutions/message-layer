@@ -6,6 +6,7 @@ import type { EventBus } from "../event-bus.js";
 import { DEFAULT_ARTIFACT_MAX_BYTES, InMemoryStorageAdapter } from "../storage.js";
 import type { StorageAdapter } from "../storage.js";
 import { ArtifactService } from "./artifacts.js";
+import type { RegisterArtifactOptions } from "./artifacts.js";
 import { AuditService } from "./audit.js";
 import { ChannelService } from "./channels.js";
 import { ClientService } from "./clients.js";
@@ -376,9 +377,9 @@ export class MessageLayer {
     );
   }
 
-  public async registerArtifact(principal: Principal, input: RegisterArtifactInput) {
+  public async registerArtifact(principal: Principal, input: RegisterArtifactInput, options?: RegisterArtifactOptions) {
     return this.runEffect(
-      Effect.flatMap(ArtifactService, (svc) => svc.registerArtifact(principal, input)),
+      Effect.flatMap(ArtifactService, (svc) => svc.registerArtifact(principal, input, options)),
     );
   }
 

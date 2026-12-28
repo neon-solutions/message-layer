@@ -15,7 +15,6 @@ import {
   acquireLease,
   advanceCursor,
   isActive,
-  recordAttempt,
   rejectMessage,
   releaseLease,
   remoteIdsByActor,
@@ -292,15 +291,9 @@ const attemptDelivery = async (
 
   await assertMaySend(deps, link, options.lease);
 
-  if (await isWithdrawn(deps, link, message.stream.streamId, message.change)) {
-    return null;
-  }
-
-  if (message.change.kind === "post" && message.stream.parent !== null) {
-    await recordAttempt(deps, link.id, message.stream, message.change.seq);
-  }
-
-  return postDelivery(link, delivery, options);
+  return (await isWithdrawn(deps, link, message.stream.streamId, message.change))
+    ? null
+    : postDelivery(link, delivery, options);
 };
 
 const sendContent = async (
@@ -371,7 +364,7 @@ const deliverChange = async (
   const result = await sendChange(deps, link, outgoing, options);
 
   if (result === null && kind === "post") {
-    await recordWithheld(deps, link, outgoing.stream.streamId, outgoing.change);
+    await recordWithheld(deps, link, id);
   }
 
   if (result === null || result.isAccepted) {

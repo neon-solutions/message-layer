@@ -1,12 +1,13 @@
 import type { JsonObject } from "../../core/schemas.js";
 import { ValidationError } from "../../types.js";
 import type { MessagePart, StreamType } from "../../types.js";
+import type { Guard } from "./claims.js";
 import { artifactLinkId } from "./received.js";
 import type { WireMessage, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf } from "./signing.js";
-import { findOrLink, isActive, isMember, remoteIdsByActor, remotePrincipal } from "./store.js";
-import type { ConnectDeps, Guard, Link } from "./store.js";
+import { findLocalId, isActive, isMember, remoteIdsByActor, remotePrincipal } from "./store.js";
+import type { ConnectDeps, Link } from "./store.js";
 import { toLine } from "./text.js";
 
 export const MAX_NAME_LENGTH = 80;
@@ -50,40 +51,51 @@ export const assertNotRemoved = async (deps: ConnectDeps, link: Link, actorId: s
   }
 };
 
+type Attachment = {
+  readonly actorId: string;
+  readonly target: Target;
+  readonly part: Extract<WirePart, { readonly type: "artifact" }>;
+  readonly remoteId: string;
+  readonly guard: Guard;
+};
+
+/** Together, so that a file from a request that stopped here can still be found and deleted. */
+const storeAndLink = async (
+  deps: ConnectDeps,
+  link: Link,
+  input: Attachment & { readonly content: Buffer },
+): Promise<string> => {
+  const { filename, contentType } = input.part;
+
+  const { id } = await deps.service.registerArtifact(
+    remotePrincipal(link, input.actorId),
+    { ...input.target, filename, contentType, content: input.content },
+    {
+      guard: async (tx, artifactId) => {
+        await input.guard(tx);
+        await tx.query(
+          "INSERT INTO connect_links(connection_id,kind,remote_id,local_id) VALUES (?,'artifact',?,?)",
+          [link.id, input.remoteId, artifactId],
+        );
+      },
+    },
+  );
+
+  return id;
+};
+
 const storeAttachment = async (
   deps: ConnectDeps,
   link: Link,
-  input: {
-    readonly actorId: string;
-    readonly target: Target;
-    readonly part: Extract<WirePart, { readonly type: "artifact" }>;
-    readonly remoteId: string;
-    readonly guard: Guard;
-  },
+  input: Attachment,
 ): Promise<MessagePart> => {
   const { filename, contentType } = input.part;
   const content = Buffer.from(input.part.content, "base64");
-  const author = remotePrincipal(link, input.actorId);
 
   try {
-    const artifactId = await findOrLink(
-      deps,
-      { connectionId: link.id, kind: "artifact", remoteId: input.remoteId },
-      {
-        create: async () => {
-          const artifact = await deps.service.registerArtifact(author, {
-            ...input.target,
-            filename,
-            contentType,
-            content,
-          });
-
-          return artifact.id;
-        },
-        discard: async (created) => deps.service.deleteArtifact(author, created),
-        guard: input.guard,
-      },
-    );
+    const artifactId =
+      (await findLocalId(deps, link.id, "artifact", input.remoteId)) ??
+      (await storeAndLink(deps, link, { ...input, content }));
 
     return {
       type: "artifact",

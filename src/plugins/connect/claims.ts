@@ -1,10 +1,24 @@
 import { randomUUID } from "node:crypto";
+import type { DbClient } from "../../db.js";
 import { decodeFirstSqlRow } from "../sql-decode.js";
 import { ClaimRowSchema } from "./schemas.js";
-import { BusyError } from "./store.js";
-import type { ConnectDeps, Guard, Link } from "./store.js";
+import type { ConnectDeps, Link } from "./store.js";
 
 const CLAIM_MS = 60_000;
+
+/** Another request works on the same message, so the peer should try again. */
+export class BusyError extends Error {
+  constructor() {
+    super("another delivery of this message is in progress");
+    this.name = "BusyError";
+  }
+}
+
+/**
+ * Throws a `BusyError` if another request took over the message. Otherwise none can until `tx`
+ * ends, so what `tx` writes is there for the next one to find.
+ */
+export type Guard = (tx: DbClient) => Promise<void>;
 
 export type Claim = {
   /** The peer redacted the message before it arrived here. */
@@ -22,14 +36,28 @@ const acquire = async (
   remoteId: string,
   owner: string,
 ): Promise<boolean> => {
-  const { rows } = await deps.db.query(
-    `INSERT INTO connect_receiving(connection_id,remote_id,claimed_by,claimed_until) VALUES (?,?,?,?)
-     ON CONFLICT (connection_id, remote_id) DO UPDATE
-       SET claimed_by = EXCLUDED.claimed_by, claimed_until = EXCLUDED.claimed_until
-     WHERE connect_receiving.claimed_until IS NULL OR connect_receiving.claimed_until < ?
-     RETURNING redacted`,
-    [link.id, remoteId, owner, nowAnd(CLAIM_MS), nowAnd(0)],
+  const claim = [owner, nowAnd(CLAIM_MS)];
+
+  const created = await deps.db.query(
+    `INSERT INTO connect_receiving(connection_id,remote_id,claimed_by,claimed_until)
+     VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING redacted`,
+    [link.id, remoteId, ...claim],
   );
+
+  // Waiting for a request that is writing would hold a connection for each time the peer retries.
+  const { rows } =
+    created.rows.length > 0
+      ? created
+      : await deps.db.query(
+          `UPDATE connect_receiving r SET claimed_by = ?, claimed_until = ?
+             FROM (SELECT connection_id, remote_id FROM connect_receiving
+                    WHERE connection_id = ? AND remote_id = ?
+                      AND (claimed_until IS NULL OR claimed_until < ?)
+                      FOR UPDATE SKIP LOCKED) free
+            WHERE r.connection_id = free.connection_id AND r.remote_id = free.remote_id
+            RETURNING r.redacted`,
+          [...claim, link.id, remoteId, nowAnd(0)],
+        );
 
   const row = decodeFirstSqlRow(ClaimRowSchema, rows, "connect_receiving");
 

@@ -15,7 +15,8 @@ import { MessageLayer } from "../../src/service.js";
 import type { Principal } from "../../src/types.js";
 
 // A write that is already past its claim check waits for a lock while the claim runs out and the
-// peer sends the next version of the message. PGlite runs one statement at a time, so only
+// peer sends what happened next. That one has to answer at once, since the peer's retries would
+// otherwise take every connection. PGlite runs one statement at a time, so only
 // Postgres can show that overlap.
 
 let db: SqlDatabase;
@@ -108,19 +109,19 @@ const version = (text: string, revision: number) => ({
   revision,
 });
 
-const waiting = async (count: number): Promise<void> => {
+const isWaiting = async (): Promise<void> => {
   const { rows } = await db.query(
     `SELECT COUNT(*)::int AS n FROM pg_stat_activity
       WHERE datname = current_database() AND wait_event_type = 'Lock'`,
   );
 
-  if (Number(rows[0]?.n) < count) {
+  if (rows[0]?.n === 0) {
     await setTimeout(10);
-    await waiting(count);
+    await isWaiting();
   }
 };
 
-/** Holds the channel's position counter, which `slow` needs, until `next` has started too. */
+/** Holds the channel's position counter, which `slow` needs, until `next` is answered. */
 const overlap = async (
   { channel, send }: World,
   slow: object,
@@ -136,7 +137,7 @@ const overlap = async (
 
     const first = send(slow);
 
-    await waiting(1);
+    await isWaiting();
 
     // As if the slow request had started more than a minute ago.
     const realNow = Date.now;
@@ -144,13 +145,13 @@ const overlap = async (
 
     Date.now = () => later;
 
-    const second = send(next);
+    const second = await send(next).finally(() => {
+      Date.now = realNow;
+    });
 
-    await waiting(2);
-    Date.now = realNow;
     await holder.query("COMMIT");
 
-    return await Promise.all([first, second]);
+    return [await first, second];
   } finally {
     await holder.end();
   }
@@ -162,29 +163,30 @@ const texts = async ({ admin, channel }: World) =>
     parts.map(({ payload }) => payload.text),
   ]);
 
-test("a redaction that takes over from a slow post finds the message", async () => {
+test("a redaction can't overtake a post that is being written, and finds it when it comes back", async () => {
   const world = await createWorld();
 
   await world.send({ message: { ...version("first", 0), id: "m0" } });
 
   expect(
     await overlap(world, { message: version("secret", 0) }, { redaction: { id: "m1" } }),
-  ).toEqual([200, 200]);
+  ).toEqual([200, 503]);
+  expect(await world.send({ redaction: { id: "m1" } })).toBe(200);
   expect(await texts(world)).toEqual([
     [false, ["first"]],
     [true, []],
   ]);
 });
 
-test("a newer version that takes over from a slow edit stays", async () => {
+test("an edit can't overtake one that is being written, and the newer version stays", async () => {
   const world = await createWorld();
 
   await world.send({ message: version("one", 0) });
 
-  // The slow one is applied, but no longer allowed to clean up, so the peer sends it again.
   expect(await overlap(world, { edit: version("two", 2) }, { edit: version("three", 3) })).toEqual([
-    503, 200,
+    200, 503,
   ]);
+  expect(await world.send({ edit: version("three", 3) })).toBe(200);
   expect(await world.send({ edit: version("two", 2) })).toBe(200);
   expect(await texts(world)).toEqual([[false, ["three"]]]);
 });

@@ -1,7 +1,7 @@
 import { Predicate, Schema } from "effect";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import type { DomainEvent } from "../../types.js";
-import { MemoryRowSchema, mapRow } from "../memory/schemas.js";
+import { MemoryRowSchema, STALE_SOURCES_SQL, mapRow } from "../memory/schemas.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 import {
   ActorRowSchema,
@@ -290,11 +290,6 @@ const hasMemoryTables = async (ctx: PluginRuntimeContext): Promise<boolean> => {
   return rows.length > 0;
 };
 
-/** Units with text from before their message changed. Memory replaces them, but only while it is on. */
-const STALE_MEMORY_IDS_SQL = `
-  SELECT s.memory_id FROM messages m JOIN memory_source_messages s ON s.message_id = m.id
-   WHERE m.changed_seq IS NOT NULL AND s.created_at < COALESCE(m.redacted_at, m.edited_at)`;
-
 const deleteStaleMemoriesOf = async (
   ctx: PluginRuntimeContext,
   orgId: string,
@@ -303,7 +298,8 @@ const deleteStaleMemoriesOf = async (
   if (await hasMemoryTables(ctx)) {
     await ctx.service.db.query(
       `DELETE FROM search_documents
-        WHERE org_id=? AND entity_type='memory' AND entity_id IN (${STALE_MEMORY_IDS_SQL} AND m.id=?)`,
+        WHERE org_id=? AND entity_type='memory' AND entity_id IN (
+          SELECT s.memory_id FROM ${STALE_SOURCES_SQL} WHERE m.id=?)`,
       [orgId, messageId],
     );
   }
@@ -334,6 +330,11 @@ const MemoryWithSourcesRowSchema = Schema.Struct({
   source_ids_json: Schema.String.pipe(Schema.Array, Schema.fromJsonString),
 });
 
+/** Memory replaces units whose message changed, but only while it is on. */
+const isCurrent = (memoryId: string): string =>
+  `${memoryId} IN (SELECT memory_id FROM memory_source_messages)
+   AND ${memoryId} NOT IN (SELECT s.memory_id FROM ${STALE_SOURCES_SQL})`;
+
 /** Memory can run without search and the other way round, so either may have missed changes. */
 const catchUpWithMemories = async (ctx: PluginRuntimeContext): Promise<void> => {
   if (!(await hasMemoryTables(ctx))) {
@@ -342,9 +343,7 @@ const catchUpWithMemories = async (ctx: PluginRuntimeContext): Promise<void> => 
 
   await ctx.service.db.query(
     `DELETE FROM search_documents d
-      WHERE d.entity_type='memory'
-        AND (d.entity_id IN (${STALE_MEMORY_IDS_SQL})
-          OR NOT EXISTS (SELECT 1 FROM memory_units u WHERE u.id = d.entity_id))`,
+      WHERE d.entity_type='memory' AND NOT (${isCurrent("d.entity_id")})`,
   );
 
   const { rows } = await ctx.service.db.query(
@@ -353,7 +352,7 @@ const catchUpWithMemories = async (ctx: PluginRuntimeContext): Promise<void> => 
            FROM memory_source_messages s WHERE s.memory_id = u.id
        ) AS source_ids_json
        FROM memory_units u
-      WHERE u.id NOT IN (${STALE_MEMORY_IDS_SQL})
+      WHERE ${isCurrent("u.id")}
         AND NOT EXISTS (
           SELECT 1 FROM search_documents d
            WHERE d.org_id = u.org_id AND d.entity_type='memory' AND d.entity_id = u.id)`,

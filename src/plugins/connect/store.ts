@@ -24,20 +24,6 @@ export type Link = ConnectConnection & {
   readonly principal: Principal;
 };
 
-/** Another request works on the same message, so the peer should try again. */
-export class BusyError extends Error {
-  constructor() {
-    super("another delivery of this message is in progress");
-    this.name = "BusyError";
-  }
-}
-
-/**
- * Throws a `BusyError` if another request took over the message. Otherwise none can until `tx`
- * ends, so what `tx` writes is there for the next one to find.
- */
-export type Guard = (tx: DbClient) => Promise<void>;
-
 /** Remote id reserved for the connection's own actor. Deliveries can't carry an empty author id. */
 const CONNECTION_ACTOR = "";
 
@@ -60,7 +46,7 @@ const connectionPrincipal = (orgId: string, actorId: string): Principal => ({
 
 type LinkKind = "actor" | "thread" | "artifact";
 
-const findLocalId = async (
+export const findLocalId = async (
   deps: ConnectDeps,
   connectionId: string,
   kind: LinkKind,
@@ -85,11 +71,8 @@ export const findOrLink = async (
     readonly kind: LinkKind;
     readonly remoteId: string;
   },
-  options: {
-    readonly create: () => Promise<string>;
-    readonly discard?: (localId: string) => Promise<void>;
-    readonly guard?: Guard;
-  },
+  create: () => Promise<string>,
+  discard?: (localId: string) => Promise<void>,
 ): Promise<string> => {
   const known = await findLocalId(deps, key.connectionId, key.kind, key.remoteId);
 
@@ -97,38 +80,22 @@ export const findOrLink = async (
     return known;
   }
 
-  const { create, discard, guard } = options;
   const created = await create();
 
-  try {
-    const isFirst = await deps.db.tx(async (tx) => {
-      await guard?.(tx);
+  const { rows } = await deps.db.query(
+    `INSERT INTO connect_links(connection_id,kind,remote_id,local_id) VALUES (?,?,?,?)
+     ON CONFLICT (connection_id, kind, remote_id) DO NOTHING
+     RETURNING local_id`,
+    [key.connectionId, key.kind, key.remoteId, created],
+  );
 
-      const { rows } = await tx.query(
-        `INSERT INTO connect_links(connection_id,kind,remote_id,local_id) VALUES (?,?,?,?)
-         ON CONFLICT (connection_id, kind, remote_id) DO NOTHING
-         RETURNING local_id`,
-        [key.connectionId, key.kind, key.remoteId, created],
-      );
-
-      return rows.length > 0;
-    });
-
-    if (isFirst) {
-      return created;
-    }
-  } catch (error) {
-    // After any other error the link may exist, and a retry then uses it.
-    if (error instanceof BusyError) {
-      await discard?.(created);
-    }
-
-    throw error;
+  if (rows.length > 0) {
+    return created;
   }
 
   await discard?.(created);
 
-  return findOrLink(deps, key, options);
+  return findOrLink(deps, key, create, discard);
 };
 
 /**
@@ -221,29 +188,27 @@ export const openLink = async (
   const actorId = await findOrLink(
     deps,
     { connectionId: connection.id, kind: "actor", remoteId: CONNECTION_ACTOR },
-    {
-      create: async () => {
-        const created = await deps.service.createActor(
-          orgId,
-          "app",
-          `${connection.peer.name} (connect)`,
-        );
+    async () => {
+      const created = await deps.service.createActor(
+        orgId,
+        "app",
+        `${connection.peer.name} (connect)`,
+      );
 
-        await deps.service.addChannelMember(
-          connectionPrincipal(orgId, created),
-          connection.channelId,
-          created,
-        );
+      await deps.service.addChannelMember(
+        connectionPrincipal(orgId, created),
+        connection.channelId,
+        created,
+      );
 
-        return created;
-      },
-      discard: async (created) =>
-        deps.service.removeChannelMember(
-          connectionPrincipal(orgId, created),
-          connection.channelId,
-          created,
-        ),
+      return created;
     },
+    async (created) =>
+      deps.service.removeChannelMember(
+        connectionPrincipal(orgId, created),
+        connection.channelId,
+        created,
+      ),
   );
 
   return {
@@ -381,20 +346,6 @@ export const findSharedMessage = async (
         );
 
   return decodeFirstSqlRow(IdRowSchema, rows, "messages")?.id ?? null;
-};
-
-/** Call before sending a reply: without an answer, nothing else tells that the peer may have it. */
-export const recordAttempt = async (
-  deps: ConnectDeps,
-  connectionId: string,
-  stream: { readonly streamId: string; readonly afterSeq: number },
-  seq: number,
-): Promise<void> => {
-  await deps.db.query(
-    `INSERT INTO connect_cursors(connection_id,stream_id,sent_seq,attempted_seq) VALUES (?,?,?,?)
-     ON CONFLICT (connection_id, stream_id) DO UPDATE SET attempted_seq = EXCLUDED.attempted_seq`,
-    [connectionId, stream.streamId, stream.afterSeq, seq],
-  );
 };
 
 /** Moves the cursor past `seq`. Returns false when another flush already moved it that far. */

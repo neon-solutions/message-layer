@@ -3,6 +3,7 @@ import { Predicate, Result, Schema } from "effect";
 import { JsonRecordSchema } from "../../core/schemas.js";
 import type { JsonObject } from "../../core/schemas.js";
 import type { MemoryUnit } from "../memory.js";
+import { SOURCE_VERSION_SQL } from "../memory/schemas.js";
 
 export type SearchEntityType = "actor" | "channel" | "thread" | "message" | "memory";
 
@@ -56,6 +57,8 @@ export const SEARCH_SCHEMA = [
     UNIQUE (org_id, entity_type, entity_id),
     FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
   )`,
+  // Search reads it even if memory was last on in a version without it.
+  SOURCE_VERSION_SQL,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_org ON search_documents(org_id, entity_type)`,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_stream ON search_documents(org_id, source_stream_id)`,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_promoted ON search_documents(org_id, promoted)`,

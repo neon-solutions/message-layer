@@ -133,18 +133,21 @@ export const resolveSourceStream = async (
   return thRow === null ? null : { visibility: thRow.visibility, streamType: "thread" };
 };
 
+/** The texts of a message's current version, and which version that is. */
 export const hydrateTextParts = async (
   ctx: PluginRuntimeContext,
   messageId: string,
-): Promise<string[]> => {
+): Promise<{ readonly texts: readonly string[]; readonly changedSeq: number | null }> => {
   const res = await ctx.service.db.query(
-    "SELECT part_type, payload_json FROM message_parts WHERE message_id=? ORDER BY part_index ASC",
+    `SELECT m.changed_seq, p.part_type, p.payload_json
+       FROM messages m JOIN message_parts p ON p.message_id = m.id
+      WHERE m.id=? ORDER BY p.part_index`,
     [messageId],
   );
 
   const rows = decodeSqlRows(MessagePartRowSchema, res.rows, "message_parts");
 
-  return rows.flatMap((r) => {
+  const texts = rows.flatMap((r) => {
     if (r.part_type !== "text") {
       return [];
     }
@@ -153,6 +156,8 @@ export const hydrateTextParts = async (
 
     return text === null ? [] : [text];
   });
+
+  return { texts, changedSeq: rows.at(0)?.changed_seq ?? null };
 };
 
 export const assertActorInOrg = async (

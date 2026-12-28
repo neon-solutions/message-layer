@@ -390,15 +390,21 @@ describe("search plugin (standalone)", () => {
     await service.editMessage(admin, first, [{ type: "text", payload: { text: "figs are dry" } }]);
     await service.redactMessage(admin, second);
     const memories = async () => (await stored()).filter((line) => line.startsWith("memory"));
+    // What a version before 0.4.0 left. Its times don't tell which version of a message it read.
+    await db.query("ALTER TABLE memory_source_messages DROP COLUMN changed_seq");
+    await db.query("UPDATE memory_source_messages SET created_at='2999-01-01T00:00:00.000Z'");
     const alone = await makeHarness(["search"], db);
     ({ service } = alone);
     expect(await memories()).toEqual(["memory herbs are green"]);
     await service.editMessage(admin, third, [{ type: "text", payload: { text: "herbs are dry" } }]);
     await expect.poll(memories, { timeout: 5000 }).toEqual([]);
     await alone.dispose();
+    // Memory stopped while it was deleting the unit.
+    await db.query("DELETE FROM memory_source_messages WHERE message_id=?", [second]);
     const both = await makeHarness(plugins, db);
     await expectStored([
       ...["figs are dry", "herbs are dry"].flatMap(about),
+      "unit grapes are sweet",
       "thread untitled",
       "thread untitled",
       "thread untitled",

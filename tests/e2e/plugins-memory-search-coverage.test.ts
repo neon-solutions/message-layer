@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPgliteDatabase } from "../../src/db.js";
 import { applyMessageRedaction, applyPromotion, ingestMessageAppended } from "../../src/plugins/memory/indexer.js";
 import {
@@ -218,7 +218,7 @@ describe("Wave 4B: memory & search full branch coverage", () => {
       "INSERT INTO message_parts(id,message_id,part_index,part_type,payload_json) VALUES (?,?,?,?,?)",
       ["mem_blank_text_part", m1.messageId, 99, "text", "{}"],
     );
-    expect((await hydrateTextParts(fakeCtx, m1.messageId)).length).toBeGreaterThan(0);
+    expect((await hydrateTextParts(fakeCtx, m1.messageId)).texts.length).toBeGreaterThan(0);
     expect((await loadSourceMessageIds(fakeCtx, [])).size).toBe(0);
     expect(await resolveSourceStream(fakeCtx, "nonexistent-stream")).toBeNull();
     expect(await resolveSourceStream(fakeCtx, th)).toEqual({
@@ -322,62 +322,24 @@ describe("Wave 4B: memory & search full branch coverage", () => {
       payload: { messageId: "unlinked-msg" },
       createdAt: new Date().toISOString(),
     });
-    // Redact m1 (leaves m2 linked -> exercises reconcileUnitAfterRedaction count > 0 + loadMemoryById !== null)
-    await srv.service.redactMessage(admin, m1.messageId, "partial");
-    // Redact m2 (now count === 0 -> deletes unit)
-    await srv.service.redactMessage(admin, m2.messageId, "full");
+    // Two messages back one unit: it survives the first redaction and goes with the second
+    const sourcesOfSharedUnit = async (): Promise<unknown[]> =>
+      (
+        await srv.db.query(
+          `SELECT s.message_id
+             FROM memory_units u LEFT JOIN memory_source_messages s ON s.memory_id = u.id
+            WHERE u.org_id=? AND u.canonical_text LIKE '%database partitioning%'`,
+          [orgId],
+        )
+      ).rows.map((row) => row.message_id);
 
-    // Count row missing (empty rows from COUNT query) + unit missing after partial redaction
-    await applyMessageRedaction(
-      {
-        service: {
-          db: {
-            query: async (sql: string) => {
-              if (sql.includes("SELECT memory_id FROM memory_source_messages")) {
-                return { rows: [{ memory_id: "ghost1" }, { memory_id: "ghost2" }] };
-              }
-              if (sql.includes("SELECT COUNT(*)")) {
-                return { rows: [] }; // remRow === null -> count = 0
-              }
-              return { rows: [] };
-            },
-          },
-        },
-      } as never,
-      {
-        orgId,
-        streamId: null,
-        streamSeq: null,
-        type: "message.redacted",
-        payload: { messageId: "m-ghost" },
-        createdAt: new Date().toISOString(),
-      },
+    await vi.waitFor(async () =>
+      expect(new Set(await sourcesOfSharedUnit())).toEqual(new Set([m1.messageId, m2.messageId])),
     );
-    await applyMessageRedaction(
-      {
-        service: {
-          db: {
-            query: async (sql: string) => {
-              if (sql.includes("SELECT memory_id FROM memory_source_messages")) {
-                return { rows: [{ memory_id: "ghost-partial" }] };
-              }
-              if (sql.includes("SELECT COUNT(*)")) {
-                return { rows: [{ n: 1 }] };
-              }
-              return { rows: [] }; // loadMemoryById returns null
-            },
-          },
-        },
-      } as never,
-      {
-        orgId,
-        streamId: null,
-        streamSeq: null,
-        type: "message.redacted",
-        payload: { messageId: "m-ghost-2" },
-        createdAt: new Date().toISOString(),
-      },
-    );
+    await srv.service.redactMessage(admin, m1.messageId, "partial");
+    await vi.waitFor(async () => expect(await sourcesOfSharedUnit()).toEqual([m2.messageId]));
+    await srv.service.redactMessage(admin, m2.messageId, "full");
+    await vi.waitFor(async () => expect(await sourcesOfSharedUnit()).toEqual([]));
 
     // HTTP routes edge cases: 401s on all 4 routes
     expect((await fetch(`${srv.address}/v1/memory`)).status).toBe(401);

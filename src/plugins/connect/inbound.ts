@@ -12,22 +12,16 @@ import {
   buildParts,
 } from "./inbound-parts.js";
 import type { Target } from "./inbound-parts.js";
-import { withClaim } from "./claims.js";
-import type { Claim } from "./claims.js";
+import { BusyError, withClaim } from "./claims.js";
+import type { Claim, Guard } from "./claims.js";
 import { findDelivered, findReceived, retireArtifacts, unlinkArtifact } from "./received.js";
 import type { Received } from "./received.js";
 import { DeliverySchema, IdRowSchema, OriginSchema } from "./schemas.js";
 import type { Delivery, PostDelivery, WireMessage, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, verifyDelivery } from "./signing.js";
-import {
-  BusyError,
-  findOrLink,
-  findSharedMessage,
-  idempotencyKey,
-  remotePrincipal,
-} from "./store.js";
-import type { ConnectDeps, Guard, Link } from "./store.js";
+import { findOrLink, findSharedMessage, idempotencyKey, remotePrincipal } from "./store.js";
+import type { ConnectDeps, Link } from "./store.js";
 import { readBody, toLine } from "./text.js";
 
 const MAX_TEXT_BODY_BYTES = 1024 * 1024;
@@ -51,21 +45,18 @@ const resolveAuthor = async (
   const actorId = await findOrLink(
     deps,
     { connectionId: link.id, kind: "actor", remoteId: author.id },
-    {
-      create: async () => {
-        const created = await deps.service.createActor(
-          link.orgId,
-          author.type,
-          `${authorName(author.name)} (${link.peer.name})`,
-        );
+    async () => {
+      const created = await deps.service.createActor(
+        link.orgId,
+        author.type,
+        `${authorName(author.name)} (${link.peer.name})`,
+      );
 
-        await deps.service.addChannelMember(link.principal, link.channelId, created);
+      await deps.service.addChannelMember(link.principal, link.channelId, created);
 
-        return created;
-      },
-      discard: async (created) =>
-        deps.service.removeChannelMember(link.principal, link.channelId, created),
+      return created;
     },
+    async (created) => deps.service.removeChannelMember(link.principal, link.channelId, created),
   );
 
   await assertNotRemoved(deps, link, actorId);
@@ -119,16 +110,14 @@ const resolveTarget = async (
   const threadId = await findOrLink(
     deps,
     { connectionId: link.id, kind: "thread", remoteId: parentId },
-    {
-      create: async () =>
-        (await findThread(deps, link, parentId)) ??
-        deps.service.createThread(
-          remotePrincipal(link, actorId),
-          link.channelId,
-          parentId,
-          link.visibility,
-        ),
-    },
+    async () =>
+      (await findThread(deps, link, parentId)) ??
+      deps.service.createThread(
+        remotePrincipal(link, actorId),
+        link.channelId,
+        parentId,
+        link.visibility,
+      ),
   );
 
   return { streamId: threadId, streamType: "thread" };

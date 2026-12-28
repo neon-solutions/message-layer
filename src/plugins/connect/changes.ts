@@ -121,19 +121,13 @@ export const isWithdrawn = async (
   return rows.length > 0;
 };
 
-/** Records nothing for a post that was sent before without an answer: the peer may have it. */
 export const recordWithheld = async (
   deps: ConnectDeps,
   link: Pick<Link, "id">,
-  streamId: string,
-  { id, seq }: Pick<Change, "id" | "seq">,
+  messageId: string,
 ): Promise<void> => {
   await deps.db.query(
-    `INSERT INTO connect_withheld(connection_id,message_id)
-     SELECT ?, ? WHERE NOT EXISTS (
-       SELECT 1 FROM connect_cursors
-        WHERE connection_id = ? AND stream_id = ? AND attempted_seq >= ?)
-     ON CONFLICT DO NOTHING`,
-    [link.id, id, link.id, streamId, seq],
+    "INSERT INTO connect_withheld(connection_id,message_id) VALUES (?,?) ON CONFLICT DO NOTHING",
+    [link.id, messageId],
   );
 };

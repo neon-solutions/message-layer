@@ -5,9 +5,9 @@ import type { DomainEvent } from "../../types.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 import {
   ChangedMessageRowSchema,
-  CountRowSchema,
   MemoryIdRowSchema,
   MemoryRowSchema,
+  STALE_SOURCES_SQL,
   chunkIntoCandidates,
   contentHash,
   extractKeywords,
@@ -33,7 +33,21 @@ type UpsertCandidateInput = {
   readonly messageId: string;
   readonly actorId: string;
   readonly canonical: string;
+  readonly changedSeq: number | null;
   readonly now: string;
+};
+
+const insertSource = async (
+  ctx: PluginRuntimeContext,
+  input: UpsertCandidateInput,
+  memoryId: string,
+): Promise<void> => {
+  await ctx.service.db.query(
+    `INSERT INTO memory_source_messages(memory_id,org_id,message_id,actor_id,created_at,changed_seq)
+     VALUES (?,?,?,?,?,?)
+     ON CONFLICT (memory_id, message_id) DO UPDATE SET changed_seq = EXCLUDED.changed_seq`,
+    [memoryId, input.orgId, input.messageId, input.actorId, input.now, input.changedSeq],
+  );
 };
 
 const insertCandidateUnit = async (
@@ -66,12 +80,7 @@ const insertCandidateUnit = async (
       input.now,
     ],
   );
-  await ctx.service.db.query(
-    `INSERT INTO memory_source_messages(memory_id,org_id,message_id,actor_id,created_at)
-     VALUES (?,?,?,?,?)
-     ON CONFLICT (memory_id, message_id) DO NOTHING`,
-    [id, input.orgId, input.messageId, input.actorId, input.now],
-  );
+  await insertSource(ctx, input, id);
 
   return {
     id,
@@ -110,12 +119,7 @@ const upsertCandidateUnit = async (
     return insertCandidateUnit(ctx, input, hash);
   }
 
-  await ctx.service.db.query(
-    `INSERT INTO memory_source_messages(memory_id,org_id,message_id,actor_id,created_at)
-     VALUES (?,?,?,?,?)
-     ON CONFLICT (memory_id, message_id) DO NOTHING`,
-    [existing.id, input.orgId, input.messageId, input.actorId, input.now],
-  );
+  await insertSource(ctx, input, existing.id);
   await ctx.service.db.query("UPDATE memory_units SET updated_at=? WHERE id=?", [
     input.now,
     existing.id,
@@ -136,7 +140,7 @@ export const ingestMessageAppended = async (
     return;
   }
 
-  const texts = await hydrateTextParts(ctx, messageId);
+  const { texts, changedSeq } = await hydrateTextParts(ctx, messageId);
 
   if (texts.length === 0) {
     return;
@@ -166,6 +170,7 @@ export const ingestMessageAppended = async (
       messageId,
       actorId,
       canonical,
+      changedSeq,
       now,
     });
 
@@ -212,36 +217,6 @@ export const applyPromotion = async (
   }
 };
 
-const reconcileUnitAfterRedaction = async (
-  ctx: PluginRuntimeContext,
-  orgId: string,
-  memoryId: string,
-): Promise<void> => {
-  const remRes = await ctx.service.db.query(
-    "SELECT COUNT(*) AS n FROM memory_source_messages WHERE memory_id=?",
-    [memoryId],
-  );
-
-  const remRow = decodeFirstSqlRow(CountRowSchema, remRes.rows, "memory_source_messages");
-  const count = remRow === null ? 0 : Number(remRow.n);
-
-  if (count === 0) {
-    await ctx.service.db.query("DELETE FROM memory_units WHERE id=? AND org_id=?", [
-      memoryId,
-      orgId,
-    ]);
-    await notifyProviders({ kind: "delete", orgId, memoryId });
-
-    return;
-  }
-
-  const unit = await loadMemoryById(ctx, orgId, memoryId);
-
-  if (unit !== null) {
-    await notifyProviders({ kind: "upsert", unit });
-  }
-};
-
 export const applyMessageRedaction = async (
   ctx: PluginRuntimeContext,
   event: DomainEvent,
@@ -252,24 +227,39 @@ export const applyMessageRedaction = async (
     return;
   }
 
-  const linkedRes = await ctx.service.db.query(
-    "SELECT memory_id FROM memory_source_messages WHERE message_id=? AND org_id=?",
-    [messageId, event.orgId],
-  );
+  const { linked, deleted } = await ctx.service.db.tx(async (tx) => {
+    const sources = await tx.query(
+      "DELETE FROM memory_source_messages WHERE message_id=? AND org_id=? RETURNING memory_id",
+      [messageId, event.orgId],
+    );
 
-  const linked = decodeSqlRows(MemoryIdRowSchema, linkedRes.rows, "memory_source_messages");
+    const ids = decodeSqlRows(MemoryIdRowSchema, sources.rows, "memory_source_messages").map(
+      (row) => row.memory_id,
+    );
 
-  if (linked.length === 0) {
-    return;
-  }
+    const units = await tx.query(
+      `DELETE FROM memory_units u
+        WHERE u.org_id=? AND u.id IN (SELECT JSONB_ARRAY_ELEMENTS_TEXT(CAST(? AS JSONB)))
+          AND NOT EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = u.id)
+       RETURNING u.id AS memory_id`,
+      [event.orgId, JSON.stringify(ids)],
+    );
 
-  await ctx.service.db.query(
-    "DELETE FROM memory_source_messages WHERE message_id=? AND org_id=?",
-    [messageId, event.orgId],
-  );
+    const gone = decodeSqlRows(MemoryIdRowSchema, units.rows, "memory_units");
+
+    return { linked: ids, deleted: new Set(gone.map((row) => row.memory_id)) };
+  });
 
   await Promise.all(
-    linked.map(async (row) => reconcileUnitAfterRedaction(ctx, event.orgId, row.memory_id)),
+    linked.map(async (memoryId) => {
+      const unit = deleted.has(memoryId) ? null : await loadMemoryById(ctx, event.orgId, memoryId);
+
+      await notifyProviders(
+        unit === null
+          ? { kind: "delete", orgId: event.orgId, memoryId }
+          : { kind: "upsert", unit },
+      );
+    }),
   );
 };
 
@@ -284,12 +274,8 @@ export const applyMessageEdit = async (
 /** Drops what was derived from an older version of a message that changed while memory was off. */
 export const catchUpWithChanges = async (ctx: PluginRuntimeContext): Promise<void> => {
   const { rows } = await ctx.service.db.query(
-    `SELECT m.id, m.org_id, m.stream_id, m.actor_id, m.created_at FROM messages m
-      WHERE m.changed_seq IS NOT NULL
-        AND EXISTS (
-          SELECT 1 FROM memory_source_messages s
-           WHERE s.message_id = m.id AND s.created_at <= COALESCE(m.redacted_at, m.edited_at))
-      ORDER BY m.id`,
+    `SELECT DISTINCT m.id, m.org_id, m.stream_id, m.actor_id, m.created_at
+       FROM ${STALE_SOURCES_SQL} ORDER BY m.id`,
   );
 
   for (const message of decodeSqlRows(ChangedMessageRowSchema, rows, "messages")) {

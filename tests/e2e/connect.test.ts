@@ -1154,7 +1154,7 @@ describe("overlapping work", () => {
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 
-  test("a reply whose answer got lost keeps getting edits after its parent is redacted", async () => {
+  test("a reply whose answer got lost stays as it was after its parent is redacted, until it is redacted too", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);
     const globexConnect = await embed(globex, acme);
@@ -1181,7 +1181,10 @@ describe("overlapping work", () => {
     ]);
     await connect.flush();
     const [remoteThread] = await globex.service.listThreads(globex.admin, globex.channelId);
-    expect(texts(await read(globex, remoteThread!.id))).toEqual(["reply, corrected"]);
+    expect(texts(await read(globex, remoteThread!.id))).toEqual(["reply"]);
+    await acme.service.redactMessage(acme.admin, reply.messageId);
+    await connect.flush();
+    expect(await read(globex, remoteThread!.id)).toMatchObject([{ redacted: true, parts: [] }]);
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 
@@ -1682,29 +1685,47 @@ describe("overlapping work", () => {
     await embed(acme, globex);
     const key = { connectionId: CONNECTION_ID, kind: "actor", remoteId: "r" } as const;
     const discarded: string[] = [];
-    const linked = await findOrLink(acme, key, {
-      create: async () => {
-        await findOrLink(acme, key, { create: async () => "first" });
+    const linked = await findOrLink(
+      acme,
+      key,
+      async () => {
+        await findOrLink(acme, key, async () => "first");
         return "second";
       },
-      discard: async (id) => void discarded.push(id),
-    });
+      async (id) => void discarded.push(id),
+    );
     expect(linked).toBe("first");
     expect(discarded).toEqual(["second"]);
   });
 
-  test("an error while a link is stored keeps what was created, since the link may exist", async () => {
+  test("a request that stops before its attachment is linked leaves no file", async () => {
     const { acme, globex } = await createPair();
-    await embed(acme, globex);
-    const key = { connectionId: CONNECTION_ID, kind: "artifact", remoteId: "r:1" } as const;
-    const discarded: string[] = [];
-    const linking = findOrLink(acme, key, {
-      create: async () => "created",
-      discard: async (id) => void discarded.push(id),
-      guard: async (tx) => void (await tx.query("SELECT 1 / 0")),
-    });
-    await expect(linking).rejects.toThrow("division by zero");
-    expect(discarded).toEqual([]);
+    let isStopping = true;
+    const stopping: SqlDatabase = {
+      adapter: acme.db.adapter,
+      query: async (sql, params) => acme.db.query(sql, params),
+      tx: async (fn) => acme.db.tx(fn),
+      acquireTxClient: async () => {
+        const acquired = await acme.db.acquireTxClient();
+        const query: SqlDatabase["query"] = async (sql, params) => {
+          if (isStopping && sql.includes("INSERT INTO connect_links")) throw new Error("stopped");
+          return acquired.client.query(sql, params);
+        };
+        return { ...acquired, client: { query } };
+      },
+    };
+    const connect = await embed({ ...acme, service: new MessageLayer(stopping) }, globex);
+    const message = {
+      id: "r1",
+      author: { id: "remote-1", name: "Dana", type: "agent" },
+      parts: [{ type: "artifact", filename: "a", contentType: "text/plain", content: "YQ==" }],
+    };
+    const send = async () =>
+      (await connect.fetch(signed(globex, acme, JSON.stringify({ message })))).status;
+    const files = async () => (await acme.db.query("SELECT filename FROM artifacts")).rows;
+    expect([await send(), await files()]).toEqual([500, []]);
+    isStopping = false;
+    expect([await send(), await files()]).toEqual([200, [{ filename: "a" }]]);
   });
 
   test("two flushes rejecting the same message count it once", async () => {

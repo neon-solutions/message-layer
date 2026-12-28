@@ -1,7 +1,8 @@
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
+import type { Guard } from "./claims.js";
 import { IdRowSchema, ReceivedRowSchema, RetiredArtifactRowSchema } from "./schemas.js";
 import { idempotencyKey } from "./store.js";
-import type { ConnectDeps, Guard, Link } from "./store.js";
+import type { ConnectDeps, Link } from "./store.js";
 
 export const findDelivered = async (
   deps: ConnectDeps,
