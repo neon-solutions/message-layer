@@ -230,20 +230,14 @@ export const closeDssStreamTx = async (
   });
 
 /**
- * Stores the manifest of a closed stream, unless it has one. The stream gets no more chunks, so the
- * next close can still do it when the storage fails.
+ * Stores the manifest of a closed stream. The stream gets no more chunks, so every close stores the
+ * same counts, and the next close can still do it when the storage fails.
  */
-export const ensureDssManifest = async (
+export const storeDssManifest = async (
   row: DssStreamRow,
   principal: Principal,
   ctx: PluginRuntimeContext,
 ): Promise<void> => {
-  const key = dssManifestKey(row.org_id, row.id);
-
-  if ((await ctx.service.storage.get(key)) !== null) {
-    return;
-  }
-
   const manifest = {
     streamId: row.id,
     orgId: row.org_id,
@@ -257,9 +251,11 @@ export const ensureDssManifest = async (
     closedAt: row.closed_at,
   };
 
-  await ctx.service.storage.put(key, Buffer.from(JSON.stringify(manifest), "utf8"), {
-    contentType: "application/json",
-  });
+  await ctx.service.storage.put(
+    dssManifestKey(row.org_id, row.id),
+    Buffer.from(JSON.stringify(manifest), "utf8"),
+    { contentType: "application/json" },
+  );
 };
 
 /**
