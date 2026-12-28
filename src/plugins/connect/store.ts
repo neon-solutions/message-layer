@@ -9,10 +9,8 @@ import {
   IdRowSchema,
   LocalIdRowSchema,
   PendingStreamRowSchema,
-  UnusedConnectionRowSchema,
 } from "./schemas.js";
 import type { ConnectConnection, ThreadParent } from "./schemas.js";
-import { mapInOrder } from "./sequence.js";
 
 export type ConnectDeps = {
   readonly db: SqlDatabase;
@@ -101,50 +99,20 @@ export const findOrLink = async (
   return findOrLink(deps, key, create, discard);
 };
 
-export const isMember = async (
-  deps: ConnectDeps,
-  channel: Pick<Link, "orgId" | "channelId">,
-  actorId: string,
-): Promise<boolean> => {
-  const { rows } = await deps.db.query(
-    "SELECT actor_id FROM memberships WHERE org_id=? AND actor_id=? AND channel_id=?",
-    [channel.orgId, actorId, channel.channelId],
-  );
-
-  return rows.length > 0;
-};
-
 /**
- * Lets an operator correct a wrong id or channel. Once anything was sent or received, the connection
- * stays, since a new one could send the peer what was meant for another.
+ * Lets an operator correct a wrong id, keeping the messages that wait. Once anything was sent or
+ * received the id stays, because the received messages' idempotency keys contain it.
  */
-const removeUnused = async (deps: ConnectDeps, connection: ConnectConnection): Promise<void> => {
-  const { rows } = await deps.db.query(
-    `SELECT k.id, k.org_id, k.channel_id, a.local_id
-       FROM connect_connections k
-       JOIN connect_links a ON a.connection_id = k.id AND a.kind = 'actor' AND a.remote_id = ?
-      WHERE (k.id = ?) <> (k.channel_id = ?)
-        AND NOT EXISTS (SELECT 1 FROM connect_cursors c WHERE c.connection_id = k.id)
+const correctId = async (deps: ConnectDeps, connection: ConnectConnection): Promise<void> => {
+  await deps.db.query(
+    `UPDATE connect_connections SET id = ?
+      WHERE channel_id = ?
+        AND NOT EXISTS (SELECT 1 FROM connect_connections o WHERE o.id = ?)
+        AND NOT EXISTS (SELECT 1 FROM connect_cursors c WHERE c.connection_id = connect_connections.id)
         AND NOT EXISTS (
-          SELECT 1 FROM connect_links l WHERE l.connection_id = k.id AND l.remote_id <> ?)`,
-    [CONNECTION_ACTOR, connection.id, connection.channelId, CONNECTION_ACTOR],
-  );
-
-  await mapInOrder(
-    decodeSqlRows(UnusedConnectionRowSchema, rows, "connect_connections"),
-    async (unused) => {
-      const member = { orgId: unused.org_id, channelId: unused.channel_id };
-
-      if (await isMember(deps, member, unused.local_id)) {
-        await deps.service.removeChannelMember(
-          connectionPrincipal(unused.org_id, unused.local_id),
-          unused.channel_id,
-          unused.local_id,
-        );
-      }
-
-      await deps.db.query("DELETE FROM connect_connections WHERE id = ?", [unused.id]);
-    },
+          SELECT 1 FROM connect_links l
+           WHERE l.connection_id = connect_connections.id AND l.remote_id <> ?)`,
+    [connection.id, connection.channelId, connection.id, CONNECTION_ACTOR],
   );
 };
 
@@ -152,7 +120,7 @@ const recordConnection = async (
   deps: ConnectDeps,
   connection: ConnectConnection,
 ): Promise<{ readonly orgId: string; readonly visibility: Visibility }> => {
-  await removeUnused(deps, connection);
+  await correctId(deps, connection);
 
   await deps.db.query(
     `INSERT INTO connect_connections(id,org_id,channel_id,shared_after_seq,created_at)
@@ -230,6 +198,15 @@ export const openLink = async (
     peerKey,
     principal: connectionPrincipal(orgId, actorId),
   };
+};
+
+export const isMember = async (deps: ConnectDeps, link: Link, actorId: string): Promise<boolean> => {
+  const { rows } = await deps.db.query(
+    "SELECT actor_id FROM memberships WHERE org_id=? AND actor_id=? AND channel_id=?",
+    [link.orgId, actorId, link.channelId],
+  );
+
+  return rows.length > 0;
 };
 
 /** Keyed by local actor id. */

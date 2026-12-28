@@ -854,7 +854,7 @@ describe("overlapping work", () => {
     expect(logs[1]).toContain("peer answered 503");
   });
 
-  test("a wrong id or channel can be corrected until something crosses", async () => {
+  test("a wrong id can be corrected until something crosses, and waiting messages still go out", async () => {
     const { acme, globex } = await createPair();
     await migrateConnect(acme.db);
     const open = async (id: string, channelId = acme.channelId) =>
@@ -865,36 +865,31 @@ describe("overlapping work", () => {
         connections: [{ ...connectionTo(acme, globex), id, channelId }],
         logger: () => undefined,
       });
-    const apps = async (channelId: string) =>
-      (await acme.service.listChannelMembers(acme.admin, channelId)).length - 1;
-    const general = await acme.service.createChannel(acme.admin, "general");
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, globexConnect.fetch);
 
-    const typo = await open("acme-and-globex", general);
+    const typo = await open("acme-and-globex");
+    await say(acme, "waiting");
     await typo.flush();
-    await open("acme-and-globex");
-    expect([await apps(general), await apps(acme.channelId)]).toEqual([0, 1]);
-    const app = (await acme.service.listChannelMembers(acme.admin, acme.channelId)).find(
-      ({ actorId }) => actorId !== acme.admin.actorId,
-    )!;
-    await acme.service.removeChannelMember(acme.admin, acme.channelId, app.actorId);
     const connect = await open(CONNECTION_ID);
-    expect(await apps(acme.channelId)).toBe(1);
+    await typo.flush();
+    expect(texts(await read(globex))).toEqual([]);
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["waiting"]);
+    expect(await acme.service.listChannelMembers(acme.admin, acme.channelId)).toHaveLength(2);
 
-    await connect.fetch(signed(globex, acme, deliveryOf("r1", "hi")));
     await expect(open("acme-initech")).rejects.toThrow(
       `"acme-globex" already shares channel ${acme.channelId}`,
     );
+    const general = await acme.service.createChannel(acme.admin, "general");
     await expect(open(CONNECTION_ID, general)).rejects.toThrow("already shares channel");
     await open(CONNECTION_ID);
   });
 
-  test("a sent message ties the channel to its connection too", async () => {
+  test("a received message ties the channel to its connection too", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);
-    const globexConnect = await embed(globex, acme);
-    await serve(globex, globexConnect.fetch);
-    await say(acme, "for globex");
-    await connect.flush();
+    await connect.fetch(signed(globex, acme, deliveryOf("r1", "hi")));
     const replace = createConnect({
       db: acme.db,
       service: acme.service,

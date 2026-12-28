@@ -21,7 +21,8 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
     stream_id TEXT NOT NULL,
     sent_seq INTEGER NOT NULL,
     PRIMARY KEY (connection_id, stream_id),
-    FOREIGN KEY (connection_id) REFERENCES connect_connections(id) ON DELETE CASCADE
+    FOREIGN KEY (connection_id) REFERENCES connect_connections(id)
+      ON UPDATE CASCADE ON DELETE CASCADE
   )`,
   // kind 'actor': remote actor id -> local actor. kind 'thread': local parent message id -> local
   // thread. kind 'artifact': remote message id and part index -> local artifact.
@@ -31,7 +32,8 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
     remote_id TEXT NOT NULL,
     local_id TEXT NOT NULL,
     PRIMARY KEY (connection_id, kind, remote_id),
-    FOREIGN KEY (connection_id) REFERENCES connect_connections(id) ON DELETE CASCADE
+    FOREIGN KEY (connection_id) REFERENCES connect_connections(id)
+      ON UPDATE CASCADE ON DELETE CASCADE
   )`,
 ];
 
@@ -99,13 +101,6 @@ export const ConnectionRowSchema = Schema.Struct({
   org_id: Schema.String,
   channel_id: Schema.String,
   visibility: VisibilitySchema,
-});
-
-export const UnusedConnectionRowSchema = Schema.Struct({
-  id: Schema.String,
-  org_id: Schema.String,
-  channel_id: Schema.String,
-  local_id: Schema.String,
 });
 
 export const LocalIdRowSchema = Schema.Struct({ local_id: Schema.String });

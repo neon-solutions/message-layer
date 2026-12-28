@@ -31,7 +31,8 @@ A connection names a local channel, which has to exist, and the peer. Both sides
 - `peer.name` is chosen locally and appears after every remote author's name, as in `Dana (globex)`.
 - `peer.url` must be HTTPS. HTTP is accepted for loopback hosts only.
 - At least one connection is required.
-- A channel and a connection `id` belong together once a message was sent or received. Until then you can correct either and restart. After that, startup refuses a second connection on the channel and a different channel for the `id`. To share with another peer, create a new channel.
+- A channel and a connection `id` belong together. Startup refuses a second connection on the channel and a different channel for the `id`, so sharing with another peer takes a new channel and a new `id`.
+- A wrong `id` can be corrected until the first message was sent or received. Restart with the right one, and messages that were waiting are sent under it.
 - `peer.url` and `peer.publicKey` can change when the peer moves or replaces its key. Undelivered messages then go to the new address.
 
 ### Server plugin
