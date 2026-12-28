@@ -1,10 +1,11 @@
 import { Context, Effect, Layer, Schema } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
-import type { DatabaseError } from "./errors.js";
-import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
+import type { DatabaseError, PermissionDeniedError } from "./errors.js";
+import { ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
+import { spendGrantInTx } from "./grants-spend.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
 import type { MessageDeps } from "./messages-read.js";
@@ -118,23 +119,14 @@ const redactMessageOp = (deps: MessageDeps) =>
         const extra: DomainEvent[] = [];
 
         if (row.actor_id !== principal.actorId) {
-          const consume = yield* deps.grants.consumeGrantInTx(tx, {
+          const spent = yield* spendGrantInTx(deps.grants, tx, {
             principal,
             capability: "message:redact",
             resourceType: row.stream_type,
             resourceId: row.stream_id,
           });
 
-          if (!consume.consumed) {
-            return yield* PermissionDeniedError.make({
-              message: "missing message:redact",
-              capability: "message:redact",
-              resourceType: row.stream_type,
-              resourceId: row.stream_id,
-            });
-          }
-
-          extra.push(...consume.events);
+          extra.push(...spent);
         }
 
         yield* tx.query(

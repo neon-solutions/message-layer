@@ -36,6 +36,58 @@ describe("service.createGrant / revokeGrant", () => {
     ).rejects.toBeInstanceOf(PermissionError);
   });
 
+  test("reading the grants of another actor needs grant:create and spends none of it", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+    const bob = await principalFor(harness.service, orgId, "bob");
+    const read = () => harness.service.listActorEffectiveGrants(bob, admin.actorId);
+
+    await expect(read()).rejects.toBeInstanceOf(PermissionError);
+    await expect(
+      harness.service.checkGrantForPrincipal(bob, admin.actorId, "channel:create"),
+    ).rejects.toBeInstanceOf(PermissionError);
+
+    await harness.service.createGrant(admin, bob.actorId, "org", orgId, "grant:create", null, {}, 1);
+    await expect(read()).resolves.toEqual([]);
+    await expect(read()).resolves.toEqual([]);
+  });
+
+  test.each(["alone", "with every other grant"])(
+    "a grant that pays for its own revocation %s is revoked once",
+    async (how) => {
+      const { orgId, admin } = await bootstrapOrg(harness.service);
+      const bob = await principalFor(harness.service, orgId, "bob");
+
+      const grantId = await harness.service.createGrant(
+        admin,
+        bob.actorId,
+        "org",
+        null,
+        "grant:create",
+        null,
+        {},
+        1,
+      );
+
+      const revoked: unknown[] = [];
+
+      harness.bus.subscribe(({ type, payload }) => {
+        if (type === "grant.revoked") {
+          revoked.push([payload.grantId, payload.reason, payload.autoRevoked]);
+        }
+      });
+
+      if (how === "alone") {
+        await harness.service.revokeGrant(bob, grantId, "leaving");
+      } else {
+        const result = await harness.service.revokeAllGrantsForActor(bob, bob.actorId, "leaving");
+
+        expect(result).toEqual({ revokedGrantIds: [grantId] });
+      }
+
+      expect(revoked).toEqual([[grantId, "leaving", undefined]]);
+    },
+  );
+
   test("createGrant validates required fields", async () => {
     const { admin } = await bootstrapOrg(harness.service);
     await expect(harness.service.createGrant(admin, "", "org", null, "cap")).rejects.toBeInstanceOf(ValidationError);

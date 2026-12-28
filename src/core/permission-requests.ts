@@ -6,6 +6,7 @@ import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
+import { grantCreateOf, spendGrantInTx } from "./grants-spend.js";
 import {
   FullRequestRowSchema,
   resolveCommandRegisterRequest,
@@ -120,7 +121,7 @@ const resolveRequestOp = (deps: RequestDeps) =>
 
     const { result, events } = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
       Effect.gen(function* () {
-        yield* deps.grants.requireGrantCreate(input.principal, tx);
+        const spent = yield* spendGrantInTx(deps.grants, tx, grantCreateOf(input.principal));
 
         const req = yield* tx.queryRowOne(
           "SELECT id,actor_id,action,resource_type,resource_id,status,request_context_json,created_at,resolved_at,grant_id FROM permission_requests WHERE id=? AND org_id=?",
@@ -141,23 +142,19 @@ const resolveRequestOp = (deps: RequestDeps) =>
         const options = input.options ?? {};
         const notes = options.notes ?? "";
 
-        if (req.action === "command:register") {
-          return yield* resolveCommandRegisterRequest(deps, tx, {
-            principal: input.principal,
-            requestId: input.requestId,
-            approve: input.approve,
-            notes,
-          });
-        }
-
-        return yield* resolveStandardRequest(deps, tx, {
+        const decision = {
           principal: input.principal,
           requestId: input.requestId,
           approve: input.approve,
           notes,
-          options,
-          req,
-        });
+        };
+
+        const resolved =
+          req.action === "command:register"
+            ? yield* resolveCommandRegisterRequest(deps, tx, decision)
+            : yield* resolveStandardRequest(deps, tx, { ...decision, options, req });
+
+        return { result: resolved.result, events: [...spent, ...resolved.events] };
       }),
     );
 

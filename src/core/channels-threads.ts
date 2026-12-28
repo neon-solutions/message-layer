@@ -1,9 +1,10 @@
 import { Effect, Schema } from "effect";
 import type { RuntimeClockIdApi } from "./clock-id.js";
 import type { DatabaseApi, SqlTransaction } from "./db.js";
-import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
+import { ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
+import { spendGrantInTx } from "./grants-spend.js";
 import { decodeVisibility } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
 import { VisibilitySchema } from "./schemas.js";
@@ -104,21 +105,12 @@ export const createThreadOp = (deps: ChannelDeps) =>
 
         yield* validateThreadParent(tx, principal, channelId, parentMessageId);
 
-        const consume = yield* deps.grants.consumeGrantInTx(tx, {
+        const spent = yield* spendGrantInTx(deps.grants, tx, {
           principal,
           capability: "thread:create",
           resourceType: "channel",
           resourceId: channelId,
         });
-
-        if (!consume.consumed) {
-          return yield* PermissionDeniedError.make({
-            message: "missing thread:create",
-            capability: "thread:create",
-            resourceType: "channel",
-            resourceId: channelId,
-          });
-        }
 
         yield* tx.query(
           "INSERT INTO threads(id,org_id,channel_id,parent_message_id,visibility,created_by_actor_id,created_at) VALUES (?,?,?,?,?,?,?)",
@@ -139,7 +131,7 @@ export const createThreadOp = (deps: ChannelDeps) =>
           },
         });
 
-        return [...consume.events, created];
+        return [...spent, created];
       }),
     );
 

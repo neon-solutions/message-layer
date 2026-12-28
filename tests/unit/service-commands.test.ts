@@ -689,6 +689,20 @@ describe("service.deleteCommand", () => {
     await expect(harness.service.deleteCommand(stranger, commandId)).rejects.toBeInstanceOf(PermissionError);
   });
 
+  test("a channel's admin can delete its commands and no command of the org", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel();
+    const ofChannel = await activeCommand(orgId, admin, "local", channelId);
+    const ofOrg = await activeCommand(orgId, admin, "global");
+    const deputy = await principalFor(harness.service, orgId, "deputy");
+    await harness.service.createGrant(admin, deputy.actorId, "channel", channelId, "channel:admin");
+
+    await expect(harness.service.deleteCommand(deputy, ofOrg.commandId)).rejects.toBeInstanceOf(PermissionError);
+    await harness.service.deleteCommand(deputy, ofChannel.commandId);
+
+    const left = await harness.service.listCommands(admin, channelId);
+    expect(left.map((command) => command.id)).toEqual([ofOrg.commandId]);
+  });
+
   test("unknown commandId → NotFoundError", async () => {
     const { admin } = await bootstrapOrg(harness.service);
     await expect(harness.service.deleteCommand(admin, "nonexistent-cmd")).rejects.toBeInstanceOf(NotFoundError);

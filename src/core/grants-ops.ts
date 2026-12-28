@@ -3,24 +3,21 @@ import type { RuntimeClockIdApi } from "./clock-id.js";
 import type { DatabaseApi, SqlReader, SqlTransaction } from "./db.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
+import {
+  consumeGrantInTxOp,
+  grantCreateOf,
+  missingGrant,
+  payInTxOp,
+  revokeUsedUpInTxOp,
+  spendGrantInTx,
+} from "./grants-spend.js";
 import type { PrivacyApi } from "./privacy.js";
 import type { JsonObject, Principal } from "./schemas.js";
 import type { DomainEvent, EffectiveGrantRecord } from "./types.js";
 import { normalizeGrantLimits, parseJsonRecord, stableJson } from "./utils.js";
 
-const ConsumedGrantRowSchema = Schema.Struct({
-  id: Schema.String,
-  max_uses: Schema.NullOr(Schema.Finite),
-  uses_count: Schema.Finite,
-});
-
-const IdRowSchema = Schema.Struct({
-  id: Schema.String,
-});
-
-const OrgIdRowSchema = Schema.Struct({
-  org_id: Schema.String,
-});
+const IdRowSchema = Schema.Struct({ id: Schema.String });
+const OrgIdRowSchema = Schema.Struct({ org_id: Schema.String });
 
 const EffectiveGrantRowSchema = Schema.Struct({
   id: Schema.String,
@@ -150,70 +147,6 @@ export const hasGrantOp = (deps: GrantDeps) =>
     return row !== null;
   });
 
-export const consumeGrantInTxOp = (deps: GrantDeps) =>
-  Effect.fn("grants.consume_in_tx")(function* (tx: SqlTransaction, input: GrantLookupInput) {
-    if (input.principal.scopes.includes(input.capability)) {
-      return { consumed: true, grantId: null, viaScope: true, events: [] } satisfies ConsumeGrantResult;
-    }
-
-    const now = yield* deps.clockId.nowIso;
-
-    const updated = yield* tx.queryRows(
-      `UPDATE grants
-         SET uses_count = uses_count + 1
-       WHERE id = (
-         SELECT id FROM grants
-          WHERE org_id=? AND actor_id=? AND capability=? AND resource_type=? AND active=1
-            AND (resource_id IS NULL OR resource_id=?)
-            AND (expires_at IS NULL OR expires_at>?)
-            AND (max_uses IS NULL OR uses_count < max_uses)
-          ORDER BY created_at ASC
-          LIMIT 1
-       )
-       RETURNING id, max_uses, uses_count`,
-      [
-        input.principal.orgId,
-        input.principal.actorId,
-        input.capability,
-        input.resourceType,
-        input.resourceId,
-        now,
-      ],
-      ConsumedGrantRowSchema,
-    );
-
-    const row = updated.at(0);
-
-    if (row === undefined) {
-      return { consumed: false, grantId: null, viaScope: false, events: [] } satisfies ConsumeGrantResult;
-    }
-
-    const events: DomainEvent[] = [];
-
-    if (row.max_uses !== null && row.uses_count >= row.max_uses) {
-      yield* tx.query("UPDATE grants SET active=0, revoked_at=?, revocation_reason=? WHERE id=?", [
-        now,
-        "max_uses exhausted",
-        row.id,
-      ]);
-
-      const revokedEvent = yield* deps.emitter.emit(tx, {
-        orgId: input.principal.orgId,
-        eventType: "grant.revoked",
-        payload: {
-          orgId: input.principal.orgId,
-          grantId: row.id,
-          reason: "max_uses exhausted",
-          autoRevoked: true,
-        },
-      });
-
-      events.push(revokedEvent);
-    }
-
-    return { consumed: true, grantId: row.id, viaScope: false, events } satisfies ConsumeGrantResult;
-  });
-
 export const requireGrantCreateOp = (deps: GrantDeps) => {
   const hasGrant = hasGrantOp(deps);
 
@@ -221,29 +154,16 @@ export const requireGrantCreateOp = (deps: GrantDeps) => {
     principal: Principal,
     reader?: SqlReader,
   ) {
-    const allowed = yield* hasGrant(
-      {
-        principal,
-        capability: "grant:create",
-        resourceType: "org",
-        resourceId: principal.orgId,
-      },
-      reader,
-    );
+    const needed = grantCreateOf(principal);
 
-    if (!allowed) {
-      return yield* PermissionDeniedError.make({
-        message: "missing grant:create",
-        capability: "grant:create",
-        resourceType: "org",
-        resourceId: principal.orgId,
-      });
+    if (!(yield* hasGrant(needed, reader))) {
+      return yield* missingGrant(needed);
     }
   });
 };
 
 export const createGrantOp = (deps: GrantDeps) => {
-  const requireGrantCreate = requireGrantCreateOp(deps);
+  const grants = { consumeGrantInTx: consumeGrantInTxOp(deps) };
   const insertGrant = insertGrantInTxOp(deps.emitter);
 
   return Effect.fn("grants.create")(function* (input: CreateGrantInput) {
@@ -251,7 +171,7 @@ export const createGrantOp = (deps: GrantDeps) => {
 
     const created = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
       Effect.gen(function* () {
-        yield* requireGrantCreate(input.principal, tx);
+        const spent = yield* spendGrantInTx(grants, tx, grantCreateOf(input.principal));
 
         if (
           input.actorId.length === 0 ||
@@ -296,11 +216,11 @@ export const createGrantOp = (deps: GrantDeps) => {
           createdAt,
         });
 
-        return { id, event };
+        return { id, events: [...spent, event] };
       }),
     );
 
-    yield* deps.bus.publish(created.event);
+    yield* deps.bus.publishAll(created.events);
 
     return created.id;
   });
@@ -328,7 +248,8 @@ const assertActorInPrincipalOrg = (db: SqlReader, principal: Principal, actorId:
   });
 
 export const revokeGrantOp = (deps: GrantDeps) => {
-  const requireGrantCreate = requireGrantCreateOp(deps);
+  const payInTx = payInTxOp(deps);
+  const revokeUsedUpInTx = revokeUsedUpInTxOp(deps);
 
   return Effect.fn("grants.revoke")(function* (
     principal: Principal,
@@ -337,11 +258,11 @@ export const revokeGrantOp = (deps: GrantDeps) => {
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         const now = yield* deps.clockId.nowIso;
 
-        yield* requireGrantCreate(principal, tx);
+        const paying = yield* payInTx(tx, grantCreateOf(principal));
 
         const revoked = yield* tx.queryRowOne(
           "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE id=? AND org_id=? RETURNING id",
@@ -353,7 +274,7 @@ export const revokeGrantOp = (deps: GrantDeps) => {
           return yield* ResourceNotFoundError.make({ message: `grant not found: ${grantId}` });
         }
 
-        return yield* deps.emitter.emit(tx, {
+        const event = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           eventType: "grant.revoked",
           payload: {
@@ -363,15 +284,18 @@ export const revokeGrantOp = (deps: GrantDeps) => {
             reason: reason ?? "",
           },
         });
+
+        return [event, ...(yield* revokeUsedUpInTx(tx, paying))];
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
   });
 };
 
 export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
-  const requireGrantCreate = requireGrantCreateOp(deps);
+  const payInTx = payInTxOp(deps);
+  const revokeUsedUpInTx = revokeUsedUpInTxOp(deps);
 
   return Effect.fn("grants.revoke_all_for_actor")(function* (
     principal: Principal,
@@ -384,7 +308,7 @@ export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
       Effect.gen(function* () {
         const now = yield* deps.clockId.nowIso;
 
-        yield* requireGrantCreate(principal, tx);
+        const paying = yield* payInTx(tx, grantCreateOf(principal));
         yield* assertActorInPrincipalOrg(tx, principal, actorId);
 
         const revoked = yield* tx.queryRows(
@@ -411,7 +335,9 @@ export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
           { concurrency: 1 },
         );
 
-        return { ids: revoked.map((row) => row.id), events: revokedEvents };
+        const usedUp = yield* revokeUsedUpInTx(tx, paying);
+
+        return { ids: revoked.map((row) => row.id), events: [...revokedEvents, ...usedUp] };
       }),
     );
 

@@ -14,6 +14,7 @@ import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
+import { spendGrantInTx } from "./grants-spend.js";
 import { PrivacyService, decodeVisibility } from "./privacy.js";
 import type { Principal, Visibility } from "./schemas.js";
 import { BlobStorageService } from "./storage.js";
@@ -21,7 +22,7 @@ import type { ChannelMemberSummary, ChannelSummary, ThreadSummary } from "./type
 
 const OrgIdRowSchema = Schema.Struct({ org_id: Schema.String });
 
-const assertChannelAdmin = (
+const spendChannelAdminInTx = (
   deps: ChannelDeps,
   tx: SqlTransaction,
   {
@@ -45,26 +46,18 @@ const assertChannelAdmin = (
       return yield* PermissionDeniedError.make({ message: "channel not in principal org" });
     }
 
-    const hasAdminGrant = yield* deps.grants.hasGrant(
-      {
-        principal,
-        capability: "channel:admin",
-        resourceType: "channel",
-        resourceId: channelId,
-      },
-      tx,
-    );
+    const isSelf = principal.actorId === allowSelfActorId;
 
-    const isSelf = allowSelfActorId !== undefined && principal.actorId === allowSelfActorId;
-
-    if (channel.createdByActorId !== principal.actorId && !isSelf && !hasAdminGrant) {
-      return yield* PermissionDeniedError.make({
-        message: "missing channel:admin",
-        capability: "channel:admin",
-        resourceType: "channel",
-        resourceId: channelId,
-      });
+    if (channel.createdByActorId === principal.actorId || isSelf) {
+      return [];
     }
+
+    return yield* spendGrantInTx(deps.grants, tx, {
+      principal,
+      capability: "channel:admin",
+      resourceType: "channel",
+      resourceId: channelId,
+    });
   });
 
 const createChannelOp = (deps: ChannelDeps) =>
@@ -88,21 +81,12 @@ const createChannelOp = (deps: ChannelDeps) =>
       Effect.gen(function* () {
         const now = yield* deps.clockId.nowIso;
 
-        const consume = yield* deps.grants.consumeGrantInTx(tx, {
+        const spent = yield* spendGrantInTx(deps.grants, tx, {
           principal,
           capability: "channel:create",
           resourceType: "org",
           resourceId: principal.orgId,
         });
-
-        if (!consume.consumed) {
-          return yield* PermissionDeniedError.make({
-            message: "missing channel:create",
-            capability: "channel:create",
-            resourceType: "org",
-            resourceId: principal.orgId,
-          });
-        }
 
         yield* tx.query(
           "INSERT INTO channels(id,org_id,name,visibility,created_by_actor_id,created_at) VALUES (?,?,?,?,?,?)",
@@ -139,7 +123,7 @@ const createChannelOp = (deps: ChannelDeps) =>
           },
         });
 
-        return [...consume.events, created, membership];
+        return [...spent, created, membership];
       }),
     );
 
@@ -153,9 +137,12 @@ const deleteChannelOp = (deps: ChannelDeps) =>
     yield* deps.privacy.assertOrgActor(principal);
 
     const outcome = yield* deps.db.orgTx(principal.orgId, (tx) =>
-      assertChannelAdmin(deps, tx, { principal, channelId }).pipe(
-        Effect.andThen(deleteChannelRowsInTx(deps, tx, principal, channelId)),
-      ),
+      Effect.gen(function* () {
+        const spent = yield* spendChannelAdminInTx(deps, tx, { principal, channelId });
+        const deleted = yield* deleteChannelRowsInTx(deps, tx, principal, channelId);
+
+        return { ...deleted, events: [...spent, ...deleted.events] };
+      }),
     );
 
     yield* Effect.forEach(
@@ -184,11 +171,11 @@ const addChannelMemberOp = (deps: ChannelDeps) =>
     const memberRole = role ?? "member";
     const membershipId = yield* deps.clockId.nextId;
 
-    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         const now = yield* deps.clockId.nowIso;
 
-        yield* assertChannelAdmin(deps, tx, { principal, channelId });
+        const spent = yield* spendChannelAdminInTx(deps, tx, { principal, channelId });
 
         const actor = yield* tx.queryRowOne(
           "SELECT org_id FROM actors WHERE id=?",
@@ -212,7 +199,7 @@ const addChannelMemberOp = (deps: ChannelDeps) =>
           [membershipId, principal.orgId, actorId, channelId, memberRole, "{}", now],
         );
 
-        return yield* deps.emitter.emit(tx, {
+        const updated = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: channelId,
           eventType: "membership.updated",
@@ -225,10 +212,12 @@ const addChannelMemberOp = (deps: ChannelDeps) =>
             addedByActorId: principal.actorId,
           },
         });
+
+        return [...spent, updated];
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
   });
 
 const removeChannelMemberOp = (deps: ChannelDeps) =>
@@ -239,9 +228,9 @@ const removeChannelMemberOp = (deps: ChannelDeps) =>
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        yield* assertChannelAdmin(deps, tx, {
+        const spent = yield* spendChannelAdminInTx(deps, tx, {
           principal,
           channelId,
           allowSelfActorId: actorId,
@@ -253,7 +242,7 @@ const removeChannelMemberOp = (deps: ChannelDeps) =>
           channelId,
         ]);
 
-        return yield* deps.emitter.emit(tx, {
+        const updated = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: channelId,
           eventType: "membership.updated",
@@ -266,10 +255,12 @@ const removeChannelMemberOp = (deps: ChannelDeps) =>
             removedByActorId: principal.actorId,
           },
         });
+
+        return [...spent, updated];
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
   });
 
 export type ChannelApi = {
