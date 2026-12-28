@@ -209,6 +209,18 @@ export const isMember = async (deps: ConnectDeps, link: Link, actorId: string): 
   return rows.length > 0;
 };
 
+/** False while the operator paused sharing, and for a host whose configuration was replaced. */
+export const isActive = async (deps: ConnectDeps, link: Link): Promise<boolean> => {
+  const { rows } = await deps.db.query(
+    `SELECT k.id FROM connect_connections k
+       JOIN memberships m ON m.org_id = k.org_id AND m.channel_id = k.channel_id
+      WHERE k.id = ? AND k.channel_id = ? AND m.actor_id = ?`,
+    [link.id, link.channelId, link.principal.actorId],
+  );
+
+  return rows.length > 0;
+};
+
 /** Keyed by local actor id. */
 export const remoteIdsByActor = async (
   deps: ConnectDeps,
@@ -250,19 +262,20 @@ export type Lease = { readonly owner: string; readonly durationMs: number };
  */
 export const acquireLease = async (
   deps: ConnectDeps,
-  connectionId: string,
+  link: Pick<Link, "id" | "channelId">,
   lease: Lease,
 ): Promise<boolean> => {
   const now = Date.now();
 
   const { rows } = await deps.db.query(
     `UPDATE connect_connections SET lease_owner = ?, lease_until = ?
-      WHERE id = ? AND (lease_until IS NULL OR lease_until < ?)
+      WHERE id = ? AND channel_id = ? AND (lease_until IS NULL OR lease_until < ?)
       RETURNING id`,
     [
       lease.owner,
       new Date(now + lease.durationMs).toISOString(),
-      connectionId,
+      link.id,
+      link.channelId,
       new Date(now).toISOString(),
     ],
   );

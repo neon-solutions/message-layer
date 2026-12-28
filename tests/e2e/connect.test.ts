@@ -184,6 +184,7 @@ type SignedOverrides = {
   readonly recipient?: string;
   readonly sentBody?: string;
   readonly id?: string;
+  readonly signedId?: string;
   readonly signer?: string;
 };
 
@@ -192,7 +193,7 @@ function signed(from: Side, to: Side, body: string, overrides: SignedOverrides =
   const digest = digestOf(Buffer.from(body));
   const signature = signDelivery(
     {
-      connectionId: CONNECTION_ID,
+      connectionId: overrides.signedId ?? CONNECTION_ID,
       recipientPublicKey: overrides.recipient ?? to.keys.publicKey,
       timestamp,
       digest,
@@ -710,7 +711,7 @@ describe("overlapping work", () => {
     const globexConnect = await embed(globex, acme);
     await say(acme, "one");
     await say(acme, "two");
-    await acquireLease(acme, CONNECTION_ID, { owner: "crashed", durationMs: 60_000 });
+    await acquireLease(acme, { ...acme, id: CONNECTION_ID }, { owner: "crashed", durationMs: 60_000 });
     await connect.flush();
     expect(await connect.status()).toMatchObject([{ pendingStreams: 1, lastError: null }]);
 
@@ -875,6 +876,17 @@ describe("overlapping work", () => {
     await typo.flush();
     expect(texts(await read(globex))).toEqual([]);
     await connect.flush();
+    expect(texts(await read(globex))).toEqual(["waiting"]);
+    expect(await acme.service.listChannelMembers(acme.admin, acme.channelId)).toHaveLength(2);
+    const id = "acme-and-globex";
+    const deliverLate = async () =>
+      (await typo.fetch(signed(globex, acme, deliveryOf("r1", "late"), { id, signedId: id }))).status;
+    expect(await deliverLate()).toBe(403);
+    const second = await acme.service.createChannel(acme.admin, "second", "public");
+    await open(id, second);
+    await say({ ...acme, channelId: second }, "for someone else");
+    await typo.flush();
+    expect(await deliverLate()).toBe(403);
     expect(texts(await read(globex))).toEqual(["waiting"]);
     expect(await acme.service.listChannelMembers(acme.admin, acme.channelId)).toHaveLength(2);
 

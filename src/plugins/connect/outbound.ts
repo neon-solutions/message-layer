@@ -12,7 +12,7 @@ import { digestOf, signDelivery } from "./signing.js";
 import {
   acquireLease,
   advanceCursor,
-  isMember,
+  isActive,
   isRedacted,
   pendingStreams,
   rejectMessage,
@@ -232,7 +232,7 @@ const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promi
     throw new Error("another host took over sending");
   }
 
-  if (!(await isMember(deps, link, link.principal.actorId))) {
+  if (!(await isActive(deps, link))) {
     throw new Error("sharing is paused: the connection's actor is not in the channel");
   }
 };
@@ -336,7 +336,7 @@ export const flushLink = async (
 
   const lease: Lease = { owner: randomUUID(), durationMs: 2 * options.timeoutMs + 30_000 };
 
-  if (!(await acquireLease(deps, link.id, lease))) {
+  if (!(await acquireLease(deps, link, lease))) {
     return false;
   }
 

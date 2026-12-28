@@ -13,6 +13,7 @@ import {
   findOrLink,
   findSharedMessage,
   idempotencyKey,
+  isActive,
   isMember,
   remoteIdsByActor,
   remotePrincipal,
@@ -62,7 +63,7 @@ const authorName = (name: string): string => {
 };
 
 const assertNotPaused = async (deps: ConnectDeps, link: Link): Promise<void> => {
-  if (!(await isMember(deps, link, link.principal.actorId))) {
+  if (!(await isActive(deps, link))) {
     throw new PausedError();
   }
 };
