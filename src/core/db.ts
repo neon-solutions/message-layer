@@ -140,8 +140,8 @@ const rollbackAndRelease = (acquired: AcquiredTxClient): Effect.Effect<void> =>
     .pipe(
       Effect.matchEffect({
         onFailure: (error) =>
-          Effect.logWarning("db.tx rollback failed", error.message).pipe(
-            Effect.andThen(Effect.promise(async () => acquired.release(true))),
+          Effect.promise(async () => acquired.release(true)).pipe(
+            Effect.andThen(Effect.logWarning("db.tx rollback failed", error.message)),
           ),
         onSuccess: () => Effect.promise(async () => acquired.release()),
       }),

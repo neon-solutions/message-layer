@@ -45,6 +45,7 @@ export type AuthenticatedStreamPrincipal = {
 export type AuthenticatePrincipalResult = Principal | AuthenticatedStreamPrincipal | null;
 
 export type NeonDurableStreamsTransportOptions = {
+  /** Add an `error` listener to it: `pg` ends the process when an idle connection is lost. */
   readonly pool: Pool;
   readonly service: MessageLayer;
   readonly bus?: EventBus;

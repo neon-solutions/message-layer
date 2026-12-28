@@ -12,7 +12,8 @@ const listenToClient = (client: PoolClient): void => {
 
 /**
  * The pool listens to its idle connections only, so one that is lost while it is in use would end
- * the process. "acquire" fires before the pool stops listening.
+ * the process. "acquire" fires before the pool stops listening. The listener stays on a caller's
+ * pool and covers its other users too.
  */
 export const listenToBusyConnections = (pool: Pool): void => {
   if (!pool.listeners("acquire").includes(listenToClient)) {

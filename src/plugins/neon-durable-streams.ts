@@ -13,6 +13,7 @@ import { formatErrorDetail } from "../transports/neon-durable-streams/errors.js"
 import { normalizeBasePath } from "../transports/neon-durable-streams/protocol.js";
 
 export type NeonDurableStreamsPluginOptions = {
+  /** Add an `error` listener to it: `pg` ends the process when an idle connection is lost. */
   readonly pool?: Pool;
   readonly connectionString?: string;
   readonly schema?: string;
