@@ -46,11 +46,12 @@ afterAll(async () => {
 /** `pg` learns of it with the next statement of that transaction, as it does after a failover. */
 const cut = async (): Promise<void> => {
   const { rows } = await db.query(
-    `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+    `SELECT pid FROM pg_stat_activity
       WHERE datname=current_database() AND state='idle in transaction'`,
   );
 
   expect(rows).toHaveLength(1);
+  await db.query("SELECT pg_terminate_backend(?)", [Number(rows[0]?.pid)]);
 };
 
 const expectSerial = async (history: StreamHistory, on = servers): Promise<void> => {

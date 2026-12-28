@@ -583,9 +583,7 @@ const outcomeOf = (op: StreamOp, reply: Reply, messageIds: readonly string[]): s
   const { status, body } = reply;
 
   if (op.kind === "lost") {
-    const request = requestOf(op.request);
-
-    return status === 500 ? "failed" : outcomeOf(request, reply, messageIds);
+    return outcomeOf(requestOf(op.request), reply, messageIds);
   }
 
   if (status === 403 && op.kind === "commit") {
@@ -666,7 +664,7 @@ export const driveStreams =
         send(op, opLabel(round, position), calls[position % 2 === 0 ? 0 : 1]);
 
       const sent = new Map<number, Promise<Reply>>();
-      const uploads: HeldUpload[] = [];
+      const cutUploads = new Map<number, HeldUpload>();
 
       for (const [position, op] of ops.entries()) {
         if (op.kind === "lost") {
@@ -677,7 +675,7 @@ export const driveStreams =
 
           if (await Promise.race([upload.hasStarted.then(() => true), reply.then(() => false)])) {
             await servers.cut();
-            uploads.push(upload);
+            cutUploads.set(position, upload);
           } else {
             await upload.finish();
           }
@@ -692,7 +690,7 @@ export const driveStreams =
         }),
       );
 
-      for (const upload of uploads) {
+      for (const upload of cutUploads.values()) {
         await upload.finish();
       }
 
@@ -706,7 +704,13 @@ export const driveStreams =
         ops.map((op, position) => {
           const reply = replies[position];
 
-          return reply === undefined ? "no reply" : outcomeOf(op, reply, ids);
+          if (reply === undefined) {
+            return "no reply";
+          }
+
+          return cutUploads.has(position) && reply.status === 500
+            ? "failed"
+            : outcomeOf(op, reply, ids);
         }),
       );
 
