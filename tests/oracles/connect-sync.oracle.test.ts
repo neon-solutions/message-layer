@@ -2,35 +2,32 @@
  * This oracle owns what two instances that share a channel with `src/plugins/connect` end up with.
  *
  * ```ts
- * acme.post("m1") & acme.flush({ link: ["answer lost"] }) & acme.edit("m1")
- * globex.post("m2", { under: "m1" }) & acme.redact("m1")
+ * acme.post("m1")
+ * acme.flush({ link: ["answer lost"], meanwhile: { at: "request", op: acme.edit("m1") } })
+ * globex.post("m2", { under: "m1" })
  * // …then both flush over a link that works until nothing is pending:
  * // each side has the other's messages, in order, once, and in their latest version
  * ```
  *
- * What the law owes to every message, seen from the instance where it was posted, its origin:
+ * A message is judged by where its first delivery stood (`docs/spec/connect.md`, What is shared):
  *
- * 1. **Once.** The peer has at most one copy, and nothing that nobody posted.
- * 2. **Complete.** The peer has a copy, under its copy of the same parent and by the same author,
- *    unless the message or its parent was redacted.
- * 3. **Latest.** The copy has the latest version. A message that was redacted has no content at the
- *    peer, and a copy that the peer's moderator redacted stays redacted.
- * 4. **Ordered.** Copies of messages from one stream are in that stream's order.
+ * | The post | The peer has |
+ * |---|---|
+ * | arrived, and its sender heard so | one copy, which follows every later edit |
+ * | arrived, but the answer got lost and the parent was redacted | one copy, in an earlier version |
+ * | never arrived, because it or its parent was redacted | none |
  *
- * A reply whose parent is redacted at its origin is held back, or keeps the version that got out
- * before, so only its content after its own redaction is owed.
+ * A copy has no content exactly when its author or the peer's moderator redacted it. Its author, its
+ * parent and its place among the other copies of the stream are those of the original.
  *
- * The model is the origin itself: what a side holds of its own messages after the last write. The
- * link loses requests, answers 503 for the peer, or loses the answers to requests that the peer
- * handled. The operations of a round run at once, so posts, edits and redactions land in the middle
- * of deliveries.
- *
- * Each side runs two hosts on one database, which send and receive in turns.
+ * The link loses requests, answers 503 for the peer, or loses the answers to requests that the peer
+ * handled. `meanwhile` runs one more operation at an exact point of a flush, so a history always
+ * runs the same way. Each side runs two hosts on one database.
  *
  * Not here: attachments, mentions and signatures (`tests/e2e/connect.test.ts`).
  */
 import { createServer } from "node:http";
-import type { Server } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { oracleProperty, pass, violation } from "@tanstack/oracles";
 import { Schema } from "effect";
@@ -43,36 +40,47 @@ import { createConnect, generateConnectKeyPair, migrateConnect } from "../../src
 import type { Connect, ConnectKeyPair } from "../../src/plugins/connect.js";
 import { MessageLayer } from "../../src/service.js";
 import type { Principal, StreamType } from "../../src/types.js";
-import { ValidationError } from "../../src/types.js";
 import { bootstrapOrg, principalFor } from "../helpers/harness.js";
 
 const LAW = "ml-connect-sync";
 
 type SideName = "acme" | "globex";
+type Author = "admin" | "member";
 type Fate = "ok" | "busy" | "request lost" | "answer lost";
 
-/** `under` and `which` pick from the messages that exist when the round starts. */
-type Op =
+/** `under` and `which` pick from the messages that exist when the operation starts. */
+type Write =
   | { readonly do: "post"; readonly on: SideName; readonly by: Author; readonly under: number | null }
   | { readonly do: "edit" | "redact"; readonly on: SideName; readonly which: number }
   /** Redacts a message that came from the peer. */
-  | { readonly do: "moderate"; readonly on: SideName; readonly which: number }
-  | {
-      readonly do: "flush";
-      readonly on: SideName;
-      /** Which of the side's two hosts sends. */
-      readonly host: 0 | 1;
-      readonly link: readonly Fate[];
-    };
+  | { readonly do: "moderate"; readonly on: SideName; readonly which: number };
 
-type Author = "admin" | "member";
+type Send = {
+  readonly do: "flush";
+  readonly on: SideName;
+  /** Which of the side's two hosts sends. */
+  readonly host: 0 | 1;
+};
 
-/** Rounds run one after the other, the operations of a round at once. */
-type History = { readonly rounds: readonly (readonly Op[])[] };
+/**
+ * A point of a flush: when a request arrives, after the peer handled it, or before that many more
+ * statements of the hosts.
+ */
+type Moment = "request" | "answer" | number;
+
+type Flush = Send & {
+  /** What happens to the flush's requests, in order. The rest arrive. */
+  readonly link: readonly Fate[];
+  readonly meanwhile: { readonly at: Moment; readonly op: Write | Send } | null;
+};
+
+type Op = Write | Flush;
+type History = { readonly ops: readonly Op[] };
 
 const onArb = constantFrom<SideName[]>("acme", "globex");
+const whichArb = nat(5);
 
-const opArb: Arbitrary<Op> = oneof(
+const writeArb: Arbitrary<Write> = oneof(
   {
     weight: 4,
     arbitrary: record({
@@ -82,27 +90,81 @@ const opArb: Arbitrary<Op> = oneof(
       under: option(nat(3)),
     }),
   },
-  { weight: 2, arbitrary: record({ do: constant("edit" as const), on: onArb, which: nat(5) }) },
-  { weight: 1, arbitrary: record({ do: constant("redact" as const), on: onArb, which: nat(5) }) },
-  { weight: 1, arbitrary: record({ do: constant("moderate" as const), on: onArb, which: nat(5) }) },
-  {
-    weight: 4,
-    arbitrary: record({
-      do: constant("flush" as const),
-      on: onArb,
-      host: constantFrom<(0 | 1)[]>(0, 1),
-      link: array(constantFrom<Fate[]>("ok", "ok", "busy", "request lost", "answer lost"), { maxLength: 3 }),
-    }),
-  },
+  { weight: 2, arbitrary: record({ do: constant("edit" as const), on: onArb, which: whichArb }) },
+  { weight: 1, arbitrary: record({ do: constant("redact" as const), on: onArb, which: whichArb }) },
+  { weight: 1, arbitrary: record({ do: constant("moderate" as const), on: onArb, which: whichArb }) },
 );
 
-const historyArb: Arbitrary<History> = record({
-  rounds: array(array(opArb, { minLength: 1, maxLength: 4 }), { minLength: 1, maxLength: 6 }),
+const send = {
+  do: constant("flush" as const),
+  on: onArb,
+  host: constantFrom<(0 | 1)[]>(0, 1),
+};
+
+const flushArb: Arbitrary<Flush> = record({
+  ...send,
+  link: array(constantFrom<Fate[]>("ok", "ok", "busy", "request lost", "answer lost"), { maxLength: 3 }),
+  meanwhile: option(
+    record({
+      at: oneof(constantFrom<Moment[]>("request", "answer"), nat(40)),
+      op: oneof({ weight: 3, arbitrary: writeArb }, { weight: 1, arbitrary: record(send) }),
+    }),
+  ),
 });
+
+const historyArb: Arbitrary<History> = record({
+  ops: array(oneof({ weight: 2, arbitrary: writeArb }, { weight: 1, arbitrary: flushArb }), {
+    minLength: 1,
+    maxLength: 14,
+  }),
+});
+
+const STATES = {
+  busy: "the peer is busy",
+  requestLost: "a request gets lost",
+  changedUnheard: "a message changes after its answer got lost",
+  changedDuringSend: "a message changes while it is being sent",
+  twoHosts: "the other host flushes during a delivery",
+  crossed: "the peer sends during a delivery",
+  bothReply: "both sides reply to one message",
+  parentGone: "a parent is redacted while its reply waits",
+  parentGoneUnheard: "a parent is redacted after the answer to its reply got lost",
+  parentGoneLater: "a reply is edited after its parent is redacted",
+  moderated: "an author edits what the peer's moderator redacted",
+} as const;
 
 // ---------------------------------------------------------------------------
 // Two instances and the link between them
 // ---------------------------------------------------------------------------
+
+type Message = {
+  readonly id: string;
+  readonly label: string;
+  readonly origin: SideName;
+  readonly author: Principal;
+  readonly parentId: string | null;
+  /** The peer accepted the post. */
+  hasArrived: boolean;
+  /** The sender got the peer's answer to the post. */
+  isHeard: boolean;
+  /** The peer's moderator redacted the copy. */
+  isModerated: boolean;
+};
+
+/** One history while it runs. */
+type Run = {
+  readonly connectionId: string;
+  readonly hosts: Readonly<Record<SideName, readonly [Connect, Connect]>>;
+  /** What happens to the next requests to a side. */
+  readonly fates: Readonly<Record<SideName, Fate[]>>;
+  /** By their id at their origin. */
+  readonly messages: Map<string, Message>;
+  readonly reach: (state: string) => void;
+  meanwhile: { at: Moment; readonly start: () => Promise<void> } | null;
+  /** Id of the message in the request that the peer is handling. */
+  inFlight: string | null;
+  errors: unknown[];
+};
 
 type Side = {
   readonly name: SideName;
@@ -110,81 +172,132 @@ type Side = {
   readonly service: MessageLayer;
   readonly principals: Readonly<Record<Author, Principal>>;
   readonly keys: ConnectKeyPair;
-  readonly server: Server;
   readonly url: string;
-  /** This side's part of the histories that run, by connection id. */
-  readonly shares: Map<string, Share>;
 };
 
-type Share = {
-  readonly hosts: readonly [Connect, Connect];
-  /** What happens to the next requests to this side. */
-  readonly fates: Fate[];
-  /** Ids of messages that this side handled while the sender never heard of it. */
-  readonly unheard: Set<string>;
+let run: Run | undefined;
+
+const peerOf = (side: SideName): SideName => (side === "acme" ? "globex" : "acme");
+
+/** Starts the operation that waits for this point. */
+const reachMoment = async (moment: "request" | "answer" | "statement"): Promise<void> => {
+  const waiting = run?.meanwhile;
+
+  if (run === undefined || waiting === null || waiting === undefined) {
+    return;
+  }
+
+  if (moment === "statement" && typeof waiting.at === "number" && waiting.at > 0) {
+    waiting.at -= 1;
+  } else if (waiting.at === moment || (moment === "statement" && waiting.at === 0)) {
+    run.meanwhile = null;
+    await waiting.start();
+  }
 };
 
-const decodeSent = Schema.decodeUnknownSync(
+const IdSchema = Schema.Struct({ id: Schema.String });
+
+const decodeDelivery = Schema.decodeUnknownSync(
   Schema.fromJsonString(
-    Schema.Struct({ message: Schema.optional(Schema.Struct({ id: Schema.String })) }),
+    Schema.Struct({
+      message: Schema.optional(IdSchema),
+      edit: Schema.optional(IdSchema),
+      redaction: Schema.optional(IdSchema),
+    }),
   ),
 );
 
-const listen = async (shares: Side["shares"]): Promise<{ server: Server; url: string }> => {
-  let requests = 0;
+const readBody = async (request: IncomingMessage): Promise<Buffer> => {
+  const chunks: Buffer[] = [];
 
+  for await (const chunk of request) {
+    chunks.push(Buffer.from(chunk));
+  }
+
+  return Buffer.concat(chunks);
+};
+
+/** Hands a request to the side's first host, unless the link has other plans. */
+const deliver = async (
+  to: SideName,
+  current: Run,
+  request: IncomingMessage,
+  response: ServerResponse,
+): Promise<void> => {
+  const body = await readBody(request);
+  const fate = current.fates[to].shift() ?? "ok";
+  const { message, edit, redaction } = decodeDelivery(body.toString("utf8"));
+
+  current.inFlight = (message ?? edit ?? redaction)?.id ?? null;
+  await reachMoment("request");
+
+  if (fate === "busy") {
+    current.reach(STATES.busy);
+    response.writeHead(503).end();
+
+    return;
+  }
+
+  if (fate === "request lost") {
+    current.reach(STATES.requestLost);
+    response.destroy();
+
+    return;
+  }
+
+  const headers = new Headers();
+
+  for (const [name, value] of Object.entries(request.headers)) {
+    headers.set(name, String(value));
+  }
+
+  const answer = await current.hosts[to][0].fetch(
+    new Request(`http://127.0.0.1${request.url ?? ""}`, { method: "POST", headers, body }),
+  );
+
+  const posted = answer.status === 200 ? current.messages.get(message?.id ?? "") : undefined;
+
+  if (posted !== undefined) {
+    posted.hasArrived = true;
+  }
+
+  await reachMoment("answer");
+
+  if (fate === "answer lost") {
+    response.destroy();
+
+    return;
+  }
+
+  if (posted !== undefined) {
+    posted.isHeard = true;
+  }
+
+  response.writeHead(answer.status).end(await answer.text());
+};
+
+const closers: (() => Promise<void>)[] = [];
+
+const listen = async (name: SideName): Promise<string> => {
   const server = createServer((request, response) => {
-    void (async () => {
-      const share = shares.get(String(request.headers["x-connect-id"]));
-      const fate = share?.fates.shift() ?? "ok";
-      const chunks: Buffer[] = [];
+    const current = run;
 
-      for await (const chunk of request) {
-        chunks.push(Buffer.from(chunk));
-      }
+    if (current === undefined) {
+      response.destroy();
 
-      if (share === undefined || fate === "request lost") {
+      return;
+    }
+
+    const outer = current.inFlight;
+
+    deliver(name, current, request, response)
+      .catch((error: unknown) => {
+        current.errors.push(error);
         response.destroy();
-
-        return;
-      }
-
-      if (fate === "busy") {
-        response.writeHead(503).end();
-
-        return;
-      }
-
-      const body = Buffer.concat(chunks);
-
-      const headers = new Headers();
-
-      for (const [name, value] of Object.entries(request.headers)) {
-        headers.set(name, String(value));
-      }
-
-      const answer = await share.hosts[(requests += 1) % 2 === 0 ? 0 : 1].fetch(
-        new Request(`http://127.0.0.1${request.url ?? ""}`, {
-          method: "POST",
-          headers,
-          body,
-        }),
-      );
-
-      if (fate === "answer lost") {
-        const { message } = decodeSent(body.toString("utf8"));
-
-        if (message !== undefined) {
-          share.unheard.add(message.id);
-        }
-
-        response.destroy();
-
-        return;
-      }
-
-      response.writeHead(answer.status).end(await answer.text());
-    })();
+      })
+      .finally(() => {
+        current.inFlight = outer;
+      });
   });
 
   const listening = Promise.withResolvers<undefined>();
@@ -193,6 +306,10 @@ const listen = async (shares: Side["shares"]): Promise<{ server: Server; url: st
     listening.resolve(undefined);
   });
   await listening.promise;
+  closers.push(async () => {
+    server.closeAllConnections();
+    server.close();
+  });
 
   const address = server.address();
 
@@ -200,18 +317,18 @@ const listen = async (shares: Side["shares"]): Promise<{ server: Server; url: st
     throw new Error("the server has no port");
   }
 
-  return { server, url: `http://127.0.0.1:${address.port}/connect` };
+  return `http://127.0.0.1:${address.port}/connect`;
 };
 
 const openSide = async (name: SideName): Promise<Side> => {
   const db = await createPgliteDatabase();
 
+  closers.push(async () => db.close?.());
   await migrateConnect(db);
 
   const service = new MessageLayer(db);
   const { orgId, admin } = await bootstrapOrg(service, name);
   const member = await principalFor(service, orgId, "member", "agent", ["message:append", "thread:create"]);
-  const shares: Side["shares"] = new Map();
 
   return {
     name,
@@ -219,21 +336,9 @@ const openSide = async (name: SideName): Promise<Side> => {
     service,
     principals: { admin: { ...admin, scopes: [...admin.scopes, "message:redact"] }, member },
     keys: generateConnectKeyPair(),
-    shares,
-    ...(await listen(shares)),
+    url: await listen(name),
   };
 };
-
-const STATES = {
-  busy: "the peer is busy",
-  requestLost: "a request gets lost",
-  changedUnheard: "a message changes after its answer got lost",
-  changedDuringSend: "a message changes while it is being sent",
-  twoHosts: "both hosts of a side send at once",
-  bothReply: "both sides reply to one message",
-  parentGone: "a parent is redacted while its reply waits",
-  moderated: "an author edits what the peer's moderator redacted",
-} as const;
 
 type World = Readonly<Record<SideName, Side>>;
 
@@ -246,14 +351,8 @@ const openWorld = async (): Promise<World> => ({
 });
 
 afterAll(async () => {
-  if (world === undefined) {
-    return;
-  }
-
-  for (const { db, server } of Object.values(await world)) {
-    server.closeAllConnections();
-    server.close();
-    await db.close?.();
+  for (const close of closers) {
+    await close();
   }
 });
 
@@ -261,90 +360,72 @@ afterAll(async () => {
 // Driver
 // ---------------------------------------------------------------------------
 
-/** A side's part of one history. */
-type Shared = Side & Share & { readonly id: string; readonly channelId: string };
-
-const openShare = async (side: Side, peer: Side, id: string): Promise<Shared> => {
-  const { admin, member } = side.principals;
-  const channelId = await side.service.createChannel(admin, `shared-${id}`, "private");
-
-  await side.service.addChannelMember(admin, channelId, member.actorId);
-
-  const openHost = async () =>
-    createConnect({
-      db: side.db,
-      service: side.service,
-      privateKey: side.keys.privateKey,
-      connections: [
-        { id, channelId, peer: { name: peer.name, url: peer.url, publicKey: peer.keys.publicKey } },
-      ],
-      logger: () => undefined,
-    });
-
-  const share: Share = { hosts: [await openHost(), await openHost()], fates: [], unheard: new Set() };
-
-  side.shares.set(id, share);
-
-  return { ...side, ...share, id, channelId };
-};
-
 const SeenSchema = Schema.Struct({
   /** Names the message on both sides. */
   label: Schema.String,
   origin: Schema.Literals(["acme", "globex"]),
   by: Schema.String,
   under: Schema.NullOr(Schema.String),
-  stream: Schema.String,
   /** Null once redacted. */
   text: Schema.NullOr(Schema.String),
 });
 
+const FactsSchema = Schema.Struct({
+  label: Schema.String,
+  hasArrived: Schema.Boolean,
+  isHeard: Schema.Boolean,
+  isModerated: Schema.Boolean,
+});
+
 type Seen = typeof SeenSchema.Type;
+type Facts = typeof FactsSchema.Type;
+type View = readonly (Seen & { readonly id: string })[];
 
 const MessageRowSchema = Schema.Struct({ id: Schema.String, idempotency_key: Schema.String });
+const decodeMessageRows = Schema.decodeUnknownSync(Schema.Array(MessageRowSchema));
 
-type Labels = Map<string, { readonly label: string; readonly origin: SideName }>;
-
-/** Everything in the side's copy of the channel, stream by stream and in order. */
-const look = async (side: Shared, labels: Labels): Promise<(Seen & { readonly id: string })[]> => {
+/** Everything in the side's channel, stream by stream and in order. */
+const look = async (side: Side, channelId: string, current: Run): Promise<View> => {
   const { admin } = side.principals;
-  const threads = await side.service.listThreads(admin, side.channelId);
+  const threads = await side.service.listThreads(admin, channelId);
 
   const streams: { id: string; type: StreamType; parent: string | null }[] = [
-    { id: side.channelId, type: "channel", parent: null },
+    { id: channelId, type: "channel", parent: null },
     ...threads.map((thread) => ({ id: thread.id, type: "thread" as const, parent: thread.parentMessageId })),
   ];
 
-  const names = new Map(
-    (await side.service.listActorSummaries(admin)).map((actor) => [actor.actorId, actor.displayName]),
-  );
+  const actors = await side.service.listActorSummaries(admin);
+  const names = new Map(actors.map((actor) => [actor.actorId, actor.displayName]));
 
-  const nameOf = async (id: string) => {
-    const own = labels.get(id);
+  const originalOf = async (id: string): Promise<Pick<Seen, "label" | "origin">> => {
+    const own = current.messages.get(id);
 
     if (own !== undefined) {
       return own;
     }
 
     const { rows } = await side.db.query("SELECT id,idempotency_key FROM messages WHERE id=?", [id]);
-    const [row] = Schema.decodeUnknownSync(Schema.Array(MessageRowSchema))(rows);
-    const remoteId = row?.idempotency_key.replace(`connect:${side.id}:`, "") ?? "";
+    const [row] = decodeMessageRows(rows);
+    const remoteId = row?.idempotency_key.replace(`connect:${current.connectionId}:`, "") ?? "";
 
-    return labels.get(remoteId) ?? { label: `unknown ${remoteId}`, origin: side.name };
+    return current.messages.get(remoteId) ?? { label: `unknown ${remoteId}`, origin: side.name };
   };
 
   const seen: (Seen & { readonly id: string })[] = [];
 
-  for (const [index, { id: streamId, type, parent }] of streams.entries()) {
+  for (const { id: streamId, type, parent } of streams) {
     const messages = await side.service.listMessages(admin, streamId, { streamType: type, limit: 500 });
+    const under = parent === null ? null : (await originalOf(parent)).label;
 
     for (const message of messages) {
+      const { label, origin } = await originalOf(message.id);
+
       seen.push({
         id: message.id,
-        ...(await nameOf(message.id)),
+        label,
+        origin,
         by: names.get(message.actorId) ?? "nobody",
-        under: parent === null ? null : (await nameOf(parent)).label,
-        stream: String(index),
+        under,
         text: message.redacted ? null : message.parts.map(({ payload }) => payload.text).join(),
       });
     }
@@ -353,227 +434,274 @@ const look = async (side: Shared, labels: Labels): Promise<(Seen & { readonly id
   return seen;
 };
 
-const peerOf = (side: SideName): SideName => (side === "acme" ? "globex" : "acme");
-
 const pick = <T>(from: readonly T[], index: number): T | undefined => from[index % from.length];
 
 const textPart = (text: string) => ({ type: "text" as const, payload: { text } });
 
-const drive = async (
-  { rounds }: History,
-  observe: (checkpoint: string, value: unknown) => void,
-): Promise<void> => {
-  world ??= openWorld();
-  const { acme, globex } = await world;
-  const id = `c${(connections += 1)}`;
-  const labels: Labels = new Map();
+const openHosts = async (
+  side: Side,
+  peer: Side,
+  id: string,
+): Promise<{ channelId: string; hosts: [Connect, Connect] }> => {
+  const { admin, member } = side.principals;
+  const channelId = await side.service.createChannel(admin, `shared-${id}`, "private");
 
-  const sides = { acme: await openShare(acme, globex, id), globex: await openShare(globex, acme, id) };
-  const authors = new Map<string, Principal>();
-  let posts = 0;
+  await side.service.addChannelMember(admin, channelId, member.actorId);
+
+  const openHost = async () =>
+    createConnect({
+      db: {
+        adapter: side.db.adapter,
+        query: async (...args) => {
+          await reachMoment("statement");
+
+          return side.db.query(...args);
+        },
+        tx: async (body) => side.db.tx(body),
+        acquireTxClient: async () => side.db.acquireTxClient(),
+      },
+      service: side.service,
+      privateKey: side.keys.privateKey,
+      connections: [
+        { id, channelId, peer: { name: peer.name, url: peer.url, publicKey: peer.keys.publicKey } },
+      ],
+      logger: () => undefined,
+    });
+
+  return { channelId, hosts: [await openHost(), await openHost()] };
+};
+
+/** Runs the operations and then flushes until everything that is owed must have arrived. */
+const runHistory = async (
+  sides: World,
+  channels: Readonly<Record<SideName, string>>,
+  current: Run,
+  ops: readonly Op[],
+): Promise<void> => {
   let edits = 0;
 
-  const post = async (
-    side: Shared,
-    by: Author,
-    parent: { readonly id: string } | undefined,
-  ): Promise<void> => {
-    const label = `m${(posts += 1)}`;
+  const post = async (side: Side, by: Author, parent: View[number] | undefined): Promise<void> => {
+    const channelId = channels[side.name];
+    const label = `m${current.messages.size + 1}`;
     const author = side.principals[by];
-    const threads = await side.service.listThreads(author, side.channelId);
+    const threads = await side.service.listThreads(author, channelId);
 
     const threadId =
       parent === undefined
         ? undefined
         : (threads.find((thread) => thread.parentMessageId === parent.id)?.id ??
-          (await side.service.createThread(author, side.channelId, parent.id, "private")));
+          (await side.service.createThread(author, channelId, parent.id, "private")));
 
     const { messageId } = await side.service.appendMessage(author, {
-      streamId: threadId ?? side.channelId,
+      streamId: threadId ?? channelId,
       streamType: threadId === undefined ? "channel" : "thread",
       parts: [textPart(label)],
-      idempotencyKey: `${id} ${label}`,
+      idempotencyKey: `${current.connectionId} ${label}`,
     });
 
     if (messageId === null) {
       throw new Error("the post was denied");
     }
 
-    labels.set(messageId, { label, origin: side.name });
-    authors.set(messageId, author);
+    current.messages.set(messageId, {
+      id: messageId,
+      label,
+      origin: side.name,
+      author,
+      parentId: parent?.id ?? null,
+      hasArrived: false,
+      isHeard: false,
+      isModerated: false,
+    });
   };
 
-  type View = Awaited<ReturnType<typeof look>>;
-
-  /** Reports what is special about a change to `target` at this moment. */
-  const reportChange = (
-    op: Op,
-    target: View[number],
-    { here, there, ops }: { readonly here: View; readonly there: View; readonly ops: readonly Op[] },
-  ): void => {
-    const copy = there.find(({ label }) => label === target.label);
-    const isThere = (label: string): boolean => there.some((message) => message.label === label);
-
-    if (sides[peerOf(op.on)].unheard.has(target.id)) {
-      observe("reach", STATES.changedUnheard);
+  const reportChange = (message: Message, isEdit: boolean, view: View): void => {
+    if (message.hasArrived && !message.isHeard) {
+      current.reach(STATES.changedUnheard);
     }
 
-    if (!isThere(target.label) && ops.some((other) => other.do === "flush" && other.on === op.on)) {
-      observe("reach", STATES.changedDuringSend);
+    if (message.id === current.inFlight) {
+      current.reach(STATES.changedDuringSend);
     }
 
-    if (op.do === "edit" && copy?.text === null) {
-      observe("reach", STATES.moderated);
+    if (isEdit && message.isModerated) {
+      current.reach(STATES.moderated);
     }
 
-    const hasWaitingReply = here.some(
-      ({ label, origin, under }) => under === target.label && origin === op.on && !isThere(label),
-    );
+    const parent = view.find(({ id }) => id === message.parentId);
 
-    if (op.do !== "edit" && hasWaitingReply) {
-      observe("reach", STATES.parentGone);
+    if (isEdit && message.isHeard && parent?.text === null) {
+      current.reach(STATES.parentGoneLater);
     }
   };
 
-  const run = async (op: Op, seen: Readonly<Record<SideName, View>>, ops: readonly Op[]) => {
+  /** Reports what the redaction of a message on `side` means for the side's own replies to it. */
+  const reportParentGone = (side: SideName, id: string): void => {
+    for (const reply of current.messages.values()) {
+      if (reply.origin === side && reply.parentId === id && !reply.isHeard) {
+        current.reach(reply.hasArrived ? STATES.parentGoneUnheard : STATES.parentGone);
+      }
+    }
+  };
+
+  const write = async (op: Write): Promise<void> => {
     const side = sides[op.on];
-    const here = seen[op.on];
-    const there = seen[peerOf(op.on)];
+    const view = await look(side, channels[op.on], current);
 
-    switch (op.do) {
-      case "post": {
-        const parents = here.filter(({ under }) => under === null);
+    if (op.do === "post") {
+      const parents = view.filter(({ under }) => under === null);
 
-        return post(side, op.by, op.under === null ? undefined : pick(parents, op.under));
-      }
-      case "edit":
-      case "redact": {
-        const target = pick(
-          here.filter(({ origin }) => origin === op.on),
-          op.which,
-        );
+      return post(side, op.by, op.under === null ? undefined : pick(parents, op.under));
+    }
 
-        const author = authors.get(target?.id ?? "");
+    const isOwn = op.do !== "moderate";
 
-        if (target === undefined || author === undefined || target.text === null) {
-          return undefined;
-        }
+    const target = pick(
+      view.filter(({ origin, text }) => (origin === op.on) === isOwn && text !== null),
+      op.which,
+    );
 
-        reportChange(op, target, { here, there, ops });
+    const message = [...current.messages.values()].find(({ label }) => label === target?.label);
 
-        return op.do === "redact"
-          ? side.service.redactMessage(author, target.id)
-          : side.service.editMessage(author, target.id, [textPart(`${target.label} v${(edits += 1)}`)]);
-      }
-      case "moderate": {
-        const target = pick(
-          here.filter(({ origin }) => origin !== op.on),
-          op.which,
-        );
+    if (target === undefined || message === undefined) {
+      return undefined;
+    }
 
-        if (target === undefined) {
-          return undefined;
-        }
+    reportChange(message, op.do === "edit", view);
 
-        reportChange(op, target, { here, there, ops });
+    if (op.do === "edit") {
+      edits += 1;
 
-        return side.service.redactMessage(side.principals.admin, target.id);
-      }
-      case "flush": {
-        const { fates } = sides[peerOf(op.on)];
+      return side.service.editMessage(message.author, target.id, [
+        textPart(`${message.label} v${edits}`),
+      ]);
+    }
 
-        fates.splice(0, fates.length, ...op.link);
-        await side.hosts[op.host].flush();
+    reportParentGone(op.on, target.id);
 
-        const used = op.link.slice(0, op.link.length - fates.length);
+    if (isOwn) {
+      return side.service.redactMessage(message.author, target.id);
+    }
 
-        const hosts = ops.flatMap((other) =>
-          other.do === "flush" && other.on === op.on ? [other.host] : [],
-        );
+    message.isModerated = true;
 
-        if (new Set(hosts).size === 2 && here.some(({ origin }) => origin === op.on)) {
-          observe("reach", STATES.twoHosts);
-        }
+    return side.service.redactMessage(side.principals.admin, target.id);
+  };
 
-        if (used.includes("busy")) {
-          observe("reach", STATES.busy);
-        }
+  const flush = async (op: Send): Promise<void> => {
+    await current.hosts[op.on][op.host].flush();
 
-        if (used.includes("request lost")) {
-          observe("reach", STATES.requestLost);
-        }
-
-        return undefined;
-      }
+    if (current.errors.length > 0) {
+      throw new AggregateError(current.errors, "a request failed");
     }
   };
 
-  for (const ops of rounds) {
-    const seen = {
-      acme: await look(sides.acme, labels),
-      globex: await look(sides.globex, labels),
-    };
+  const runInside = async (op: Write | Send, outer: Send): Promise<void> => {
+    if (op.do !== "flush") {
+      return write(op);
+    }
 
-    await Promise.all(
-      ops.map(async (op) => {
-        try {
-          await run(op, seen, ops);
-        } catch (error) {
-          // An edit can lose to a redaction of the same message in its round.
-          if (!(error instanceof ValidationError && error.message.includes("can't be edited"))) {
-            throw error;
-          }
-        }
-      }),
-    );
-  }
+    if (current.inFlight !== null && op.on !== outer.on) {
+      current.reach(STATES.crossed);
+    }
 
-  // The link works from here on.
-  for (const { fates } of Object.values(sides)) {
-    fates.splice(0);
+    if (current.inFlight !== null && op.on === outer.on && op.host !== outer.host) {
+      current.reach(STATES.twoHosts);
+    }
+
+    return flush(op);
+  };
+
+  for (const op of ops) {
+    if (op.do === "flush") {
+      const { meanwhile } = op;
+      const fates = current.fates[peerOf(op.on)];
+
+      fates.push(...op.link);
+      current.meanwhile =
+        meanwhile === null
+          ? null
+          : { at: meanwhile.at, start: async () => runInside(meanwhile.op, op) };
+      await flush(op);
+      current.meanwhile = null;
+      fates.splice(0);
+    } else {
+      await write(op);
+    }
   }
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    await sides.acme.hosts[0].flush();
-    await sides.globex.hosts[0].flush();
+    await flush({ do: "flush", on: "acme", host: 0 });
+    await flush({ do: "flush", on: "globex", host: 0 });
   }
+};
 
-  const statuses = [
-    ...(await sides.acme.hosts[0].status()),
-    ...(await sides.globex.hosts[0].status()),
-  ];
+const drive = async (
+  { ops }: History,
+  observe: (checkpoint: string, value: unknown) => void,
+): Promise<void> => {
+  world ??= openWorld();
 
-  observe(
-    "links",
-    statuses.map(({ pendingStreams, rejectedMessages }) => ({ pendingStreams, rejectedMessages })),
-  );
+  const sides = await world;
+  const connectionId = `c${(connections += 1)}`;
+  const acme = await openHosts(sides.acme, sides.globex, connectionId);
+  const globex = await openHosts(sides.globex, sides.acme, connectionId);
+  const channels = { acme: acme.channelId, globex: globex.channelId };
 
-  const views = { acme: await look(sides.acme, labels), globex: await look(sides.globex, labels) };
+  const current: Run = {
+    connectionId,
+    hosts: { acme: acme.hosts, globex: globex.hosts },
+    fates: { acme: [], globex: [] },
+    messages: new Map(),
+    reach: (state) => {
+      observe("reach", state);
+    },
+    meanwhile: null,
+    inFlight: null,
+    errors: [],
+  };
 
-  for (const side of Object.values(sides)) {
-    const redactedAtOrigin = views[peerOf(side.name)]
-      .filter(({ origin, text }) => origin !== side.name && text === null)
-      .map(({ label }) => label);
+  run = current;
 
-    // Two outcomes depend on who wins a race, and the law allows both: whether a redacted message
-    // left an empty copy, and where copies land between the side's own messages.
+  try {
+    await runHistory(sides, channels, current, ops);
+
+    for (const side of [sides.acme, sides.globex]) {
+      const view = await look(side, channels[side.name], current);
+      const [status] = await current.hosts[side.name][0].status();
+
+      observe(
+        side.name,
+        view.map(({ id: _, ...message }) => message),
+      );
+      observe(`${side.name} link`, {
+        pendingStreams: status?.pendingStreams,
+        rejectedMessages: status?.rejectedMessages,
+      });
+
+      const replies = view.filter(({ under }) => under !== null);
+
+      if (
+        replies.some(({ under, origin }) =>
+          replies.some((other) => other.under === under && other.origin !== origin),
+        )
+      ) {
+        observe("reach", STATES.bothReply);
+      }
+    }
+
     observe(
-      side.name,
-      views[side.name]
-        .filter(({ label, text }) => text !== null || !redactedAtOrigin.includes(label))
-        .toSorted((a, b) => a.origin.localeCompare(b.origin))
-        .map(({ id: _, ...message }) => message),
+      "deliveries",
+      [...current.messages.values()].map(({ label, hasArrived, isHeard, isModerated }) => ({
+        label,
+        hasArrived,
+        isHeard,
+        isModerated,
+      })),
     );
-
-    await Promise.all(side.hosts.map(async (host) => host.stop()));
-    side.shares.delete(id);
-  }
-
-  const replies = views.acme.filter(({ under }) => under !== null);
-
-  if (replies.some(({ under, origin }) =>
-    replies.some((other) => other.under === under && other.origin !== origin))) {
-    observe("reach", STATES.bothReply);
+  } finally {
+    run = undefined;
+    await Promise.all([...acme.hosts, ...globex.hosts].map(async (host) => host.stop()));
   }
 };
 
@@ -582,46 +710,69 @@ const drive = async (
 // ---------------------------------------------------------------------------
 
 const decodeSeen = Schema.decodeUnknownSync(Schema.Array(SeenSchema));
+const decodeFacts = Schema.decodeUnknownSync(Schema.Array(FactsSchema));
 
 const at = (trace: readonly Observation[], checkpoint: string): unknown =>
   trace.find((observation) => observation.checkpoint === checkpoint)?.value;
 
-const checkCopies = (origin: SideName, own: readonly Seen[], peer: readonly Seen[]): Verdict => {
-  const peerName = peerOf(origin);
-  const mine = own.filter((message) => message.origin === origin);
-  const copies = peer.filter((message) => message.origin === origin);
-  const unique = new Map(copies.map((copy) => [copy.label, copy]));
+/** What is wrong with the copies of one message, or null. */
+const judge = (
+  message: Seen,
+  copies: readonly Seen[],
+  { hasArrived, isHeard, isModerated }: Facts,
+  isParentGone: boolean,
+): string | null => {
+  const [copy] = copies;
 
-  if (unique.size !== copies.length) {
-    return violation(peerName, "the peer has two copies of a message", LAW, {
-      actual: copies,
-      expected: mine,
-    });
+  if (copy === undefined) {
+    const isOwed = hasArrived || (message.text !== null && !isParentGone);
+
+    return isOwed ? "the peer never got a message" : null;
   }
 
-  for (const message of mine) {
-    const copy = unique.get(message.label);
+  if (copies.length > 1) {
+    return "the peer has two copies of a message";
+  }
+
+  if (!hasArrived) {
+    return "the peer has a message that was never sent";
+  }
+
+  if (copy.under !== message.under || copy.by !== `${message.by} (${message.origin})`) {
+    return "the copy has another author or parent";
+  }
+
+  if (message.text === null || isModerated) {
+    return copy.text === null ? null : "the copy shows what was redacted";
+  }
+
+  if (copy.text === null) {
+    return "the copy was redacted by nobody";
+  }
+
+  const isOldAllowed = isParentGone && !isHeard && copy.text.startsWith(message.label);
+
+  return copy.text === message.text || isOldAllowed ? null : "the copy isn't the latest version";
+};
+
+const checkCopies = (
+  origin: SideName,
+  own: readonly Seen[],
+  peer: readonly Seen[],
+  facts: readonly Facts[],
+): Verdict => {
+  for (const message of own.filter((candidate) => candidate.origin === origin)) {
+    const copies = peer.filter(({ label }) => label === message.label);
+    const delivery = facts.find(({ label }) => label === message.label);
     const parent = own.find(({ label }) => label === message.under);
-    // A redacted copy of the parent isn't in the trace.
-    const isHeldBack = message.under !== null && (parent === undefined || parent.text === null);
 
-    const fail = (detail: string): Verdict =>
-      violation(peerName, detail, LAW, { actual: copy ?? null, expected: message });
+    const detail =
+      delivery === undefined
+        ? "nobody knows about a message"
+        : judge(message, copies, delivery, parent?.text === null);
 
-    if (copy === undefined) {
-      if (message.text !== null && !isHeldBack) {
-        return fail("the peer never got a message");
-      }
-
-      continue;
-    }
-
-    if (copy.under !== message.under || copy.by !== `${message.by} (${origin})`) {
-      return fail("the copy has another author or parent");
-    }
-
-    if (copy.text !== null && (message.text === null || (copy.text !== message.text && !isHeldBack))) {
-      return fail("the copy isn't the latest version");
+    if (detail !== null) {
+      return violation(peerOf(origin), detail, LAW, { actual: copies, expected: message });
     }
   }
 
@@ -629,20 +780,19 @@ const checkCopies = (origin: SideName, own: readonly Seen[], peer: readonly Seen
 };
 
 const checkOrder = (origin: SideName, own: readonly Seen[], peer: readonly Seen[]): Verdict => {
-  const streams = Map.groupBy(
-    own.filter((message) => message.origin === origin),
-    ({ stream }) => stream,
-  );
+  const labelsIn = (view: readonly Seen[], under: string | null): string[] =>
+    view
+      .filter((message) => message.origin === origin && message.under === under)
+      .map(({ label }) => label);
 
-  for (const messages of streams.values()) {
-    const labels = messages.map(({ label }) => label);
-    const copied = peer.map(({ label }) => label).filter((label) => labels.includes(label));
-    const owed = labels.filter((label) => copied.includes(label));
+  for (const under of new Set(own.map((message) => message.under))) {
+    const copied = labelsIn(peer, under);
+    const expected = labelsIn(own, under).filter((label) => copied.includes(label));
 
-    if (JSON.stringify(copied) !== JSON.stringify(owed)) {
+    if (JSON.stringify(copied) !== JSON.stringify(expected)) {
       return violation(peerOf(origin), "the copies are out of order", LAW, {
         actual: copied,
-        expected: owed,
+        expected,
       });
     }
   }
@@ -650,16 +800,21 @@ const checkOrder = (origin: SideName, own: readonly Seen[], peer: readonly Seen[
   return pass;
 };
 
+const checkLink = (trace: readonly Observation[], side: SideName): Verdict => {
+  const actual = at(trace, `${side} link`);
+  const expected = { pendingStreams: 0, rejectedMessages: 0 };
+
+  return JSON.stringify(actual) === JSON.stringify(expected)
+    ? pass
+    : violation(side, "the side still waits, or the peer refused a message", LAW, {
+        actual,
+        expected,
+      });
+};
+
 const check = (_: History, trace: readonly Observation[]): Verdict => {
   const seen = { acme: decodeSeen(at(trace, "acme")), globex: decodeSeen(at(trace, "globex")) };
-
-  const verdicts = [
-    checkCopies("acme", seen.acme, seen.globex),
-    checkCopies("globex", seen.globex, seen.acme),
-    checkOrder("acme", seen.acme, seen.globex),
-    checkOrder("globex", seen.globex, seen.acme),
-  ];
-
+  const facts = decodeFacts(at(trace, "deliveries"));
   const stranger = [...seen.acme, ...seen.globex].find(({ label }) => label.startsWith("unknown"));
 
   if (stranger !== undefined) {
@@ -669,77 +824,97 @@ const check = (_: History, trace: readonly Observation[]): Verdict => {
     });
   }
 
-  const idle = [
-    { pendingStreams: 0, rejectedMessages: 0 },
-    { pendingStreams: 0, rejectedMessages: 0 },
-  ];
-
-  if (JSON.stringify(at(trace, "links")) !== JSON.stringify(idle)) {
-    verdicts.push(
-      violation("links", "a side still waits, or refused a message", LAW, {
-        actual: at(trace, "links"),
-        expected: idle,
-      }),
-    );
-  }
-
-  return verdicts.find(({ kind }) => kind !== "pass") ?? pass;
+  return (
+    [
+      checkCopies("acme", seen.acme, seen.globex, facts),
+      checkCopies("globex", seen.globex, seen.acme, facts),
+      checkOrder("acme", seen.acme, seen.globex),
+      checkOrder("globex", seen.globex, seen.acme),
+      checkLink(trace, "acme"),
+      checkLink(trace, "globex"),
+    ].find(({ kind }) => kind !== "pass") ?? pass
+  );
 };
 
-const post = (on: SideName, under: number | null = null): Op => ({ do: "post", on, by: "member", under });
-const flush = (on: SideName, ...link: Fate[]): Op => ({ do: "flush", on, host: 0, link });
-const edit = (on: SideName, which = 0): Op => ({ do: "edit", on, which });
-const redact = (on: SideName, which = 0): Op => ({ do: "redact", on, which });
+const post = (on: SideName, under: number | null = null): Write => ({ do: "post", on, by: "member", under });
+const edit = (on: SideName, which = 0): Write => ({ do: "edit", on, which });
+const redact = (on: SideName, which = 0): Write => ({ do: "redact", on, which });
+const moderate = (on: SideName, which = 0): Write => ({ do: "moderate", on, which });
+const flushOf = (on: SideName, host: 0 | 1 = 0): Send => ({ do: "flush", on, host });
+
+const flush = (on: SideName, ...link: Fate[]): Flush => ({ ...flushOf(on), link, meanwhile: null });
+
+const during = (on: SideName, moment: Moment, op: Write | Send): Flush => ({
+  ...flushOf(on),
+  link: [],
+  meanwhile: { at: moment, op },
+});
 
 const constructed = [
   {
     enters: STATES.busy,
-    rounds: [[post("acme"), post("acme")], [flush("acme", "busy")], [flush("acme", "ok", "busy")]],
+    ops: [post("acme"), post("acme"), flush("acme", "busy"), flush("acme", "ok", "busy")],
   },
   {
     enters: STATES.requestLost,
-    rounds: [[post("acme"), post("globex")], [flush("acme", "request lost")], [post("acme")]],
+    ops: [post("acme"), post("globex"), flush("acme", "request lost"), post("acme")],
   },
   {
     enters: STATES.changedUnheard,
-    rounds: [
-      [post("acme"), post("globex")],
-      [flush("acme", "answer lost"), flush("globex", "answer lost")],
-      [edit("acme"), redact("globex")],
+    ops: [
+      post("acme"),
+      post("globex"),
+      flush("acme", "answer lost"),
+      flush("globex", "answer lost"),
+      edit("acme"),
+      redact("globex"),
     ],
   },
   {
     enters: STATES.changedDuringSend,
-    rounds: [
-      [post("acme"), post("globex")],
-      [flush("acme"), edit("acme"), flush("globex"), redact("globex")],
+    ops: [
+      post("acme"),
+      during("acme", "request", edit("acme")),
+      post("globex"),
+      during("globex", "answer", redact("globex")),
     ],
   },
   {
     enters: STATES.twoHosts,
-    rounds: [
-      [post("acme"), post("acme"), post("globex")],
-      [flush("acme", "ok", "answer lost"), { do: "flush", on: "acme", host: 1, link: [] }, edit("acme"), post("acme")],
-    ],
+    ops: [post("acme"), post("acme"), during("acme", "request", flushOf("acme", 1)), edit("acme")],
+  },
+  {
+    enters: STATES.crossed,
+    ops: [post("acme"), post("globex"), during("acme", "request", flushOf("globex"))],
   },
   {
     enters: STATES.bothReply,
-    rounds: [[post("acme")], [flush("acme")], [post("acme", 0), post("globex", 0)], [post("globex", 0)]],
+    ops: [post("acme"), flush("acme"), post("acme", 0), post("globex", 0), post("globex", 0)],
   },
   {
     enters: STATES.parentGone,
-    rounds: [[post("acme")], [flush("acme")], [post("acme", 0)], [redact("acme"), flush("acme")]],
+    ops: [post("acme"), flush("acme"), post("acme", 0), redact("acme")],
+  },
+  {
+    enters: STATES.parentGoneUnheard,
+    ops: [
+      post("acme"),
+      flush("acme"),
+      post("acme", 0),
+      flush("acme", "answer lost"),
+      redact("acme"),
+      edit("acme"),
+    ],
+  },
+  {
+    enters: STATES.parentGoneLater,
+    ops: [post("acme"), post("acme", 0), flush("acme"), redact("acme"), edit("acme")],
   },
   {
     enters: STATES.moderated,
-    rounds: [
-      [post("acme")],
-      [flush("acme")],
-      [{ do: "moderate", on: "globex", which: 0 }],
-      [edit("acme"), post("globex", 0)],
-    ],
+    ops: [post("acme"), flush("acme"), moderate("globex"), edit("acme"), post("globex", 0)],
   },
-] as const satisfies readonly { readonly enters: string; readonly rounds: History["rounds"] }[];
+] as const satisfies readonly { readonly enters: string; readonly ops: History["ops"] }[];
 
 const corrupt =
   (side: SideName, change: (seen: readonly Seen[]) => readonly Seen[]) =>
@@ -750,13 +925,15 @@ const corrupt =
         : observation,
     );
 
+const withText = (change: (message: Seen) => string | null) => (seen: readonly Seen[]) =>
+  seen.map((message) => (message.origin === "acme" ? { ...message, text: change(message) } : message));
+
 oracleProperty({
   id: LAW,
   law: {
     statement:
-      "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order, and no content that was redacted.",
-    authority:
-      "website/docs/plugins/streams-and-integrations.mdx (connect: delivered in order and retried until the peer accepts; edits and redactions change the peer's copy too)",
+      "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order. A copy whose delivery the sender heard of follows every later change, and it has no content exactly when its author or the peer's moderator redacted it.",
+    authority: "docs/spec/connect.md (What is shared; Delivery)",
     limits: "Text messages, two hosts per side on one database, and a link that works in the end.",
   },
   owns: [
@@ -772,10 +949,10 @@ oracleProperty({
     runs: 25,
     fixedSeeds: [7, 2026],
     states: Object.values(STATES),
-    constructed: constructed.map(({ enters, rounds }) => ({
+    constructed: constructed.map(({ enters, ops }) => ({
       name: enters,
       enters: [enters],
-      build: (): History => ({ rounds }),
+      build: (): History => ({ ops }),
     })),
     bases: 1,
   },
@@ -798,6 +975,23 @@ oracleProperty({
       corrupt: corrupt("globex", (seen) => seen.filter(({ origin }) => origin === "globex")),
     },
     {
+      name: "rejects a missing copy of a reply that arrived before its parent was redacted",
+      law: LAW,
+      difference: "never got a message",
+      history: { constructed: STATES.parentGoneLater },
+      corrupt: corrupt("globex", (seen) => seen.filter(({ under }) => under === null)),
+    },
+    {
+      name: "rejects a reply to a redacted message",
+      law: LAW,
+      difference: "never sent",
+      history: { constructed: STATES.parentGone },
+      corrupt: corrupt("globex", (seen) => [
+        ...seen,
+        { label: "m2", origin: "acme", by: "member (acme)", under: "m1", text: "m2" },
+      ]),
+    },
+    {
       name: "rejects a reply outside its thread",
       law: LAW,
       difference: "another author or parent",
@@ -811,16 +1005,31 @@ oracleProperty({
       law: LAW,
       difference: "isn't the latest version",
       history: { constructed: STATES.changedUnheard },
-      corrupt: corrupt("globex", (seen) =>
-        seen.map((message) => (message.origin === "acme" ? { ...message, text: message.label } : message)),
+      corrupt: corrupt("globex", withText(({ label }) => label)),
+    },
+    {
+      name: "rejects an old version of a reply that arrived before its parent was redacted",
+      law: LAW,
+      difference: "isn't the latest version",
+      history: { constructed: STATES.parentGoneLater },
+      corrupt: corrupt(
+        "globex",
+        withText(({ text, label }) => (text === null ? null : label)),
       ),
     },
     {
-      name: "rejects content that was redacted",
+      name: "rejects content that a moderator redacted",
       law: LAW,
-      difference: "isn't the latest version",
+      difference: "shows what was redacted",
+      history: { constructed: STATES.moderated },
+      corrupt: corrupt("globex", withText(({ label }) => label)),
+    },
+    {
+      name: "rejects a redaction that nobody made",
+      law: LAW,
+      difference: "redacted by nobody",
       history: { constructed: STATES.busy },
-      corrupt: corrupt("acme", (seen) => seen.map((message) => ({ ...message, text: null }))),
+      corrupt: corrupt("globex", withText(() => null)),
     },
     {
       name: "rejects copies out of order",
