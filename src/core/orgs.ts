@@ -165,11 +165,11 @@ const deleteOrgOp = (deps: OrgDeps) =>
       });
     }
 
-    const deletedAt = yield* deps.clockId.nowIso;
-
     const deletedCounts = yield* deps.db.orgTx(orgId, (tx) =>
       deleteOrgRowsInTx(tx, orgId),
     );
+
+    const deletedAt = yield* deps.clockId.nowIso;
 
     // Delete blobs only after the SQL transaction commits so a rolled-back
     // org deletion never leaves live artifact rows pointing at missing blobs.
@@ -228,10 +228,11 @@ const createActorOp = (deps: OrgDeps) =>
 
     const actorId = yield* deps.clockId.nextId;
     const membershipId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         yield* tx.query(
           "INSERT INTO actors(id,org_id,type,display_name,created_at) VALUES (?,?,?,?,?)",
           [actorId, orgId, decodedType, displayName, now],

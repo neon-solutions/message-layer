@@ -96,10 +96,11 @@ const redactMessageOp = (deps: MessageDeps) =>
     yield* deps.privacy.assertOrgActor(principal);
 
     const resolvedReason = reason ?? "";
-    const redactedAt = yield* deps.clockId.nowIso;
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const redactedAt = yield* deps.clockId.nowIso;
+
         const row = yield* tx.queryRowOne(
           "SELECT id,stream_id,stream_type,actor_id,redacted FROM messages WHERE id=? AND org_id=?",
           [messageId, principal.orgId],

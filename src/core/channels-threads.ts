@@ -84,10 +84,11 @@ export const createThreadOp = (deps: ChannelDeps) =>
 
     const validatedVis = yield* decodeVisibility(visibility ?? "private");
     const threadId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         const channel = yield* deps.privacy.assertStreamReadable(
           principal,
           channelId,

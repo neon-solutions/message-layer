@@ -44,10 +44,11 @@ const registerClientOp = (deps: ClientDeps) =>
     }
 
     const clientId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         yield* tx.query(
           "INSERT INTO clients(id,org_id,actor_id,endpoint,metadata_json,created_at) VALUES (?,?,?,?,?,?)",
           [clientId, principal.orgId, principal.actorId, endpoint, stableJson(metadata ?? {}), now],
@@ -88,10 +89,10 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
 
     const streamType = yield* decodeStreamType(input.sourceStreamType);
 
-    const promotedAt = yield* deps.clockId.nowIso;
-
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const promotedAt = yield* deps.clockId.nowIso;
+
         yield* deps.privacy.assertStreamReadable(principal, input.sourceStreamId, streamType, tx);
 
         const canPromote = yield* deps.grants.hasGrant(

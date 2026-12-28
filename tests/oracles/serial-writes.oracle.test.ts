@@ -50,6 +50,7 @@ import {
   checkSerial,
   constructedHistories,
   declaredStates,
+  decodeSettled,
   driveSerialWrites,
   historyArb,
   initialState,
@@ -57,6 +58,7 @@ import {
   reachedStates,
   settledAt,
 } from "./serial-writes.js";
+import type { StreamView } from "./serial-writes.js";
 
 let database: Promise<SqlDatabase> | undefined;
 
@@ -80,16 +82,17 @@ const corrupt =
     );
 
 const inStream =
-  (position: number, change: Record<string, unknown>) =>
-  (settled: unknown): unknown =>
-    Predicate.isObject(settled) && "streams" in settled && Array.isArray(settled.streams)
-      ? {
-          ...settled,
-          streams: settled.streams.map((stream, index) =>
-            index === position ? { ...stream, ...change } : stream,
-          ),
-        }
-      : settled;
+  (position: number, change: (stream: StreamView) => Partial<StreamView>) =>
+  (value: unknown): unknown => {
+    const settled = decodeSettled(value);
+
+    return {
+      ...settled,
+      streams: settled.streams.map((stream, index) =>
+        index === position ? { ...stream, ...change(stream) } : stream,
+      ),
+    };
+  };
 
 oracleProperty({
   id: "ml-serial-writes",
@@ -163,7 +166,7 @@ oracleProperty({
       name: "rejects an open request for a deleted channel",
       law: "ml-serial-writes",
       history: { constructed: "refused appends ask for approval while their channel is deleted" },
-      corrupt: corrupt(settledAt(1), inStream(1, { appendRequests: 1 })),
+      corrupt: corrupt(settledAt(1), inStream(1, () => ({ appendRequests: 1 }))),
     },
     {
       name: "rejects a forked audit chain",
@@ -177,13 +180,13 @@ oracleProperty({
       name: "rejects a row left in a deleted channel",
       law: "ml-serial-writes",
       history: { constructed: "every write to a channel overlaps its deletion" },
-      corrupt: corrupt(settledAt(0), inStream(0, { threads: 1 })),
+      corrupt: corrupt(settledAt(0), inStream(0, () => ({ threads: 1 }))),
     },
     {
       name: "rejects a second redaction event for one message",
       law: "ml-serial-writes",
       history: { constructed: "each one-time write runs twice at once" },
-      corrupt: corrupt(settledAt(1), inStream(0, { auditedRedactions: 2 })),
+      corrupt: corrupt(settledAt(1), inStream(0, () => ({ auditedRedactions: 2 }))),
     },
     {
       name: "rejects an event published twice and audited once",
@@ -201,7 +204,9 @@ oracleProperty({
       history: { constructed: "a retry overlaps the append that spends the last use" },
       corrupt: corrupt(
         settledAt(1),
-        inStream(0, { messages: ["1 bot/seed seed: seed", "2 bot/k0 unreported: r1.0"] }),
+        inStream(0, ({ messages }) => ({
+          messages: messages.map((line) => line.replace("bot/k0 r1.0:", "bot/k0 unreported:")),
+        })),
       ),
     },
   ],

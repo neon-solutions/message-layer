@@ -83,10 +83,11 @@ const createChannelOp = (deps: ChannelDeps) =>
 
     const channelId = yield* deps.clockId.nextId;
     const membershipId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         const consume = yield* deps.grants.consumeGrantInTx(tx, {
           principal,
           capability: "channel:create",
@@ -182,10 +183,11 @@ const addChannelMemberOp = (deps: ChannelDeps) =>
 
     const memberRole = role ?? "member";
     const membershipId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         yield* assertChannelAdmin(deps, tx, { principal, channelId });
 
         const actor = yield* tx.queryRowOne(

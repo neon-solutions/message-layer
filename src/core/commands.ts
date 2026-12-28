@@ -105,7 +105,6 @@ const registerCommandOp = (deps: CommandDeps) =>
     const argsSchema = input.argsSchema ?? {};
     const commandId = yield* deps.clockId.nextId;
     const requestId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const context: PermissionRequestContext = {
       kind: "command.register",
@@ -118,6 +117,8 @@ const registerCommandOp = (deps: CommandDeps) =>
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         if (channelId !== null) {
           yield* deps.privacy.assertStreamReadable(principal, channelId, "channel", tx);
         }

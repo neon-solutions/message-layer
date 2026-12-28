@@ -38,7 +38,8 @@ an artifact, redact someone else's message) consumes **exactly one use** of
 a matching grant inside the same SQL transaction as the action's own write.
 Writes to one org commit one at a time, so two concurrent consumers of a
 `maxUses: 1` grant can never both succeed: the second sees a spent grant and
-the action rolls back with `PERMISSION_DENIED`. Every write checks what it
+the action rolls back with `PERMISSION_DENIED`, or opens a permission request
+when it is an append with `autoRequestOnDeny`. Every write checks what it
 relies on (grants, membership, the stream itself) in that same transaction, so
 a revocation that commits first always applies.
 

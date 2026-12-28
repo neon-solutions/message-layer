@@ -73,12 +73,13 @@ const persistArtifactInTx = (
     readonly computedSha: string;
     readonly artifactId: string;
     readonly storageKey: string;
-    readonly createdAt: string;
     readonly size: number;
   },
 ) =>
   deps.db.orgTx(params.principal.orgId, (tx) =>
     Effect.gen(function* () {
+      const createdAt = yield* deps.clockId.nowIso;
+
       yield* deps.privacy.assertStreamReadable(
         params.principal,
         params.input.streamId,
@@ -128,7 +129,7 @@ const persistArtifactInTx = (
           params.size,
           params.computedSha,
           params.principal.actorId,
-          params.createdAt,
+          createdAt,
         ],
       );
 
@@ -149,7 +150,7 @@ const persistArtifactInTx = (
         },
       });
 
-      return [...consume.events, registered];
+      return { createdAt, events: [...consume.events, registered] };
     }),
   );
 
@@ -163,7 +164,6 @@ const registerArtifactOp = (deps: ArtifactDeps) =>
 
     const artifactId = yield* deps.clockId.nextId;
     const storageKey = deriveStorageKey(principal.orgId, artifactId);
-    const createdAt = yield* deps.clockId.nowIso;
     const size = input.content.byteLength;
 
     yield* deps.storage.put({
@@ -172,14 +172,13 @@ const registerArtifactOp = (deps: ArtifactDeps) =>
       contentType: input.contentType,
     });
 
-    const events = yield* persistArtifactInTx(deps, {
+    const { createdAt, events } = yield* persistArtifactInTx(deps, {
       principal,
       input,
       streamType: validated.streamType,
       computedSha: validated.computedSha,
       artifactId,
       storageKey,
-      createdAt,
       size,
     }).pipe(
       Effect.onError(() =>
@@ -288,10 +287,11 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
     yield* deps.privacy.assertOrgActor(principal);
 
     const resolvedReason = reason ?? "";
-    const deletedAt = yield* deps.clockId.nowIso;
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const deletedAt = yield* deps.clockId.nowIso;
+
         const row = yield* loadArtifactRow(tx, principal.orgId, artifactId);
 
         if (row.deleted) {

@@ -11,7 +11,8 @@ import {
   PermissionError,
   ValidationError,
 } from "../../src/service.js";
-import type { DomainEvent, Principal } from "../../src/types.js";
+import { stableJson } from "../../src/core/utils.js";
+import type { AuditRow, DomainEvent, Principal } from "../../src/types.js";
 
 /** `0` is the channel whose seed message the bot wrote; `1` is the one whose seed the admin wrote. */
 export type StreamIndex = 0 | 1;
@@ -483,14 +484,15 @@ const SettledViewSchema = Schema.Struct({
   grants: Schema.Array(Schema.String),
   pendingOrgCommands: Schema.Finite,
   orgCommandRequests: Schema.Finite,
-  /** Event types published more or less often than audited: `<type> <published>/<audited>`. */
+  /** Events published more or less often than audited: `<type> <published>/<audited>`. */
   unevenlyPublished: Schema.Array(Schema.String),
   auditChainValid: Schema.Boolean,
 });
 
 export type SettledView = typeof SettledViewSchema.Type;
+export type StreamView = typeof StreamViewSchema.Type;
 
-const streamView = (stream: ModelStream): typeof StreamViewSchema.Type => ({
+const streamView = (stream: ModelStream): StreamView => ({
   exists: stream.alive,
   messages: stream.messages.map(
     ({ author, key, label }, index) =>
@@ -531,7 +533,7 @@ const settledView = (state: ModelState): SettledView => ({
 });
 
 const decodeOutcomes = Schema.decodeUnknownSync(Schema.Array(Schema.String));
-const decodeSettled = Schema.decodeUnknownSync(SettledViewSchema);
+export const decodeSettled = Schema.decodeUnknownSync(SettledViewSchema);
 
 export const outcomesAt = (round: number): string => `round ${round} outcomes`;
 export const settledAt = (round: number): string => `round ${round} settled`;
@@ -938,18 +940,21 @@ const PayloadSchema = Schema.fromJsonString(Schema.Struct({ text: Schema.String 
 const decodePayload = Schema.decodeUnknownSync(PayloadSchema);
 const textOf = (parts: unknown): string => decodePayload(parts).text;
 
-const unevenTypes = (
-  published: readonly { readonly type: string }[],
-  audit: readonly { readonly eventType: string }[],
-): string[] =>
-  [...new Set([...published.map(({ type }) => type), ...audit.map((row) => row.eventType)])]
-    .map((type) => ({
-      type,
-      sent: published.filter((event) => event.type === type).length,
-      kept: audit.filter((row) => row.eventType === type).length,
+const unevenEvents = (published: readonly DomainEvent[], audit: readonly AuditRow[]): string[] => {
+  const sent = published.map(({ type, payload }) => `${type} ${stableJson(payload)}`);
+  const kept = audit.map(({ eventType, payload }) => `${eventType} ${stableJson(payload)}`);
+
+  return [...new Set([...sent, ...kept])]
+    .map((event) => ({
+      type: event.split(" ", 1).join(),
+      sent: sent.filter((other) => other === event).length,
+      kept: kept.filter((other) => other === event).length,
     }))
-    .flatMap(({ type, sent, kept }) => (sent === kept ? [] : [`${type} ${sent}/${kept}`]))
+    .flatMap((event) =>
+      event.sent === event.kept ? [] : [`${event.type} ${event.sent}/${event.kept}`],
+    )
     .toSorted();
+};
 
 const readSettled = async (world: World): Promise<SettledView> => {
   const { db } = world.service;
@@ -1042,7 +1047,7 @@ const readSettled = async (world: World): Promise<SettledView> => {
       [world.admin.orgId],
     ),
     orgCommandRequests: await openRequests(world.admin.orgId, "command:register"),
-    unevenlyPublished: unevenTypes(world.published, audit),
+    unevenlyPublished: unevenEvents(world.published, audit),
     auditChainValid: (await world.service.verifyAuditChain(world.admin.orgId)).valid,
   };
 };

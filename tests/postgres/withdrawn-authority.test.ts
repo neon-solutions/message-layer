@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createPostgresDatabase } from "../../src/db.js";
 import type { SqlDatabase } from "../../src/db.js";
@@ -145,38 +146,57 @@ const settledResult = async (call: Promise<unknown>): Promise<unknown> => {
   }
 };
 
-/** Runs `first`, then `second`, with `second` already past every check it makes before it queues. */
-const inQueue = async (
+/** A time that no timestamp taken before this call shares. */
+const nextMillisecond = async (): Promise<string> => {
+  await setTimeout(2);
+
+  return new Date().toISOString();
+};
+
+/** Runs `calls` while a third connection holds the org, which it releases once all of them wait. */
+const whileHeld = async (
   orgId: string,
-  first: () => Promise<unknown>,
-  second: () => Promise<unknown>,
-): Promise<unknown> => {
+  calls: readonly (() => Promise<unknown>)[],
+): Promise<{ readonly results: readonly unknown[]; readonly releasedAt: string }> => {
   const holder = await db.acquireTxClient();
-  const calls: Promise<unknown>[] = [];
+  const pending: Promise<unknown>[] = [];
+  let releasedAt = "";
 
   try {
     await holder.client.query("BEGIN");
     await holder.client.query("SELECT 1 FROM organizations WHERE id=? FOR NO KEY UPDATE", [orgId]);
 
-    for (const call of [first, second]) {
+    for (const call of calls) {
       let settled = false;
 
-      calls.push(
+      pending.push(
         settledResult(call()).finally(() => {
           settled = true;
         }),
       );
 
       await expect
-        .poll(async () => settled || (await waitingForLock()) === calls.length, { interval: 5 })
+        .poll(async () => settled || (await waitingForLock()) === pending.length, { interval: 5 })
         .toBe(true);
     }
+
+    releasedAt = await nextMillisecond();
   } finally {
     await holder.client.query("ROLLBACK");
     await holder.release();
   }
 
-  const [withdrawn, result] = await Promise.all(calls);
+  return { results: await Promise.all(pending), releasedAt };
+};
+
+/** Runs `first`, then `second`, with `second` already past every check it makes before it queues. */
+const inQueue = async (
+  orgId: string,
+  first: () => Promise<unknown>,
+  second: () => Promise<unknown>,
+): Promise<unknown> => {
+  const { results } = await whileHeld(orgId, [first, second]);
+  const [withdrawn, result] = results;
 
   expect(withdrawn).not.toBeInstanceOf(Error);
 
@@ -322,6 +342,68 @@ describe("a write queued behind the withdrawal of what it relied on", () => {
     expect(deleted).toBeUndefined();
     expect(await service.listOpenPermissionRequests(world.admin)).toEqual([]);
   });
+});
+
+/** Every `*_at` value of the org's rows that lies in the given span. */
+const stampsBetween = async (orgId: string, from: string, to: string): Promise<string[]> => {
+  const { rows: columns } = await db.query(
+    `SELECT s.table_name, s.column_name FROM information_schema.columns s
+       JOIN information_schema.columns o ON o.table_name=s.table_name AND o.column_name='org_id'
+      WHERE s.table_schema='public' AND o.table_schema='public' AND s.column_name LIKE '%\\_at'`,
+  );
+
+  const found = await Promise.all(
+    columns.map(async ({ table_name: table, column_name: column }) => {
+      const { rows } = await db.query(
+        `SELECT 1 FROM ${String(table)} WHERE org_id=? AND ${String(column)}>=? AND ${String(column)}<?`,
+        [orgId, from, to],
+      );
+
+      return rows.length > 0 ? [`${String(table)}.${String(column)}`] : [];
+    }),
+  );
+
+  return found.flat();
+};
+
+test("a write that waited for its org is dated after the wait", async () => {
+  const { admin, deputy, member, channel, message, artifact, grant, request } = await createWorld();
+
+  const writes: Record<string, () => Promise<unknown>> = {
+    createActor: async () => service.createActor(admin.orgId, "agent", "late"),
+    createChannel: async () => service.createChannel(admin, "late"),
+    addChannelMember: async () => service.addChannelMember(admin, channel, admin.actorId),
+    createThread: async () =>
+      service.createThread({ ...admin, scopes: ["thread:create"] }, channel, message),
+    append: async () => append(admin, channel, "late", text),
+    updateCursor: async () => service.updateCursor(admin, channel, 1, 1),
+    registerClient: async () => service.registerClient(admin, "https://client.example"),
+    registerCommand: async () => service.registerCommand(member, { name: "late" }),
+    createPermissionRequest: async () =>
+      service.createPermissionRequest(member, "thread:create", "channel", channel),
+    resolvePermissionRequest: async () => service.resolvePermissionRequest(admin, request, true),
+    createGrant: async () =>
+      service.createGrant(admin, member.actorId, "org", null, "memory:promote"),
+    revokeGrant: async () => service.revokeGrant(admin, grant),
+    revokeAllGrantsForActor: async () => service.revokeAllGrantsForActor(admin, deputy.actorId),
+    deleteArtifact: async () => service.deleteArtifact(admin, artifact),
+    redactMessage: async () => service.redactMessage(admin, message),
+  };
+
+  const early: string[] = [];
+
+  for (const [name, write] of Object.entries(writes)) {
+    const startedAt = await nextMillisecond();
+    const { results, releasedAt } = await whileHeld(admin.orgId, [write]);
+
+    expect(results[0]).not.toBeInstanceOf(Error);
+
+    const stamps = await stampsBetween(admin.orgId, startedAt, releasedAt);
+
+    early.push(...stamps.map((stamp) => `${name}: ${stamp}`));
+  }
+
+  expect(early).toEqual([]);
 });
 
 test("the audit chain stays valid when the server defaults to a snapshot per transaction", async () => {

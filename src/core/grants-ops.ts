@@ -337,10 +337,10 @@ export const revokeGrantOp = (deps: GrantDeps) => {
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const now = yield* deps.clockId.nowIso;
-
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         yield* requireGrantCreate(principal, tx);
 
         const revoked = yield* tx.queryRowOne(
@@ -380,10 +380,10 @@ export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const now = yield* deps.clockId.nowIso;
-
     const { ids, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         yield* requireGrantCreate(principal, tx);
         yield* assertActorInPrincipalOrg(tx, principal, actorId);
 

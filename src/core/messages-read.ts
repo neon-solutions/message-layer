@@ -173,10 +173,11 @@ export const updateCursorOp = (deps: MessageDeps) =>
     }
 
     const cursorId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
         const streamType = yield* deps.privacy.inferStreamType(streamId, tx);
 
         yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
