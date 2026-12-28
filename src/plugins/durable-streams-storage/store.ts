@@ -1,4 +1,5 @@
-import { Option, Schema } from "effect";
+import { randomUUID } from "node:crypto";
+import { Schema } from "effect";
 import type { DbClient } from "../../db.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import type { StorageAdapter } from "../../storage.js";
@@ -6,7 +7,7 @@ import { PermissionError, StreamTypeSchema, ValidationError } from "../../types.
 import type { AppendMessageSuccess, Principal, StreamType } from "../../types.js";
 import { StreamStatusSchema, appendMessageFrom, safeJsonObject } from "../durable-streams/shared.js";
 import { hasOrgGrant } from "../org-capability.js";
-import { decodeFirstSqlRow } from "../sql-decode.js";
+import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 
 const NullableString = Schema.NullOr(Schema.String);
 
@@ -31,6 +32,14 @@ export const DSS_SCHEMA_SQL: readonly string[] = [
   )`,
   "CREATE INDEX IF NOT EXISTS idx_dss_streams_org_actor ON dss_streams(org_id, actor_id, created_at)",
   "CREATE INDEX IF NOT EXISTS idx_dss_streams_org_target ON dss_streams(org_id, target_stream_id)",
+  "ALTER TABLE dss_streams ADD COLUMN IF NOT EXISTS manifest_key TEXT",
+  `CREATE TABLE IF NOT EXISTS dss_chunks (
+    stream_id     TEXT NOT NULL,
+    chunk_offset  INTEGER NOT NULL,
+    object_key    TEXT NOT NULL,
+    PRIMARY KEY (stream_id, chunk_offset),
+    FOREIGN KEY (stream_id) REFERENCES dss_streams(id) ON DELETE CASCADE
+  )`,
 ];
 
 export const DssStreamRowSchema = Schema.Struct({
@@ -48,20 +57,26 @@ export const DssStreamRowSchema = Schema.Struct({
   created_at: Schema.String,
   updated_at: Schema.String,
   closed_at: NullableString,
+  manifest_key: NullableString,
 });
 
 export type DssStreamRow = typeof DssStreamRowSchema.Type;
 
-export const dssChunkKey = (orgId: string, streamId: string, offset: number): string =>
-  // Zero-pad to 10 digits so lexicographic object listings match numeric offset order.
-  `${orgId}/dss/${streamId}/chunk-${String(offset).padStart(10, "0")}`;
+/**
+ * A request that loses its database connection during an upload also loses the stream's lock, and
+ * its upload can finish after those of later requests. So each upload gets a name of its own, and
+ * the database says which objects are part of the stream.
+ */
+const newObjectKey = ({ id, org_id }: DssStreamRow, name: string): string =>
+  `${org_id}/dss/${id}/${name}-${randomUUID()}`;
 
-export const dssManifestKey = (orgId: string, streamId: string): string =>
-  `${orgId}/dss/${streamId}/manifest.json`;
+const newChunkKey = (row: DssStreamRow, offset: number): string =>
+  // Zero-pad to 10 digits so lexicographic object listings match numeric offset order.
+  newObjectKey(row, `chunk-${String(offset).padStart(10, "0")}`);
 
 const SELECT_STREAM_SQL = `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,
           content_type,chunk_count,byte_count,status,committed_message_id,
-          metadata_json,created_at,updated_at,closed_at
+          metadata_json,created_at,updated_at,closed_at,manifest_key
      FROM dss_streams
     WHERE id=?`;
 
@@ -132,25 +147,42 @@ export const assertDssWriteAccess = async (
   throw new PermissionError("missing durable_stream:write for the org");
 };
 
+const ChunkRowSchema = Schema.Struct({ chunk_offset: Schema.Finite, object_key: Schema.String });
+
+type ChunkRange = {
+  readonly streamId: string;
+  readonly startOffset: number;
+  readonly endOffset: number;
+};
+
+const loadChunkRows = async (
+  db: DbClient,
+  { streamId, startOffset, endOffset }: ChunkRange,
+): Promise<(typeof ChunkRowSchema.Type)[]> => {
+  const { rows } = await db.query(
+    `SELECT chunk_offset,object_key FROM dss_chunks
+      WHERE stream_id=? AND chunk_offset BETWEEN ? AND ? ORDER BY chunk_offset`,
+    [streamId, startOffset, endOffset],
+  );
+
+  return decodeSqlRows(ChunkRowSchema, rows, "dss_chunks");
+};
+
 export const readDssChunkRange = async (
+  db: DbClient,
   storage: StorageAdapter,
-  input: {
-    readonly orgId: string;
-    readonly streamId: string;
-    readonly startOffset: number;
-    readonly endOffset: number;
-  },
+  range: ChunkRange,
 ): Promise<{ readonly offset: number; readonly text: string }[]> => {
-  if (input.endOffset < input.startOffset) {
+  if (range.endOffset < range.startOffset) {
     return [];
   }
 
   const out: { readonly offset: number; readonly text: string }[] = [];
 
   // oxlint-disable-next-line anti-slop-martinfowler/loops -- sequential storage reads bound S3/adapter fan-out
-  for (let offset = input.startOffset; offset <= input.endOffset; offset += 1) {
+  for (const { chunk_offset: offset, object_key: key } of await loadChunkRows(db, range)) {
     // oxlint-disable-next-line no-await-in-loop -- bound storage adapter request concurrency for large chunk ranges
-    const obj = await storage.get(dssChunkKey(input.orgId, input.streamId, offset));
+    const obj = await storage.get(key);
 
     if (obj !== null) {
       out.push({ offset, text: obj.content.toString("utf8") });
@@ -164,7 +196,6 @@ export const appendDssChunksTx = async (
   ctx: PluginRuntimeContext,
   input: {
     readonly streamId: string;
-    readonly orgId: string;
     readonly chunks: readonly { readonly text: string }[];
     readonly now: string;
   },
@@ -181,16 +212,24 @@ export const appendDssChunksTx = async (
 
     const baseOffset = locked.chunk_count;
 
-    // Write chunks sequentially while holding the row lock to bound storage fan-out and ensure
-    // readers never observe an updated chunk_count before objects exist in storage.
-    for (const [index, bytes] of encodedChunks.entries()) {
+    const uploads = encodedChunks.map((bytes, index) => ({
+      key: newChunkKey(locked, baseOffset + index + 1),
+      bytes,
+    }));
+
+    // Write chunks sequentially while holding the row lock to bound storage fan-out and keep the
+    // chunks of overlapping appends in the order of their requests.
+    for (const { key, bytes } of uploads) {
       // oxlint-disable-next-line no-await-in-loop -- bound storage request concurrency per append batch
-      await ctx.service.storage.put(
-        dssChunkKey(input.orgId, input.streamId, baseOffset + index + 1),
-        bytes,
-        { contentType: locked.content_type },
-      );
+      await ctx.service.storage.put(key, bytes, { contentType: locked.content_type });
     }
+
+    await tx.query(
+      `INSERT INTO dss_chunks(stream_id,chunk_offset,object_key)
+       SELECT ?, CAST(? AS INTEGER) + position, key
+         FROM jsonb_array_elements_text(CAST(? AS JSONB)) WITH ORDINALITY AS keys(key, position)`,
+      [locked.id, baseOffset, JSON.stringify(uploads.map(({ key }) => key))],
+    );
 
     const nextOffset = baseOffset + encodedChunks.length;
     const totalBytes = locked.byte_count + addedBytes;
@@ -206,34 +245,29 @@ export const appendDssChunksTx = async (
   });
 };
 
-const decodeManifest = Schema.decodeUnknownOption(
-  Schema.fromJsonString(Schema.Struct({ closedAt: NullableString })),
-);
-
-/**
- * False for the manifest of an earlier close that didn't last, which can miss chunks, and for one
- * that a crash left half written, which can't be read.
- */
-const hasManifest = async (storage: StorageAdapter, closed: DssStreamRow): Promise<boolean> => {
-  const stored = await storage.get(dssManifestKey(closed.org_id, closed.id)).catch(() => null);
-
-  return Option.exists(
-    decodeManifest(stored?.content.toString("utf8")),
-    ({ closedAt }) => closedAt === closed.closed_at,
-  );
-};
-
 const storeManifest = async (
+  tx: DbClient,
   storage: StorageAdapter,
   closed: DssStreamRow,
   principal: Principal,
-): Promise<void> => {
+): Promise<DssStreamRow> => {
+  if (closed.manifest_key !== null || closed.status === "committed") {
+    return closed;
+  }
+
+  const chunks = await loadChunkRows(tx, {
+    streamId: closed.id,
+    startOffset: 1,
+    endOffset: closed.chunk_count,
+  });
+
   const manifest = {
     streamId: closed.id,
     orgId: closed.org_id,
     actorId: principal.actorId,
     contentType: closed.content_type,
     chunkCount: closed.chunk_count,
+    chunkKeys: chunks.map((chunk) => chunk.object_key),
     byteCount: closed.byte_count,
     targetStreamId: closed.target_stream_id,
     targetStreamType: closed.target_stream_type,
@@ -241,11 +275,14 @@ const storeManifest = async (
     closedAt: closed.closed_at,
   };
 
-  await storage.put(
-    dssManifestKey(closed.org_id, closed.id),
-    Buffer.from(JSON.stringify(manifest), "utf8"),
-    { contentType: "application/json" },
-  );
+  const key = newObjectKey(closed, "manifest");
+
+  await storage.put(key, Buffer.from(JSON.stringify(manifest), "utf8"), {
+    contentType: "application/json",
+  });
+  await tx.query("UPDATE dss_streams SET manifest_key=? WHERE id=?", [key, closed.id]);
+
+  return { ...closed, manifest_key: key };
 };
 
 const markClosed = async (tx: DbClient, row: DssStreamRow): Promise<DssStreamRow> => {
@@ -262,36 +299,29 @@ const markClosed = async (tx: DbClient, row: DssStreamRow): Promise<DssStreamRow
 
 /**
  * Closes an open stream and stores its manifest. A stream whose manifest fails is closed anyway: it
- * gets no more chunks, so the next close can store the same counts. The lock is held until then,
- * because two requests that write one file at once can garble it.
+ * gets no more chunks, so the next close can store the same counts.
  */
 export const closeDssStream = async (
   ctx: PluginRuntimeContext,
   principal: Principal,
   streamId: string,
 ): Promise<DssStreamRow> => {
-  const { storage } = ctx.service;
-
-  const { row, upload } = await ctx.db.tx(async (tx) => {
+  const manifest = await ctx.db.tx(async (tx) => {
     const locked = await lockDssStream(tx, streamId);
     const closed = locked.status === "open" ? await markClosed(tx, locked) : locked;
 
-    const isStored =
-      closed.status === "committed" ||
-      (locked.status === "closed" && (await hasManifest(storage, closed)));
-
     const [settled] = await Promise.allSettled([
-      isStored ? undefined : storeManifest(storage, closed, principal),
+      storeManifest(tx, ctx.service.storage, closed, principal),
     ]);
 
-    return { row: closed, upload: settled };
+    return settled;
   });
 
-  if (upload.status === "rejected") {
-    throw upload.reason;
+  if (manifest.status === "rejected") {
+    throw manifest.reason;
   }
 
-  return row;
+  return manifest.value;
 };
 
 /**
@@ -307,17 +337,17 @@ export const commitDssStream = async (
     readonly idempotencyKey: string;
   },
 ): Promise<AppendMessageSuccess | null> => {
-  const { id: streamId, org_id: orgId, chunk_count: loadedCount } = input.row;
+  const { id: streamId, chunk_count: loadedCount } = input.row;
 
   if (input.row.committed_message_id !== null) {
     return null;
   }
 
-  const readChunks = async (startOffset: number, endOffset: number) =>
-    readDssChunkRange(ctx.service.storage, { orgId, streamId, startOffset, endOffset });
+  const readChunks = async (db: DbClient, startOffset: number, endOffset: number) =>
+    readDssChunkRange(db, ctx.service.storage, { streamId, startOffset, endOffset });
 
   // The transaction holds the stream's lock and a connection, so it only reads what came since.
-  const loaded = await readChunks(1, loadedCount);
+  const loaded = await readChunks(ctx.db, 1, loadedCount);
 
   return appendMessageFrom(ctx, principal, {
     compose: async (tx) => {
@@ -327,7 +357,7 @@ export const commitDssStream = async (
         return null;
       }
 
-      const chunks = [...loaded, ...(await readChunks(loadedCount + 1, locked.chunk_count))];
+      const chunks = [...loaded, ...(await readChunks(tx, loadedCount + 1, locked.chunk_count))];
 
       if (chunks.length !== locked.chunk_count) {
         throw new Error(

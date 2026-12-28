@@ -263,7 +263,12 @@ const backUp = async (
     })),
   };
 
-  const key = deriveStorageKey(streamRow.org_id, `durable-stream-${streamRow.id}`);
+  // The upload of a request that lost its connection, and with it the lock, can finish after this
+  // one, so it must not have the same name.
+  const key = deriveStorageKey(
+    streamRow.org_id,
+    `durable-stream-${streamRow.id}-${randomUUID()}`,
+  );
 
   await storage.put(key, Buffer.from(JSON.stringify(backupPayload), "utf8"), {
     contentType: "application/json",
@@ -287,8 +292,7 @@ const markClosed = async (tx: DbClient, row: DurableStreamRow): Promise<DurableS
 
 /**
  * Closes an open stream and stores its backup. A stream whose backup fails is closed anyway: it gets
- * no more chunks, so the next close can store the same backup. The lock is held until then, because
- * two requests that write one file at once can garble it.
+ * no more chunks, so the next close can store the same backup.
  */
 export const closeDurableStream = async (
   ctx: PluginRuntimeContext,
