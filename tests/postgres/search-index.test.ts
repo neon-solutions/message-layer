@@ -9,16 +9,10 @@ import { setUpVectors } from "../../src/plugins/search/vectors.js";
 import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
 import { startServer } from "../../src/server-runtime.js";
 import type { Principal } from "../../src/types.js";
+import { lockWaiters } from "../helpers/lock-waiters.js";
 import { rebuiltDialect } from "../helpers/rebuilt-dialect.js";
 
 const url = process.env.POSTGRES_TEST_URL;
-
-const lockWaiters = async (db: SqlDatabase): Promise<number> => {
-  const { rows } = await db.query(
-    "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
-  );
-  return rows.length;
-};
 
 const withServer = async (
   createIndex: SearchIndexFactory,

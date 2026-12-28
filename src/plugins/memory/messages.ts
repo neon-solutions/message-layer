@@ -315,7 +315,7 @@ type StreamRow = typeof StreamRowSchema.Type;
 /**
  * Null if a message changed since it was read, or another engine took over. A change after this
  * waits for the lock of the stream before it takes back what is stored, and nothing returns that
- * until then. A lock on the messages could deadlock with core.
+ * until then. A lock on the messages could deadlock with core. The org is locked before any memory.
  */
 const loadStreamOfUnchanged = async (
   tx: DbClient,
@@ -337,8 +337,10 @@ const loadStreamOfUnchanged = async (
   }
 
   const { rows } = await tx.query(
-    `SELECT org_id, 'channel' AS stream_type, visibility FROM channels WHERE id = ?
-     UNION ALL SELECT org_id, 'thread', visibility FROM threads WHERE id = ?`,
+    `SELECT s.org_id, s.stream_type, s.visibility
+       FROM (SELECT org_id, 'channel' AS stream_type, visibility FROM channels WHERE id = ?
+             UNION ALL SELECT org_id, 'thread', visibility FROM threads WHERE id = ?) s
+       JOIN organizations o ON o.id = s.org_id FOR KEY SHARE OF o`,
     [batch.streamId, batch.streamId],
   );
 

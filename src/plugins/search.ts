@@ -44,6 +44,15 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
   let writes: WriteQueue | undefined = undefined;
   let index: SearchIndex | undefined = undefined;
 
+  const stop = async (): Promise<void> => {
+    for (const stopListener of stopListening.splice(0)) {
+      stopListener();
+    }
+
+    await writes?.stop();
+    await index?.dispose();
+  };
+
   return {
     name: "search",
     schemaSql: { name: "search", sql: SEARCH_SCHEMA },
@@ -76,22 +85,21 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
         ),
       );
 
-      await scan;
+      try {
+        await scan;
 
-      const table = await searchDocuments(ctx.db);
+        const table = await searchDocuments(ctx.db);
 
-      index = await createIndex({ db: ctx.db, logger: ctx.logger, table });
-      registerSearchRoutes(ctx, index, table.current);
-      index.documentsChanged();
-    },
+        index = await createIndex({ db: ctx.db, logger: ctx.logger, table });
+        registerSearchRoutes(ctx, index, table.current);
+        index.documentsChanged();
+      } catch (error) {
+        await stop();
 
-    async dispose() {
-      for (const stop of stopListening) {
-        stop();
+        throw error;
       }
-
-      await writes?.stop();
-      await index?.dispose();
     },
+
+    dispose: stop,
   };
 };

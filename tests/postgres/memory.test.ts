@@ -5,6 +5,7 @@ import { memoryPlugin, sentenceMemory } from "../../src/plugins/memory.js";
 import type { MemoryEngine } from "../../src/plugins/memory.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import type { Principal } from "../../src/types.js";
+import { lockWaiters } from "../helpers/lock-waiters.js";
 
 const url = process.env.POSTGRES_TEST_URL;
 
@@ -19,7 +20,8 @@ type Setup = {
   start: (engine: MemoryEngine | null) => Promise<RunningServer>;
   service: RunningServer["service"];
   principal: Principal;
-  say: (streamId: string, text: string) => Promise<string>;
+  /** Tells the memory of the server that `writer` belongs to, if it has one. */
+  say: (streamId: string, text: string, writer?: Setup["service"]) => Promise<string>;
 };
 
 /** Runs in its own schema, whose tables are there. Two servers can't create those at once. */
@@ -62,11 +64,11 @@ const inSchema = async (run: (setup: Setup) => Promise<void>): Promise<void> => 
     const principal: Principal = {
       actorId: await service.createActor(orgId, "human", "Ada"),
       orgId,
-      scopes: ["channel:create", "channel:admin", "message:append", "message:redact"],
+      scopes: ["org:admin", "channel:create", "channel:admin", "message:append", "message:redact"],
       provider: "test",
     };
-    const say: Setup["say"] = async (streamId, text) => {
-      const { messageId } = await service.appendMessage(principal, {
+    const say: Setup["say"] = async (streamId, text, writer = service) => {
+      const { messageId } = await writer.appendMessage(principal, {
         streamId,
         streamType: "channel",
         idempotencyKey: crypto.randomUUID(),
@@ -150,10 +152,39 @@ test("reading messages doesn't wait for a transaction of core that holds them", 
 
     await db.tx(async (tx) => {
       await tx.query("SELECT id FROM messages FOR UPDATE");
-      await tx.query("SELECT id FROM organizations FOR UPDATE");
       held.resolve();
       await expect.poll(async () => waiting(other), { timeout: 5000 }).toBe(0);
     });
+  });
+});
 
+const WAIT = { timeout: 5000 };
+
+test("deleting an org doesn't deadlock with storing its memories", async () => {
+  await inSchema(async ({ db, logs, principal, say, service, start }) => {
+    const { service: remembering } = await start({
+      ...ENGINE,
+      derive: async (messages) =>
+        messages.flatMap(({ id, text }) => text.split("|").map((part) => ({ text: part, sourceMessageIds: [id] }))),
+    });
+    const channel = await service.createChannel(principal, "general", "public");
+    await say(channel, "lynx", remembering);
+    const count = async (table: string): Promise<number> => (await db.query(`SELECT 1 FROM ${table}`)).rows.length;
+    await expect.poll(async () => count("memory_units"), WAIT).toBe(1);
+
+    let deleting: Promise<unknown> = Promise.resolve();
+    await db.tx(async (tx) => {
+      await tx.query("SELECT id FROM memory_units FOR UPDATE");
+      // Changes the memory that is there, and adds one.
+      await say(channel, "lynx|ocelot", remembering);
+      await expect.poll(async () => lockWaiters(db), WAIT).toBe(1);
+      deleting = service.deleteOrg(principal, principal.orgId);
+      await expect.poll(async () => lockWaiters(db), WAIT).toBe(2);
+    });
+    await deleting;
+
+    expect(await count("organizations")).toBe(0);
+    await expect.poll(async () => count("memory_units"), WAIT).toBe(0);
+    expect(logs.filter((line) => line.includes("failed"))).toEqual([]);
   });
 });

@@ -103,15 +103,19 @@ const contextOf = (hits: readonly MemoryHit[]): string => {
   let left = Number(values.context);
 
   return hits
-    .map(({ unit }) => `[${unit.createdAt.slice(0, 16)}] ${unit.canonicalText}\n`)
-    .filter((line) => {
+    .map(({ unit: { canonicalText, createdAt } }) => ({
+      createdAt,
+      line: `[${createdAt.slice(0, 16)}] ${canonicalText}\n`,
+    }))
+    .filter(({ line }) => {
       const fits = line.length <= left;
 
       left -= fits ? line.length : 0;
 
       return fits;
     })
-    .toSorted()
+    .toSorted((a, b) => a.createdAt.localeCompare(b.createdAt))
+    .map(({ line }) => line)
     .join("");
 };
 

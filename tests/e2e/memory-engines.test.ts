@@ -3,7 +3,7 @@ import { createPgliteDatabase, type SqlDatabase } from "../../src/db.js";
 import { memoryPlugin, sentenceMemory } from "../../src/plugins/memory.js";
 import type { MemoryEngine, MemoryMessage, MemoryPluginOptions } from "../../src/plugins/memory.js";
 import { mastraMemory } from "../../src/plugins/memory/mastra.js";
-import { openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
+import { lakebaseSearch, openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
 import type { SearchIndexFactory } from "../../src/plugins/search.js";
 import { MessageLayerClient } from "../../src/sdk/index.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
@@ -393,6 +393,30 @@ describe("telling the search plugin", () => {
     await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(1);
   });
 
+  test("stops for a search plugin that failed to start", async () => {
+    const failing = await createPgliteDatabase("memory://");
+    const logs: string[] = [];
+    await expect(
+      startServer({
+        port: 0,
+        db: failing,
+        logger: (line) => logs.push(line),
+        config: {
+          port: 0,
+          storage: { adapter: "pglite", path: "memory://" },
+          artifacts: { kind: "memory" },
+          plugins: [searchPlugin({ index: lakebaseSearch() }), memoryPlugin()],
+        },
+      }),
+    ).rejects.toThrow("lakebase_text");
+    await failing.close?.();
+
+    const { client, say } = await start(await database(), {});
+    await say("the lynx sleeps");
+    await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(1);
+    expect(logs.filter((line) => line.includes("failed"))).toEqual([]);
+  });
+
   /** What the plugin reads back after it stored a memory. */
   const breakKeywords = async (db: SqlDatabase) => {
     await db.query(`CREATE FUNCTION break() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.keywords_json = 'no'; RETURN NEW; END $$`);
@@ -479,6 +503,17 @@ describe("while memory was off", () => {
       .poll(async () => (await second.client.search("lynx", { entityTypes: ["memory"] })).hits)
       .toMatchObject([{ metadata: { sourceMessageIds: [kept] } }]);
   });
+});
+
+test("an org that is deleted while memory is off leaves no memories", async () => {
+  const db = await database();
+  const first = await start(db, {});
+  await first.say("the lynx sleeps");
+  await expect.poll(first.memories).toEqual(["the lynx sleeps"]);
+  await first.close();
+  const off = await start(db, null, first);
+  await off.server.service.deleteOrg(off.principal, off.principal.orgId);
+  expect((await db.query("SELECT 1 FROM memory_units")).rows).toEqual([]);
 });
 
 describe("another engine", () => {

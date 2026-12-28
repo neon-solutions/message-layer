@@ -42,8 +42,8 @@ export const MEMORY_UNITS: SearchTable = {
 };
 
 /**
- * No table refers to one of core, since the locks that this takes can deadlock with core deleting a
- * channel or an org. What was deleted is found by its messages.
+ * No table refers to `messages`, since the locks that this takes can deadlock with core deleting a
+ * channel. Whoever adds memories locks their org first, which deleting an org needs last.
  */
 export const MEMORY_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS memory_units (
@@ -63,7 +63,8 @@ export const MEMORY_SCHEMA = [
     promotion_summary TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (org_id, source_stream_id, content_hash)
+    UNIQUE (org_id, source_stream_id, content_hash),
+    FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
   )`,
   `CREATE TABLE IF NOT EXISTS memory_source_messages (
     memory_id TEXT NOT NULL,
@@ -81,8 +82,7 @@ export const MEMORY_SCHEMA = [
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_sources
      ON memory_source_messages(memory_id, message_id, derivation_id)`,
   `ALTER TABLE memory_units ADD COLUMN IF NOT EXISTS ${searchText},
-                            ADD COLUMN IF NOT EXISTS ${bodyHash},
-                            DROP CONSTRAINT IF EXISTS memory_units_org_id_fkey`,
+                            ADD COLUMN IF NOT EXISTS ${bodyHash}`,
   // The messages that memory knows of, which of them wait to be made into memories, and the
   // `changed_seq` of the others when they were read.
   `CREATE TABLE IF NOT EXISTS memory_messages (
