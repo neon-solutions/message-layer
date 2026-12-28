@@ -106,10 +106,16 @@ export const findOrLink = async (
  */
 const correctId = async (deps: ConnectDeps, connection: ConnectConnection): Promise<void> => {
   await deps.db.tx(async (tx) => {
-    // Without the lock, the update could miss a cursor written after it started.
-    await tx.query("SELECT id FROM connect_connections WHERE channel_id = ? FOR UPDATE", [
-      connection.channelId,
-    ]);
+    // Without the lock, the update could miss a cursor written after it started. A row that shows up
+    // later wasn't locked, so it stays as it is.
+    const { rows } = await tx.query(
+      "SELECT id FROM connect_connections WHERE channel_id = ? FOR UPDATE",
+      [connection.channelId],
+    );
+
+    if (rows.length === 0) {
+      return;
+    }
 
     await tx.query(
       `UPDATE connect_connections SET id = ?
