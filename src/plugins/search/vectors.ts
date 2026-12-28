@@ -44,6 +44,9 @@ export const setUpVectors = async (
   await db.query(`CREATE EXTENSION IF NOT EXISTS ${extension} CASCADE`);
 
   await db.tx(async (tx) => {
+    // Another server may start with another model at the same time.
+    await tx.query("LOCK TABLE search_documents IN ACCESS EXCLUSIVE MODE");
+
     const { rows } = await tx.query("SELECT value FROM search_index_state WHERE key = 'embedder'");
     const previous = decodeFirstSqlRow(StateRowSchema, rows, "search_index_state");
 

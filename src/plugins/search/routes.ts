@@ -167,7 +167,8 @@ const handleSearchRoute = async (
 
   const hits = await loadHits(ctx, principal, { query: parsed.q, ranked: documents, current });
 
-  return c.json({ query: parsed.q, hits, degraded });
+  // An index may return more than it was asked for.
+  return c.json({ query: parsed.q, hits: hits.slice(0, limit), degraded });
 };
 
 const handleSuggestRoute = async (
