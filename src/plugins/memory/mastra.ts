@@ -23,7 +23,7 @@ const DATE = /^\s*Date:\s*(?<date>.+?)\s*$/u;
 const OBSERVATION = /^[*-]\s*(?:[\p{Extended_Pictographic}\uFE0F]+\s*)?(?:\((?<time>\d{1,2}:\d{2})\)\s*)?(?<text>.+)$/u;
 
 /** One text per observation, with its date and with the lines that belong to it. */
-export const splitObservations = (group: string): string[] => {
+const splitObservations = (group: string): string[] => {
   const observations: string[] = [];
   let date = "";
 

@@ -630,8 +630,10 @@ a unit of its own.
 
 `MemoryHit` shape:
 ```json
-{ "unit": MemoryUnit, "score": 8.2, "highlights": ["…snippet…"] }
+{ "unit": MemoryUnit, "score": 0.0164, "highlights": ["…snippet…"] }
 ```
+
+`score` orders the hits of one response only.
 
 ## Search (provided by the `search` plugin)
 

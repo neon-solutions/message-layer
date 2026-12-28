@@ -730,7 +730,7 @@ describe("an engine that fails", () => {
     const { logs, memories } = await start(db, { engine }, off);
     await expect.poll(memories, { timeout: 5000 }).toEqual(["one ocelot", "one puma", "one serval"]);
     expect(logs).toContainEqual(expect.stringContaining("[memory] 4 messages failed, reading fewer: Error: no lynx please"));
-    expect(logs).toContainEqual(expect.stringMatching(/\[memory\] reading \w+ failed, trying again in 1 s: Error: no lynx please/u));
+    expect(logs).toContainEqual(expect.stringMatching(/\[memory\] reading stream \w+ failed, trying again in 1 s: Error: no lynx please/u));
   });
 
   test("a message that comes while another one fails is read after it", async () => {

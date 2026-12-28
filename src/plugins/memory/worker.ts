@@ -158,7 +158,7 @@ export const createMemoryWorker = (reader: Reader): MemoryWorker => {
         wake(streamId);
       });
 
-      reader.logger(`[memory] reading ${streamId} failed, trying again in ${seconds} s: ${String(error)}`);
+      reader.logger(`[memory] reading stream ${streamId} failed, trying again in ${seconds} s: ${String(error)}`);
     } finally {
       lane.running = undefined;
 

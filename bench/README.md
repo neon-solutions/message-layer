@@ -62,7 +62,7 @@ The memory of version 0.5 and `sentenceMemory()` with `postgresSearch()`, 60 que
 | Memory | session all@5 | session all@10 | session ndcg@10 | Reading all messages | p50 | p95 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 0.5 | 0.717 | 0.767 | 0.713 | 115 s | 85 ms | 112 ms |
-| `sentenceMemory()` | 0.817 | 0.917 | 0.826 | 57 s | 36 ms | 58 ms |
+| `sentenceMemory()` | 0.817 | 0.917 | 0.826 | 57 s | 32 ms | 52 ms |
 
 Both engines with `lakebaseSearch({ embedder })` on Neon, 30 questions, 14,609 messages, `gpt-5-4-mini`:
 

@@ -5,7 +5,7 @@ description: Derive privacy-scoped memory units from messages, and search messag
 
 ## `memory`
 
-Import: `import { memoryPlugin, registerMemoryIndexProvider } from "message-layer/plugins/memory"`
+Import: `import { memoryPlugin, sentenceMemory, registerMemoryIndexProvider, type MemoryEngine } from "message-layer/plugins/memory"`
 Name: `"memory"`
 
 The `memory` plugin turns messages into **memory units**: short texts that are found by keyword and, with an embedder, by meaning. Each unit keeps the messages it was made from in `sourceMessageIds`. When one of them is redacted or edited, the unit is gone from every response at once, and the plugin makes new ones from what is left. A unit whose text was also made from other messages alone comes back with those.
@@ -13,6 +13,23 @@ The `memory` plugin turns messages into **memory units**: short texts that are f
 Source `streamId`, `streamType` and `visibility` are snapshotted on insert so derived knowledge respects the same privacy boundary as its source stream. Reads delegate to core's `assertCanReadStream`.
 
 Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotion` (requiring `memory:promote`), which writes `memory.promoted` into the per-org audit log before the plugin flips `promoted: true`. A promoted unit takes no more messages: when someone writes the same text again, that is a unit of its own, for readers of the stream.
+
+```typescript
+import { startServer } from "message-layer";
+import { memoryPlugin } from "message-layer/plugins/memory";
+import { lakebaseSearch } from "message-layer/plugins/search";
+
+await startServer({
+  config: {
+    // ...
+    plugins: [
+      memoryPlugin({ index: lakebaseSearch({ embedder }) }), // embedder: see `search` below
+    ],
+  },
+});
+```
+
+`memoryPlugin()` finds memories by keyword on any Postgres. `index` takes the same indexes as the `search` plugin.
 
 ### Engines
 
@@ -34,16 +51,19 @@ memoryPlugin({
     model: "openai/gpt-5-mini", // any Mastra model, or { id, url, apiKey }
     batch: { maxMessages: 50, maxChars: 24_000, idleMs: 600_000 }, // the defaults
   }),
-  index: lakebaseSearch({ embedder }), // as in `search`; default: postgresSearch()
+  index: lakebaseSearch({ embedder }),
 });
 ```
+
+A model named by a string takes its API key from the environment, such as `OPENAI_API_KEY` for `openai/...`. Without it the server starts, and the log says which variable is missing.
 
 The model reads the messages of a channel or thread once there are `maxMessages` or `maxChars` of new ones, or none came for `idleMs`. Times in observations are in UTC.
 
 - **The text of messages goes to the provider of the model**, private channels included.
-- **The first start with an engine reads every stored message**, and so does the first one with another `id`. With a model, that costs tokens for the whole history. Promoted units stay.
+- **The first start with an engine reads every stored message**, and so does the first one with another `id`. With a model, that costs tokens for the whole history. Promoted units stay. Another `model` alone changes only what is read from then on; pass a new `id` as well to make all memories again.
 - An observation has all messages of its batch as sources. Redacting one of them removes the observations of the batch, and the model reads the other messages again.
-- When the model fails, the plugin reads fewer messages at a time. A message that fails on its own is tried again after 10 minutes, and the others go on before that.
+- When the model fails, the plugin reads fewer messages at a time. A message that fails on its own is tried again after 10 minutes, also after a restart with a corrected key, and the others go on before that.
+- Mastra writes errors of the model to the console itself, besides the line in the log of the server.
 - While servers are replaced, only those with the engine that started last read messages. What arrives on another server is read after the next message of its channel on a new one, or when one starts.
 
 For another library or prompt, implement `MemoryEngine`:
@@ -73,7 +93,7 @@ type MemoryEngine = {
 
 ### Composing with `search`
 
-`registerMemoryIndexProvider(handler)` lets other plugins subscribe to `MemoryIndexEvent` updates. When both `memory` and `search` are enabled, `search` indexes memory units automatically. Neither plugin requires the other.
+`registerMemoryIndexProvider(handler)` lets other plugins subscribe to `MemoryIndexEvent` updates. When both `memory` and `search` are enabled, `search` indexes memory units automatically. Neither plugin requires the other. With an embedder in both, each memory is embedded twice, once for `/v1/memory/search` and once for `/v1/search`.
 
 ## `search`
 
