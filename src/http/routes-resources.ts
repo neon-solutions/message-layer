@@ -5,7 +5,8 @@ import { AuditService } from "../core/audit.js";
 import { ClientService } from "../core/clients.js";
 import { CommandService } from "../core/commands.js";
 import { PermissionDeniedError } from "../core/errors.js";
-import { decodeStrictBase64, sanitizeDispositionFilename } from "../core/utils.js";
+import { decodeStrictBase64 } from "../core/utils.js";
+import { contentDisposition, servableContentType } from "./download-headers.js";
 import type { MessageLayerHttpApp } from "./app.js";
 import {
   decodeJsonBody,
@@ -117,10 +118,10 @@ const registerArtifactRoutes = (app: MessageLayerHttpApp): void => {
 
       return HttpServerResponse.uint8Array(new Uint8Array(content), {
         status: 200,
-        contentType: metadata.contentType,
+        contentType: servableContentType(metadata.contentType),
         headers: {
           "x-content-type-options": "nosniff",
-          "content-disposition": `attachment; filename="${sanitizeDispositionFilename(metadata.filename)}"`,
+          "content-disposition": contentDisposition(metadata.filename),
           "x-artifact-id": metadata.id,
           "x-artifact-size": String(metadata.size),
           "x-artifact-sha256": metadata.sha256,

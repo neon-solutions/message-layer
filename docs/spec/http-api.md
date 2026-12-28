@@ -483,9 +483,14 @@ artifacts return `404`.
 
 **Response** `200`
 - body: raw bytes
-- `Content-Type`: the artifact's stored MIME type
+- `Content-Type`: the artifact's stored MIME type, or `application/octet-stream`
+  when the stored text can't be sent in a header. The metadata keeps the stored
+  text.
 - `Content-Length`: stored byte size
-- `Content-Disposition`: `attachment; filename="<filename>"` (sanitized)
+- `Content-Disposition`: `attachment; filename="<filename>"`, with `_` for
+  quotes, backslashes, control characters and text direction overrides. When
+  what's left has characters outside Latin-1, `filename` has `_` for those too,
+  and `filename*=UTF-8''<percent-encoded>` (RFC 6266) keeps them.
 - `x-artifact-id`, `x-artifact-sha256`: convenience headers for clients that
   want to verify the download.
 
