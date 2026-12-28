@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { HttpRouteContext } from "../../http/app.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { ValidationError } from "../../types.js";
-import type { Principal } from "../../types.js";
 import {
   AppendChunksBodySchema,
   CloseBodySchema,
@@ -20,9 +19,10 @@ import {
   appendDurableChunksTx,
   assertDurableReadAccess,
   assertDurableWriteAccess,
-  backupDurableStream,
+  closeDurableStreamTx,
+  commitDurableStream,
+  ensureDurableBackup,
   loadDurableStream,
-  readAllDurableChunks,
   readDurableChunks,
 } from "./store.js";
 
@@ -238,84 +238,17 @@ const handleClose = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respon
     await assertDurableWriteAccess(principal, row, deps.ctx);
     decodeOptionalBody(CloseBodySchema, await c.req.text());
 
-    if (row.status === "closed" || row.status === "committed") {
-      return c.json({
-        durableStreamId: streamId,
-        status: row.status,
-        backupKey: row.backup_key,
-        offset: row.latest_offset,
-      });
-    }
-
-    const backupKey = await backupDurableStream(row, deps.ctx);
-    const now = new Date().toISOString();
-
-    await deps.ctx.db.query(
-      "UPDATE durable_streams SET status='closed', backup_key=?, updated_at=?, closed_at=? WHERE id=?",
-      [backupKey, now, now, streamId],
-    );
+    const closed = await closeDurableStreamTx(deps.ctx, streamId);
 
     deps.waiters.notify(streamId);
 
     return c.json({
       durableStreamId: streamId,
-      status: "closed",
-      backupKey,
-      offset: row.latest_offset,
+      status: closed.status,
+      backupKey: closed.backup_key,
+      offset: closed.latest_offset,
     });
   });
-
-const finalizeStreamCommit = async (
-  c: HttpRouteContext,
-  deps: RouteDeps,
-  input: {
-    readonly streamId: string;
-    readonly row: NonNullable<Awaited<ReturnType<typeof loadDurableStream>>>;
-    readonly principal: Principal;
-    readonly idempotencyKey: string | undefined;
-  },
-): Promise<Response> => {
-  const { row, streamId, principal } = input;
-
-  if (row.target_stream_id === null || row.target_stream_type === null) {
-    throw new ValidationError("stream has no target stream for commit");
-  }
-
-  const chunks = await readAllDurableChunks(deps.ctx.db, streamId);
-  const text = chunks.map((chunk) => chunk.chunk_text).join("");
-
-  const append = await deps.ctx.service.appendMessage(principal, {
-    streamId: row.target_stream_id,
-    streamType: row.target_stream_type,
-    parts: [{ type: "text", payload: { text } }],
-    idempotencyKey:
-      input.idempotencyKey ?? `durable-stream-commit-${streamId}-${principal.actorId}`,
-  });
-
-  const latest = await loadDurableStream(deps.ctx.db, streamId);
-
-  if (latest === null) {
-    return c.json({ error: "stream not found", code: "NOT_FOUND" }, 404);
-  }
-
-  const now = new Date().toISOString();
-  const backupKey = latest.backup_key ?? (await backupDurableStream(latest, deps.ctx));
-
-  await deps.ctx.db.query(
-    "UPDATE durable_streams SET status='committed', committed_message_id=?, backup_key=?, updated_at=?, closed_at=? WHERE id=?",
-    [append.messageId, backupKey, now, now, streamId],
-  );
-
-  deps.waiters.notify(streamId);
-
-  return c.json({
-    durableStreamId: streamId,
-    status: "committed",
-    committedMessageId: append.messageId,
-    backupKey,
-    streamSeq: append.streamSeq,
-  });
-};
 
 const handleCommit = async (c: HttpRouteContext, deps: RouteDeps): Promise<Response> =>
   withDurablePrincipal(c, deps.ctx, async (principal) => {
@@ -330,19 +263,33 @@ const handleCommit = async (c: HttpRouteContext, deps: RouteDeps): Promise<Respo
 
     const body = decodeOptionalBody(CommitBodySchema, await c.req.text());
 
-    if (row.committed_message_id !== null) {
-      return c.json({
-        durableStreamId: streamId,
-        status: row.status,
-        committedMessageId: row.committed_message_id,
-      });
+    if (row.target_stream_id === null || row.target_stream_type === null) {
+      throw new ValidationError("stream has no target stream for commit");
     }
 
-    return finalizeStreamCommit(c, deps, {
+    const message = await commitDurableStream(deps.ctx, principal, {
       streamId,
-      row,
-      principal,
-      idempotencyKey: body.idempotencyKey,
+      target: { streamId: row.target_stream_id, streamType: row.target_stream_type },
+      idempotencyKey:
+        body.idempotencyKey ?? `durable-stream-commit-${streamId}-${principal.actorId}`,
+    });
+
+    deps.waiters.notify(streamId);
+
+    const committed = await loadDurableStream(deps.ctx.db, streamId);
+
+    if (committed === null) {
+      return c.json({ error: "stream not found", code: "NOT_FOUND" }, 404);
+    }
+
+    const backupKey = await ensureDurableBackup(committed, deps.ctx);
+
+    return c.json({
+      durableStreamId: streamId,
+      status: committed.status,
+      committedMessageId: committed.committed_message_id,
+      backupKey,
+      streamSeq: message?.streamSeq,
     });
   });
 

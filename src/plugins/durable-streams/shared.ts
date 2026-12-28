@@ -1,11 +1,13 @@
-import { Result, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
+import { MessageService } from "../../core/messages.js";
 import { JsonRecordSchema, formatSchemaError } from "../../core/schemas.js";
 import type { JsonObject } from "../../core/schemas.js";
+import type { MessageSource } from "../../core/types.js";
 import type { HttpRouteContext } from "../../http/app.js";
 import { parsePrincipalHeader } from "../../http/helpers.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { NotFoundError, PermissionError, StreamTypeSchema, ValidationError } from "../../types.js";
-import type { Principal } from "../../types.js";
+import type { AppendMessageSuccess, Principal } from "../../types.js";
 
 export const CreateStreamBodySchema = Schema.Struct({
   targetStreamId: Schema.optional(Schema.String.check(Schema.isMinLength(1))),
@@ -88,6 +90,15 @@ export const assertPrincipalInOrg = async (
     throw new PermissionError("actor is not in org");
   }
 };
+
+export const appendMessageFrom = async (
+  ctx: PluginRuntimeContext,
+  principal: Principal,
+  source: MessageSource,
+): Promise<AppendMessageSuccess | null> =>
+  ctx.service.runEffect(
+    Effect.flatMap(MessageService, (messages) => messages.appendMessageFrom(principal, source)),
+  );
 
 export type ReadStreamQuery = {
   readonly offset: number;

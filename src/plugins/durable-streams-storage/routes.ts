@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import type { HttpRouteContext } from "../../http/app.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { ValidationError } from "../../types.js";
-import type { Principal } from "../../types.js";
 import {
   AppendChunksBodySchema,
   CloseBodySchema,
@@ -21,7 +20,8 @@ import {
   appendDssChunksTx,
   assertDssReadAccess,
   assertDssWriteAccess,
-  dssManifestKey,
+  closeDssStreamTx,
+  commitDssStream,
   loadDssStream,
   readDssChunkRange,
 } from "./store.js";
@@ -250,95 +250,16 @@ const handleClose = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Res
     await assertDssWriteAccess(row, principal, deps.ctx);
     decodeOptionalBody(CloseBodySchema, await c.req.text());
 
-    if (row.status !== "open") {
-      return c.json({
-        durableStreamId: streamId,
-        status: row.status,
-        chunkCount: row.chunk_count,
-      });
-    }
-
-    const now = new Date().toISOString();
-
-    const manifest = {
-      streamId,
-      orgId: principal.orgId,
-      actorId: principal.actorId,
-      contentType: row.content_type,
-      chunkCount: row.chunk_count,
-      byteCount: row.byte_count,
-      targetStreamId: row.target_stream_id,
-      targetStreamType: row.target_stream_type,
-      metadata: safeJsonObject(row.metadata_json),
-      closedAt: now,
-    };
-
-    await deps.ctx.service.storage.put(
-      dssManifestKey(principal.orgId, streamId),
-      Buffer.from(JSON.stringify(manifest), "utf8"),
-      { contentType: "application/json" },
-    );
-
-    await deps.ctx.db.query(
-      "UPDATE dss_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?",
-      [now, now, streamId],
-    );
+    const closed = await closeDssStreamTx(deps.ctx, principal, streamId);
 
     deps.waiters.notify(streamId);
 
-    return c.json({ durableStreamId: streamId, status: "closed", chunkCount: row.chunk_count });
+    return c.json({
+      durableStreamId: streamId,
+      status: closed.status,
+      chunkCount: closed.chunk_count,
+    });
   });
-
-const finalizeDssCommit = async (
-  c: HttpRouteContext,
-  deps: DssRouteDeps,
-  input: {
-    readonly streamId: string;
-    readonly row: NonNullable<Awaited<ReturnType<typeof loadDssStream>>>;
-    readonly principal: Principal;
-    readonly idempotencyKey: string | undefined;
-  },
-): Promise<Response> => {
-  const { row, streamId, principal } = input;
-
-  if (row.target_stream_id === null || row.target_stream_type === null) {
-    throw new ValidationError("stream has no target stream for commit");
-  }
-
-  const chunks = await readDssChunkRange(deps.ctx.service.storage, {
-    orgId: principal.orgId,
-    streamId,
-    startOffset: 1,
-    endOffset: row.chunk_count,
-  });
-
-  const fullText = chunks.map((chunk) => chunk.text).join("");
-
-  const appendResult = await deps.ctx.service.appendMessage(principal, {
-    streamId: row.target_stream_id,
-    streamType: row.target_stream_type,
-    parts: [{ type: "text", payload: { text: fullText } }],
-    idempotencyKey: input.idempotencyKey ?? `dss-commit-${streamId}-${principal.actorId}`,
-  });
-
-  const now = new Date().toISOString();
-
-  await deps.ctx.db.query(
-    "UPDATE dss_streams SET status='committed', committed_message_id=?, updated_at=?, closed_at=? WHERE id=?",
-    [appendResult.messageId, now, now, streamId],
-  );
-
-  deps.waiters.notify(streamId);
-
-  return c.json({
-    durableStreamId: streamId,
-    status: "committed",
-    committedMessageId: appendResult.messageId,
-    streamSeq: appendResult.streamSeq,
-    chunkCount: row.chunk_count,
-    byteCount: row.byte_count,
-  });
-};
 
 const handleCommit = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Response> =>
   withDurablePrincipal(c, deps.ctx, async (principal) => {
@@ -353,19 +274,31 @@ const handleCommit = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Re
 
     const body = decodeOptionalBody(CommitBodySchema, await c.req.text());
 
-    if (row.committed_message_id !== null) {
-      return c.json({
-        durableStreamId: streamId,
-        status: row.status,
-        committedMessageId: row.committed_message_id,
-      });
+    if (row.target_stream_id === null || row.target_stream_type === null) {
+      throw new ValidationError("stream has no target stream for commit");
     }
 
-    return finalizeDssCommit(c, deps, {
-      streamId,
+    const message = await commitDssStream(deps.ctx, principal, {
       row,
-      principal,
-      idempotencyKey: body.idempotencyKey,
+      target: { streamId: row.target_stream_id, streamType: row.target_stream_type },
+      idempotencyKey: body.idempotencyKey ?? `dss-commit-${streamId}-${principal.actorId}`,
+    });
+
+    deps.waiters.notify(streamId);
+
+    const committed = await loadDssStream(deps.ctx.db, streamId);
+
+    if (committed === null) {
+      return c.json({ error: "stream not found", code: "NOT_FOUND" }, 404);
+    }
+
+    return c.json({
+      durableStreamId: streamId,
+      status: committed.status,
+      committedMessageId: committed.committed_message_id,
+      streamSeq: message?.streamSeq,
+      chunkCount: committed.chunk_count,
+      byteCount: committed.byte_count,
     });
   });
 

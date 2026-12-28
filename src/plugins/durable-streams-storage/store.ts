@@ -3,8 +3,8 @@ import type { DbClient } from "../../db.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import type { StorageAdapter } from "../../storage.js";
 import { PermissionError, StreamTypeSchema, ValidationError } from "../../types.js";
-import type { Principal } from "../../types.js";
-import { StreamStatusSchema } from "../durable-streams/shared.js";
+import type { AppendMessageSuccess, Principal, StreamType } from "../../types.js";
+import { StreamStatusSchema, appendMessageFrom, safeJsonObject } from "../durable-streams/shared.js";
 import { hasOrgGrant } from "../org-capability.js";
 import { decodeFirstSqlRow } from "../sql-decode.js";
 
@@ -59,18 +59,31 @@ export const dssChunkKey = (orgId: string, streamId: string, offset: number): st
 export const dssManifestKey = (orgId: string, streamId: string): string =>
   `${orgId}/dss/${streamId}/manifest.json`;
 
+const SELECT_STREAM_SQL = `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,
+          content_type,chunk_count,byte_count,status,committed_message_id,
+          metadata_json,created_at,updated_at,closed_at
+     FROM dss_streams
+    WHERE id=?`;
+
 export const loadDssStream = async (db: DbClient, id: string): Promise<DssStreamRow | null> => {
-  const res = await db.query(
-    `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,
-            content_type,chunk_count,byte_count,status,committed_message_id,
-            metadata_json,created_at,updated_at,closed_at
-       FROM dss_streams
-      WHERE id=?
-      LIMIT 1`,
-    [id],
-  );
+  const res = await db.query(SELECT_STREAM_SQL, [id]);
 
   return decodeFirstSqlRow(DssStreamRowSchema, res.rows, "dss_streams");
+};
+
+/**
+ * Appends, closes and commits of a stream take this lock, so a stream that isn't open keeps the
+ * chunks it has.
+ */
+const lockDssStream = async (tx: DbClient, id: string): Promise<DssStreamRow> => {
+  const res = await tx.query(`${SELECT_STREAM_SQL} FOR UPDATE`, [id]);
+  const row = decodeFirstSqlRow(DssStreamRowSchema, res.rows, "dss_streams");
+
+  if (row === null) {
+    throw new ValidationError("stream not found");
+  }
+
+  return row;
 };
 
 export const assertDssReadAccess = async (
@@ -160,21 +173,7 @@ export const appendDssChunksTx = async (
   const addedBytes = encodedChunks.reduce((sum, buf) => sum + buf.byteLength, 0);
 
   return ctx.db.tx(async (tx) => {
-    const lockedRes = await tx.query(
-      `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,
-              content_type,chunk_count,byte_count,status,committed_message_id,
-              metadata_json,created_at,updated_at,closed_at
-         FROM dss_streams
-        WHERE id=?
-        FOR UPDATE`,
-      [input.streamId],
-    );
-
-    const locked = decodeFirstSqlRow(DssStreamRowSchema, lockedRes.rows, "dss_streams");
-
-    if (locked === null) {
-      throw new ValidationError("stream not found");
-    }
+    const locked = await lockDssStream(tx, input.streamId);
 
     if (locked.status !== "open") {
       throw new ValidationError("stream is closed");
@@ -204,5 +203,106 @@ export const appendDssChunksTx = async (
     ]);
 
     return { offset: nextOffset, totalBytes };
+  });
+};
+
+/** Closes an open stream and stores its manifest. A stream that is closed already stays as it is. */
+export const closeDssStreamTx = async (
+  ctx: PluginRuntimeContext,
+  principal: Principal,
+  streamId: string,
+): Promise<DssStreamRow> =>
+  ctx.db.tx(async (tx) => {
+    const locked = await lockDssStream(tx, streamId);
+
+    if (locked.status !== "open") {
+      return locked;
+    }
+
+    const now = new Date().toISOString();
+
+    const manifest = {
+      streamId,
+      orgId: principal.orgId,
+      actorId: principal.actorId,
+      contentType: locked.content_type,
+      chunkCount: locked.chunk_count,
+      byteCount: locked.byte_count,
+      targetStreamId: locked.target_stream_id,
+      targetStreamType: locked.target_stream_type,
+      metadata: safeJsonObject(locked.metadata_json),
+      closedAt: now,
+    };
+
+    await ctx.service.storage.put(
+      dssManifestKey(principal.orgId, streamId),
+      Buffer.from(JSON.stringify(manifest), "utf8"),
+      { contentType: "application/json" },
+    );
+
+    await tx.query("UPDATE dss_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?", [
+      now,
+      now,
+      streamId,
+    ]);
+
+    return { ...locked, status: "closed" };
+  });
+
+/**
+ * Posts all chunks as one message and marks the stream committed, in one transaction. Answers
+ * `null` for a stream that has its message already.
+ */
+export const commitDssStream = async (
+  ctx: PluginRuntimeContext,
+  principal: Principal,
+  input: {
+    readonly row: DssStreamRow;
+    readonly target: { readonly streamId: string; readonly streamType: StreamType };
+    readonly idempotencyKey: string;
+  },
+): Promise<AppendMessageSuccess | null> => {
+  const { id: streamId, org_id: orgId, chunk_count: loadedCount } = input.row;
+
+  if (input.row.committed_message_id !== null) {
+    return null;
+  }
+
+  const readChunks = async (startOffset: number, endOffset: number) =>
+    readDssChunkRange(ctx.service.storage, { orgId, streamId, startOffset, endOffset });
+
+  // The append's transaction holds the org's lock, so it only reads the chunks that came since.
+  const loaded = await readChunks(1, loadedCount);
+
+  return appendMessageFrom(ctx, principal, {
+    compose: async (tx) => {
+      const locked = await lockDssStream(tx, streamId);
+
+      if (locked.committed_message_id !== null) {
+        return null;
+      }
+
+      const chunks = [...loaded, ...(await readChunks(loadedCount + 1, locked.chunk_count))];
+
+      if (chunks.length !== locked.chunk_count) {
+        throw new Error(
+          `storage has ${chunks.length} of the ${locked.chunk_count} chunks of stream ${streamId}`,
+        );
+      }
+
+      return {
+        ...input.target,
+        parts: [{ type: "text", payload: { text: chunks.map(({ text }) => text).join("") } }],
+        idempotencyKey: input.idempotencyKey,
+      };
+    },
+    stored: async (tx, { messageId }) => {
+      const now = new Date().toISOString();
+
+      await tx.query(
+        "UPDATE dss_streams SET status='committed', committed_message_id=?, updated_at=?, closed_at=? WHERE id=?",
+        [messageId, now, now, streamId],
+      );
+    },
   });
 };

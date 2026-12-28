@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Schema } from "effect";
+import { Context, Effect, Layer, Option, Schema } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
 import type { DatabaseError, PermissionDeniedError } from "./errors.js";
@@ -20,9 +20,11 @@ import type { MessagePart, Principal, StreamType } from "./schemas.js";
 import type {
   AppendMessageInput,
   AppendMessageResult,
+  AppendMessageSuccess,
   CursorRecord,
   DomainEvent,
   MessageRecord,
+  MessageSource,
   QueryMessagesOptions,
   QueryMessagesResult,
   UnreadSummaryOptions,
@@ -74,6 +76,51 @@ const appendMessageOp = (deps: MessageDeps) =>
     yield* deps.bus.publishAll(events);
 
     return result;
+  });
+
+const isStored = (result: AppendMessageResult): result is AppendMessageSuccess =>
+  result.denied !== true;
+
+const appendMessageFromOp = (deps: MessageDeps) =>
+  Effect.fn("messages.append_from")(function* (
+    principal: Principal,
+    source: MessageSource,
+  ): Effect.fn.Return<
+    AppendMessageSuccess | null,
+    PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
+  > {
+    yield* deps.privacy.assertOrgActor(principal);
+
+    const appended = yield* deps.db.orgTx(principal.orgId, (tx) =>
+      Effect.gen(function* () {
+        const input = yield* Effect.promise(async () => source.compose(tx.rawClient));
+
+        if (input === null) {
+          return { message: null, events: [] };
+        }
+
+        const validated = yield* validateAppendInput(input);
+
+        const { result, events } = yield* appendMessageInTx(deps, tx, {
+          principal,
+          input,
+          ...validated,
+        });
+
+        // Only `autoRequestOnDeny` answers a denial, and a source can't ask for it.
+        const message = yield* Effect.fromOption(Option.liftPredicate(isStored)(result)).pipe(
+          Effect.orDie,
+        );
+
+        yield* Effect.promise(async () => source.stored(tx.rawClient, message));
+
+        return { message, events };
+      }),
+    );
+
+    yield* deps.bus.publishAll(appended.events);
+
+    return appended.message;
   });
 
 const redactMessageOp = (deps: MessageDeps) =>
@@ -166,6 +213,13 @@ export type MessageApi = {
     void,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
   >;
+  readonly appendMessageFrom: (
+    principal: Principal,
+    source: MessageSource,
+  ) => Effect.Effect<
+    AppendMessageSuccess | null,
+    PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
+  >;
   readonly redactMessage: (
     principal: Principal,
     messageId: string,
@@ -246,6 +300,7 @@ export class MessageService extends Context.Service<MessageService, MessageApi>(
     return {
       appendMessage: appendMessageOp(deps),
       editMessage: editMessageOp(deps),
+      appendMessageFrom: appendMessageFromOp(deps),
       redactMessage: redactMessageOp(deps),
       listMessages: listMessagesOp(deps),
       subscribe: subscribeOp(deps),

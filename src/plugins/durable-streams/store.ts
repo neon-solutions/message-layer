@@ -4,10 +4,10 @@ import type { DbClient } from "../../db.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { deriveStorageKey } from "../../storage.js";
 import { PermissionError, StreamTypeSchema, ValidationError } from "../../types.js";
-import type { Principal } from "../../types.js";
+import type { AppendMessageSuccess, Principal, StreamType } from "../../types.js";
 import { hasOrgCapability } from "../org-capability.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
-import { StreamStatusSchema, safeJsonObject } from "./shared.js";
+import { StreamStatusSchema, appendMessageFrom, safeJsonObject } from "./shared.js";
 
 const NullableString = Schema.NullOr(Schema.String);
 
@@ -73,19 +73,34 @@ export const DurableChunkRowSchema = Schema.Struct({
 
 export type DurableChunkRow = typeof DurableChunkRowSchema.Type;
 
+const SELECT_STREAM_SQL = `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,
+          content_type,latest_offset,status,metadata_json,backup_key,
+          committed_message_id,created_at,updated_at,closed_at
+     FROM durable_streams
+    WHERE id=?`;
+
 export const loadDurableStream = async (
   db: DbClient,
   streamId: string,
 ): Promise<DurableStreamRow | null> => {
-  const res = await db.query(
-    `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,content_type,latest_offset,status,metadata_json,backup_key,committed_message_id,created_at,updated_at,closed_at
-       FROM durable_streams
-      WHERE id=?
-      LIMIT 1`,
-    [streamId],
-  );
+  const res = await db.query(SELECT_STREAM_SQL, [streamId]);
 
   return decodeFirstSqlRow(DurableStreamRowSchema, res.rows, "durable_streams");
+};
+
+/**
+ * Appends, closes and commits of a stream take this lock, so a stream that isn't open keeps the
+ * chunks it has.
+ */
+const lockDurableStream = async (tx: DbClient, streamId: string): Promise<DurableStreamRow> => {
+  const res = await tx.query(`${SELECT_STREAM_SQL} FOR UPDATE`, [streamId]);
+  const row = decodeFirstSqlRow(DurableStreamRowSchema, res.rows, "durable_streams");
+
+  if (row === null) {
+    throw new ValidationError("stream not found");
+  }
+
+  return row;
 };
 
 export const assertDurableReadAccess = async (
@@ -154,7 +169,7 @@ export const readDurableChunks = async (
   return decodeSqlRows(DurableChunkRowSchema, res.rows, "durable_stream_chunks");
 };
 
-export const readAllDurableChunks = async (
+const readAllDurableChunks = async (
   db: DbClient,
   streamId: string,
 ): Promise<DurableChunkRow[]> => {
@@ -179,21 +194,7 @@ export const appendDurableChunksTx = async (
   },
 ): Promise<number> =>
   ctx.db.tx(async (tx) => {
-    const lockedRes = await tx.query(
-      `SELECT id,org_id,actor_id,target_stream_id,target_stream_type,
-              content_type,status,latest_offset,backup_key,committed_message_id,
-              metadata_json,created_at,updated_at,closed_at
-         FROM durable_streams
-        WHERE id=?
-        FOR UPDATE`,
-      [input.streamId],
-    );
-
-    const locked = decodeFirstSqlRow(DurableStreamRowSchema, lockedRes.rows, "durable_streams");
-
-    if (locked === null) {
-      throw new ValidationError("stream not found");
-    }
+    const locked = await lockDurableStream(tx, input.streamId);
 
     if (locked.status !== "open") {
       throw new ValidationError("stream is closed");
@@ -228,11 +229,12 @@ export const appendDurableChunksTx = async (
     return nextOffset;
   });
 
-export const backupDurableStream = async (
+const backupDurableStream = async (
+  db: DbClient,
   streamRow: DurableStreamRow,
   ctx: PluginRuntimeContext,
 ): Promise<string> => {
-  const chunks = await readAllDurableChunks(ctx.db, streamRow.id);
+  const chunks = await readAllDurableChunks(db, streamRow.id);
 
   const backupPayload = {
     stream: {
@@ -262,4 +264,83 @@ export const backupDurableStream = async (
   });
 
   return key;
+};
+
+/** Closes an open stream and stores its backup. A stream that is closed already stays as it is. */
+export const closeDurableStreamTx = async (
+  ctx: PluginRuntimeContext,
+  streamId: string,
+): Promise<DurableStreamRow> =>
+  ctx.db.tx(async (tx) => {
+    const locked = await lockDurableStream(tx, streamId);
+
+    if (locked.status !== "open") {
+      return locked;
+    }
+
+    const backupKey = await backupDurableStream(tx, locked, ctx);
+    const now = new Date().toISOString();
+
+    await tx.query(
+      "UPDATE durable_streams SET status='closed', backup_key=?, updated_at=?, closed_at=? WHERE id=?",
+      [backupKey, now, now, streamId],
+    );
+
+    return { ...locked, status: "closed", backup_key: backupKey };
+  });
+
+/**
+ * Posts all chunks as one message and marks the stream committed, in one transaction. Answers
+ * `null` for a stream that has its message already.
+ */
+export const commitDurableStream = async (
+  ctx: PluginRuntimeContext,
+  principal: Principal,
+  input: {
+    readonly streamId: string;
+    readonly target: { readonly streamId: string; readonly streamType: StreamType };
+    readonly idempotencyKey: string;
+  },
+): Promise<AppendMessageSuccess | null> =>
+  appendMessageFrom(ctx, principal, {
+    compose: async (tx) => {
+      const locked = await lockDurableStream(tx, input.streamId);
+
+      if (locked.committed_message_id !== null) {
+        return null;
+      }
+
+      const chunks = await readAllDurableChunks(tx, input.streamId);
+      const text = chunks.map((chunk) => chunk.chunk_text).join("");
+
+      return {
+        ...input.target,
+        parts: [{ type: "text", payload: { text } }],
+        idempotencyKey: input.idempotencyKey,
+      };
+    },
+    stored: async (tx, { messageId }) => {
+      const now = new Date().toISOString();
+
+      await tx.query(
+        "UPDATE durable_streams SET status='committed', committed_message_id=?, updated_at=?, closed_at=? WHERE id=?",
+        [messageId, now, now, input.streamId],
+      );
+    },
+  });
+
+/** The backup of a committed stream, which a commit that failed after its message has yet to store. */
+export const ensureDurableBackup = async (
+  row: DurableStreamRow,
+  ctx: PluginRuntimeContext,
+): Promise<string> => {
+  if (row.backup_key !== null) {
+    return row.backup_key;
+  }
+
+  const backupKey = await backupDurableStream(ctx.db, row, ctx);
+
+  await ctx.db.query("UPDATE durable_streams SET backup_key=? WHERE id=?", [backupKey, row.id]);
+
+  return backupKey;
 };
