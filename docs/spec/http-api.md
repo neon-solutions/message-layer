@@ -956,6 +956,18 @@ verification.
 
 **Response** `200` — `{ "rows": [{ "id", "eventType", "payload", "prevHash", "eventHash", "createdAt" }] }`
 
+### `GET /v1/audit/messages/:messageId/versions`
+
+What the message said before each edit, oldest first. Requires `audit:read` and
+read access to the message's stream. `replacedAt` and `replacedSeq` are the
+`editedAt` and the stream position of the edit that replaced the version. A
+redacted message has no versions.
+
+**Query** — `limit` (default 50, max 500) and `afterSeq`, the last `replacedSeq`
+of the page before.
+
+**Response** `200` — `{ "versions": [{ "parts": [{ "index", "type", "payload" }], "writtenAt", "replacedAt", "replacedSeq" }] }`
+
 ### `GET /v1/audit/verify`
 
 Recompute the hash chain and report the first inconsistent index, if any.

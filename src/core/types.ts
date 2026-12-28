@@ -33,6 +33,16 @@ export type MessageRecord = {
   parts: MessageRecordPart[];
 };
 
+/** What a message said before an edit. */
+export type MessageVersion = {
+  parts: MessageRecordPart[];
+  writtenAt: string;
+  /** The `editedAt` of the edit that replaced it. */
+  replacedAt: string;
+  /** The position of that edit in the stream. */
+  replacedSeq: number;
+};
+
 export type QueriedMessageRecord = MessageRecord & {
   streamId: string;
   streamType: StreamType;

@@ -68,8 +68,8 @@ A record in a stream. A message has:
 
 Every read returns the latest version. The author can replace the parts with an
 edit, and the author or a moderator can redact the message, which removes them.
-Either way the message keeps its id, `streamSeq` and `createdAt`. Earlier
-versions are not kept.
+Either way the message keeps its id, `streamSeq` and `createdAt`. Auditors
+can read what a message said before an edit until it is redacted.
 
 An edit and a redaction are events of their own. Each takes the next position in
 the stream, so a client that follows the stream receives `message.edited` or

@@ -179,6 +179,13 @@ export const CursorSchema = Schema.Struct({
   updatedAt: Schema.String,
 });
 
+export const MessageVersionSchema = Schema.Struct({
+  parts: Schema.Array(MessageRecordPartSchema).pipe(Schema.mutable),
+  writtenAt: Schema.String,
+  replacedAt: Schema.String,
+  replacedSeq: Schema.Finite,
+});
+
 export const AuditRowSchema = Schema.Struct({
   id: Schema.String,
   eventType: EventTypeSchema,

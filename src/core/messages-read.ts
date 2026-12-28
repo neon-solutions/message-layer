@@ -13,8 +13,8 @@ import type { Principal, StreamType } from "./schemas.js";
 import type { CursorRecord, DomainEvent, MessageRecord } from "./types.js";
 import { parseJsonRecord, requireStorableInteger } from "./utils.js";
 
-const DEFAULT_LIST_LIMIT = 50;
-const MAX_LIST_LIMIT = 500;
+export const DEFAULT_LIST_LIMIT = 50;
+export const MAX_LIST_LIMIT = 500;
 
 const ListedMessageRowSchema = Schema.Struct({
   id: Schema.String,

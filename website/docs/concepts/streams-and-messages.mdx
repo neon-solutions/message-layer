@@ -81,7 +81,9 @@ Message appends are idempotent on the tuple `(orgId, streamId, actorId, idempote
 
 ## Edits
 
-The author replaces a message's parts with `POST /v1/messages/:messageId/edit`. Every read then returns the latest version with `editedAt` set. Earlier versions are not kept. The message keeps its `streamSeq` and doesn't become unread again.
+The author replaces a message's parts with `POST /v1/messages/:messageId/edit`. Every read then returns the latest version with `editedAt` set. The message keeps its `streamSeq` and doesn't become unread again.
+
+Earlier versions stay readable for [auditors](/reference/artifacts-and-audit#get-v1auditmessagesmessageidversions) who have the `audit:read` scope and access to the channel or thread. To remove something that should never have been posted, such as a token, redact the message, which deletes every version.
 
 The edit is an event at the next position of the stream. A client that follows the stream gets `message.appended` and later `message.edited`, and [reads the message again](/concepts/events-and-audit#edits-and-redactions).
 

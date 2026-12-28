@@ -94,7 +94,7 @@ Soft-deletes an artifact and emits `artifact.deleted`. Allowed for the uploader 
 
 ## Audit log
 
-Both audit endpoints are read-only and require the `audit:read` scope on `x-principal`.
+The audit endpoints are read-only and require the `audit:read` scope on `x-principal`.
 
 ### `GET /v1/audit/rows`
 
@@ -123,6 +123,34 @@ Exports rows from the per-org hash-chained audit log.
   ]
 }
 ```
+
+### `GET /v1/audit/messages/:messageId/versions`
+
+Returns what a message said before each edit, oldest first. The caller also needs read access to the message's channel or thread. `replacedAt` is the `editedAt` in the audit row of the edit that replaced the version, and `replacedSeq` is the position of that edit in the stream.
+
+**Query parameters**
+
+| Param | Type | Default | Description |
+| --- | --- | --- | --- |
+| `afterSeq` | `integer` | `0` | The last `replacedSeq` of the page before |
+| `limit` | `integer` | `50` (max `500`) | Maximum versions returned |
+
+**Response `200`**
+
+```json
+{
+  "versions": [
+    {
+      "parts": [{ "index": 0, "type": "text", "payload": { "text": "Deploy at 5pm" } }],
+      "writtenAt": "2026-06-15T18:06:00.000Z",
+      "replacedAt": "2026-06-15T18:09:00.000Z",
+      "replacedSeq": 14
+    }
+  ]
+}
+```
+
+Redacting the message, or deleting its channel or org, deletes its versions. They are stored outside the hash chain, so `GET /v1/audit/verify` covers who edited what and when, but not these texts. Edits made before version 0.5.0 have no versions.
 
 ### `GET /v1/audit/verify`
 

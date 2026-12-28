@@ -10,6 +10,7 @@ export type {
   MessageQueryFilter,
   MessageQueryScope,
   MessageRecord,
+  MessageVersion,
   Principal,
   QueriedMessageRecord,
   QueryMessagesOptions,

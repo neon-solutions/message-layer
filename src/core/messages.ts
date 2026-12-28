@@ -10,6 +10,8 @@ import { editMessageOp } from "./messages-edit.js";
 import { decodeMessageParts } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
+import { deleteVersionsInTx, messageVersionsOp } from "./messages-versions.js";
+import type { MessageVersionsOptions } from "./messages-versions.js";
 import type { MessageDeps } from "./messages-read.js";
 import { appendMessageInTx, nextSeqTx, runGuard } from "./messages-write.js";
 import type { WriteOptions } from "./messages-write.js";
@@ -24,6 +26,7 @@ import type {
   CursorRecord,
   DomainEvent,
   MessageRecord,
+  MessageVersion,
   MessageSource,
   QueryMessagesOptions,
   QueryMessagesResult,
@@ -172,6 +175,7 @@ const redactMessageOp = (deps: MessageDeps) =>
         );
         yield* tx.query("DELETE FROM message_parts WHERE message_id=?", [messageId]);
         yield* tx.query("DELETE FROM message_targets WHERE message_id=?", [messageId]);
+        yield* deleteVersionsInTx(tx, messageId);
 
         const redacted = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
@@ -226,6 +230,14 @@ export type MessageApi = {
     reason?: string,
   ) => Effect.Effect<
     void,
+    PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
+  >;
+  readonly messageVersions: (
+    principal: Principal,
+    messageId: string,
+    options?: MessageVersionsOptions,
+  ) => Effect.Effect<
+    MessageVersion[],
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
   >;
   readonly listMessages: (
@@ -302,6 +314,7 @@ export class MessageService extends Context.Service<MessageService, MessageApi>(
       editMessage: editMessageOp(deps),
       appendMessageFrom: appendMessageFromOp(deps),
       redactMessage: redactMessageOp(deps),
+      messageVersions: messageVersionsOp(deps),
       listMessages: listMessagesOp(deps),
       subscribe: subscribeOp(deps),
       updateCursor: updateCursorOp(deps),

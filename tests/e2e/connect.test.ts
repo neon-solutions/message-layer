@@ -402,6 +402,11 @@ describe("edits and redactions", () => {
       ]);
     });
     expect(JSON.stringify(await globex.service.auditRows(globex.orgId))).not.toContain("leaked a token");
+    const [corrected] = await read(globex);
+    const auditor = { ...globex.admin, scopes: ["audit:read"] };
+    expect(await globex.service.messageVersions(auditor, corrected!.id)).toMatchObject([
+      { parts: [{ payload: { text: "Which plna?" } }] },
+    ]);
 
     const [received] = await read(globex);
     const replies = await globexServer.service.createThread(globex.admin, globex.channelId, received!.id);
@@ -420,6 +425,7 @@ describe("edits and redactions", () => {
       expect(texts(await read(acme, thread!.id))).toEqual(["Enterprise, sorry."]);
       expect(await read(globex)).toMatchObject([{ redacted: true }, { redacted: true }]);
     });
+    expect(await globex.service.messageVersions(auditor, corrected!.id)).toEqual([]);
 
     for (const side of [acme, globex]) {
       expect(await side.service.verifyAuditChain(side.orgId)).toMatchObject({ valid: true });

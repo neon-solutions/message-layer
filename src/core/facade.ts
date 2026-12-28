@@ -17,6 +17,7 @@ import type { GrantLookupInput } from "./grants-ops.js";
 import { GrantService } from "./grants.js";
 import { buildMessageLayerLive } from "./layer.js";
 import type { MessageLayerServices } from "./layer.js";
+import type { MessageVersionsOptions } from "./messages-versions.js";
 import type { WriteOptions } from "./messages-write.js";
 import { MessageService } from "./messages.js";
 import { OrgService } from "./orgs.js";
@@ -239,12 +240,7 @@ export class MessageLayer {
     );
   }
 
-  public async updateCursor(
-    principal: Principal,
-    streamId: string,
-    lastSeenSeq: number,
-    lastAckSeq: number,
-  ) {
+  public async updateCursor(principal: Principal, streamId: string, lastSeenSeq: number, lastAckSeq: number) {
     return this.runEffect(
       Effect.flatMap(MessageService, (svc) =>
         svc.updateCursor(principal, streamId, lastSeenSeq, lastAckSeq),
@@ -449,6 +445,10 @@ export class MessageLayer {
     return this.runEffect(
       Effect.flatMap(CommandService, (svc) => svc.deleteCommand(principal, commandId)),
     );
+  }
+
+  public async messageVersions(principal: Principal, messageId: string, options?: MessageVersionsOptions) {
+    return this.runEffect(Effect.flatMap(MessageService, (svc) => svc.messageVersions(principal, messageId, options)));
   }
 
   public async auditRows(

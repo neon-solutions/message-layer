@@ -567,6 +567,25 @@ type AuditRow = {
 };
 ```
 
+#### `fetchMessageVersions(messageId: string, options?): Promise<MessageVersion[]>`
+
+What the message said before each edit, oldest first. Requires `audit:read` scope
+and read access to the message's stream. Empty after a redaction.
+
+```typescript
+// options
+{ afterSeq?: number; limit?: number }
+```
+
+```typescript
+type MessageVersion = {
+  parts: MessageRecordPart[];
+  writtenAt: string;
+  replacedAt: string;
+  replacedSeq: number; // pass the last one as afterSeq for the next page
+};
+```
+
 ---
 
 ### Memory (memory plugin)
