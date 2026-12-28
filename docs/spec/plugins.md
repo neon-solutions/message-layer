@@ -328,7 +328,7 @@ See [http-api.md](./http-api.md) for full request/response shapes.
 
 ### `search`
 
-Privacy-aware lexical search across the core entities the message-layer
+Privacy-aware search by keyword, and optionally by meaning, across the core entities the message-layer
 manages: actors (`human` / `agent` / `app`), channels, threads, messages
 (including threaded messages), and — when the `memory` plugin is enabled
 — derived memory units. The plugin owns its own `search_documents` table
@@ -338,6 +338,7 @@ manages: actors (`human` / `agent` / `app`), channels, threads, messages
 |--------------------------------|------------------------------------|
 | `membership.updated` (org)     | upsert `actor` document            |
 | `channel.created`              | upsert `channel` document          |
+| `audit.logged` (`channel.deleted`) | delete the documents of the channel and its threads |
 | `thread.created`               | upsert `thread` document           |
 | `message.appended`             | upsert `message` document          |
 | `message.edited`               | replace the `message` document, delete `memory` documents made from the old version |
@@ -349,6 +350,19 @@ methods used by the rest of the system (`assertCanReadStream`, org
 membership checks). Promoted memory is readable across streams the way
 the core promotion contract requires, but private message and thread
 content never leaks.
+
+`searchPlugin({ index })` takes the index that ranks the documents:
+
+| Index | Keyword search | Search by meaning, with `{ embedder }` |
+|---|---|---|
+| `postgresSearch()` (default) | Postgres full-text search on any Postgres or PGlite, ranked like BM25 | pgvector 0.8+ (HNSW) |
+| `lakebaseSearch()` | BM25 with `lakebase_text` on Neon and Databricks Lakebase, Postgres 16+ | `lakebase_vector` (ANN) |
+
+With an `embedder`, such as `openAiEmbedder({ baseUrl, apiKey, model, dimensions })`,
+the text of messages and memory units is sent to that provider in the
+background, and both rankings are combined with reciprocal rank fusion.
+`SearchIndexFactory` and `Embedder` are the contracts for other engines
+and providers.
 
 **Routes added:**
 

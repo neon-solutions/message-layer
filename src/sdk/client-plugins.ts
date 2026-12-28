@@ -33,6 +33,7 @@ const MemorySearchResponseSchema = Schema.Struct({
 const SearchResponseSchema = Schema.Struct({
   query: Schema.String,
   hits: Schema.Array(SearchHitSchema),
+  degraded: Schema.Boolean,
 });
 
 const SearchSuggestResponseSchema = Schema.Struct({
@@ -127,7 +128,7 @@ export const searchEntities = async (
     readonly actorType?: "human" | "agent" | "app";
     readonly limit?: number;
   },
-): Promise<{ query: string; hits: SearchHit[] }> => {
+): Promise<{ query: string; hits: SearchHit[]; degraded: boolean }> => {
   const params = new URLSearchParams({ q: query });
 
   if (options?.entityTypes !== undefined && options.entityTypes.length > 0) {
@@ -151,7 +152,7 @@ export const searchEntities = async (
     SearchResponseSchema,
   );
 
-  return { query: result.query, hits: [...result.hits] };
+  return { query: result.query, hits: [...result.hits], degraded: result.degraded };
 };
 
 export const suggestEntities = async (

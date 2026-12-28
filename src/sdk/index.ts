@@ -389,7 +389,7 @@ export class MessageLayerClient {
       readonly actorType?: "human" | "agent" | "app";
       readonly limit?: number;
     },
-  ): Promise<{ query: string; hits: SearchHit[] }> {
+  ): Promise<{ query: string; hits: SearchHit[]; degraded: boolean }> {
     return searchEntities(this.transport, query, options);
   }
 

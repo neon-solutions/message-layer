@@ -82,7 +82,7 @@ src/
   plugins.ts            Plugin runtime + all built-in plugin factories
   plugins/              Individual plugin implementations
     memory.ts
-    search.ts
+    search.ts           The plugin, and its indexes in search/ (Postgres, Lakebase)
     webhooks.ts
     durable-streams.ts
     durable-streams-storage.ts
@@ -98,6 +98,8 @@ tests/
   e2e/                  Full-stack tests across HTTP + WS + plugins
   oracles/              Property tests that compare the core with a small model (@tanstack/oracles)
   postgres/             Overlapping transactions on a real Postgres server
+
+bench/                  Search quality and speed on a public benchmark (see bench/README.md)
 
 clients/
   terminal/             Interactive REPL and smoke-test runner

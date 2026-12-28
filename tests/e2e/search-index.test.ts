@@ -1,0 +1,439 @@
+import { vector } from "@electric-sql/pglite/vector";
+import { afterEach, describe, expect, test } from "vitest";
+import { createPgliteDatabase, type SqlDatabase } from "../../src/db.js";
+import { lakebaseSearch, openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
+import type { Embedder, SearchIndexFactory } from "../../src/plugins/search.js";
+import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
+import { MessageLayerClient } from "../../src/sdk/index.js";
+import { rebuiltDialect } from "../helpers/rebuilt-dialect.js";
+import { startServer, type RunningServer } from "../../src/server-runtime.js";
+import type { Principal } from "../../src/types.js";
+import { EMBEDDING_DIMENSIONS, startEmbeddingsServer, type EmbeddingsServer } from "../helpers/embeddings-server.js";
+
+const cleanups: (() => Promise<void>)[] = [];
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).toReversed()) await cleanup();
+});
+
+const embeddings = async (): Promise<EmbeddingsServer> => {
+  const server = await startEmbeddingsServer();
+  cleanups.push(server.close);
+  return server;
+};
+
+const database = async (): Promise<SqlDatabase> => {
+  const db = await createPgliteDatabase("memory://", { extensions: { vector } });
+  cleanups.push(async () => db.close?.());
+  return db;
+};
+
+const embedder = (server: EmbeddingsServer, options: Partial<Parameters<typeof openAiEmbedder>[0]> = {}): Embedder =>
+  openAiEmbedder({
+    baseUrl: server.baseUrl,
+    apiKey: "test-key",
+    model: "test-model",
+    dimensions: EMBEDDING_DIMENSIONS,
+    ...options,
+  });
+
+type Setup = {
+  server: RunningServer;
+  close: () => Promise<void>;
+  logs: string[];
+  settled: () => Promise<void>;
+  principal: Principal;
+  say: (text: string, streamId?: string) => Promise<string>;
+  channel: (name: string, visibility?: "public" | "private") => Promise<string>;
+  search: (q: string, as?: Principal, params?: Record<string, string>) => Promise<{ found: string[]; degraded: boolean }>;
+};
+
+const start = async (db: SqlDatabase, createIndex: SearchIndexFactory, orgId?: string): Promise<Setup> => {
+  const logs: string[] = [];
+  let settled = async (): Promise<void> => undefined;
+  const server = await startServer({
+    port: 0,
+    db,
+    logger: (line) => logs.push(line),
+    config: {
+      port: 0,
+      storage: { adapter: "pglite", path: "memory://" },
+      artifacts: { kind: "memory" },
+      plugins: [
+        searchPlugin({
+          index: async (ctx) => {
+            const index = await createIndex(ctx);
+            settled = index.settled;
+            return index;
+          },
+        }),
+      ],
+    },
+  });
+  let closed: Promise<void> | undefined;
+  const close = async (): Promise<void> => (closed ??= server.close());
+  cleanups.push(close);
+
+  const org = orgId ?? (await server.service.createOrg("Acme"));
+  const principal: Principal = {
+    actorId: await server.service.createActor(org, "human", "Ada"),
+    orgId: org,
+    scopes: ["channel:create", "channel:admin", "thread:create", "message:append"],
+    provider: "test",
+  };
+  const channel: Setup["channel"] = async (name, visibility = "public") =>
+    server.service.createChannel(principal, name, visibility);
+  const general = await channel(`general-${logs.length}-${principal.actorId.slice(0, 6)}`);
+
+  return {
+    server,
+    close,
+    logs,
+    settled: async () => settled(),
+    principal,
+    channel,
+    say: async (text, streamId = general) => {
+      const { messageId } = await server.service.appendMessage(principal, {
+        streamId,
+        streamType: "channel",
+        idempotencyKey: crypto.randomUUID(),
+        parts: [{ type: "text", payload: { text } }],
+      });
+      return messageId;
+    },
+    search: async (q, as = principal, params = {}) => {
+      const response = await fetch(
+        `${server.address}/v1/search?${new URLSearchParams({ q, entityTypes: "message", ...params })}`,
+        { headers: { "x-principal": JSON.stringify(as) } },
+      );
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { hits: { entityId: string }[]; degraded: boolean };
+      return { found: body.hits.map((hit) => hit.entityId), degraded: body.degraded };
+    },
+  };
+};
+
+const vectorsOf = async (db: SqlDatabase) => {
+  const { rows } = await db.query(
+    `SELECT body, embedding IS NOT NULL AS embedded FROM search_documents
+      WHERE entity_type = 'message' ORDER BY body`,
+  );
+  return Object.fromEntries(rows.map((row) => [row.body, row.embedded]));
+};
+
+describe("keyword search", () => {
+  test("a rare word outweighs common ones, and a short message a long one", async () => {
+    const { say, search } = await start(await database(), postgresSearch());
+    await Promise.all(Array.from({ length: 8 }, async (_, i) => say(`deploy the release number ${i}`)));
+    const rare = await say("the kestrel migration needs a deploy");
+    const long = await say(`kestrel ${"and many other words about nothing in particular ".repeat(20)}`);
+
+    await expect.poll(async () => (await search("deploy kestrel")).found.length).toBe(10);
+    const { found, degraded } = await search("deploy kestrel");
+    expect(found[0]).toBe(rare);
+    expect(found.slice(0, 2)).toContain(long);
+    expect(degraded).toBe(false);
+  });
+
+  test("finds every text part, words with quotes and backslashes, and only what is readable", async () => {
+    const { channel, say, search, server, principal } = await start(await database(), postgresSearch());
+    const secret = await channel("secret", "private");
+    await say("zebra plans", secret);
+    const { messageId } = await server.service.appendMessage(principal, {
+      streamId: secret,
+      streamType: "channel",
+      idempotencyKey: "parts",
+      parts: [
+        { type: "text", payload: { text: "first part" } },
+        { type: "text", payload: { text: "it's in C:\\temp\\o'brien" } },
+      ],
+    });
+    await expect.poll(async () => (await search("o'brien")).found).toEqual([messageId]);
+    expect((await search("C:\\temp\\o'brien")).found).toEqual([messageId]);
+    expect((await search("the and of")).found).toEqual([]);
+
+    const outsider = { ...principal, actorId: await server.service.createActor(principal.orgId, "human", "Out") };
+    expect((await search("zebra", outsider)).found).toEqual([]);
+    expect((await search("zebra")).found).toHaveLength(1);
+  });
+
+  test("deleting a channel removes its text from the index", async () => {
+    const db = await database();
+    const { channel, search, server, principal } = await start(db, postgresSearch());
+    const doomed = await channel("doomed");
+    const { messageId } = await server.service.appendMessage(principal, {
+      streamId: doomed,
+      streamType: "channel",
+      idempotencyKey: "parent",
+      parts: [{ type: "text", payload: { text: "narwhal sighting" } }],
+    });
+    const thread = await server.service.createThread(principal, doomed, messageId, "public");
+    await server.service.appendMessage(principal, {
+      streamId: thread,
+      streamType: "thread",
+      idempotencyKey: "reply",
+      parts: [{ type: "text", payload: { text: "another narwhal" } }],
+    });
+    await expect.poll(async () => (await search("narwhal")).found).toHaveLength(2);
+
+    await server.service.deleteChannel({ ...principal, scopes: [...principal.scopes, "org:admin"] }, doomed);
+    await expect
+      .poll(async () => (await db.query("SELECT 1 FROM search_documents WHERE body LIKE '%narwhal%'")).rows)
+      .toEqual([]);
+  });
+
+  test("the SDK returns hits with highlights and whether search was degraded", async () => {
+    const { say, search, server, principal } = await start(await database(), postgresSearch());
+    await say(`${"filler words ".repeat(30)} the ocelot arrived ${"more filler ".repeat(30)}`);
+    await expect.poll(async () => (await search("ocelot")).found).toHaveLength(1);
+
+    const client = new MessageLayerClient({ baseUrl: server.address, principal });
+    const result = await client.search("ocelot", { entityTypes: ["message"] });
+    expect(result.degraded).toBe(false);
+    expect(result.hits[0]?.highlights.join(" ")).toContain("ocelot arrived");
+    expect(result.hits[0]?.snippet).toHaveLength(158);
+  });
+});
+
+describe("requests", () => {
+  test("refuses requests without a principal, a query, or an actor of the org", async () => {
+    const { principal, server } = await start(await database(), postgresSearch());
+    const other = await server.service.createActor(await server.service.createOrg("Other"), "human", "Out");
+    const status = async (path: string, as?: Principal) =>
+      (await fetch(`${server.address}${path}`, { headers: as ? { "x-principal": JSON.stringify(as) } : {} })).status;
+
+    for (const path of ["/v1/search", "/v1/search/suggest"]) {
+      expect(await status(`${path}?q=ada`)).toBe(401);
+      expect(await status(path, principal)).toBe(400);
+      expect(await status(`${path}?q=ada&limit=0`, principal)).toBe(400);
+      expect(await status(`${path}?q=ada`, { ...principal, actorId: other })).toBe(403);
+    }
+  });
+
+  test("filters by type, stream and actor type, and limits suggestions", async () => {
+    const { channel, principal, say, search, server } = await start(await database(), postgresSearch());
+    const bot = await server.service.createActor(principal.orgId, "agent", "Ada Bot");
+    const quiet = await channel("quiet");
+    await say("ada spoke");
+    const there = await say("ada wrote", quiet);
+    await expect.poll(async () => (await search("ada")).found).toHaveLength(2);
+
+    expect((await search("ada", principal, { streamId: quiet })).found).toEqual([there]);
+    await expect
+      .poll(async () => (await search("ada", principal, { entityTypes: "actor, nonsense,", actorType: "agent" })).found)
+      .toEqual([bot]);
+    expect((await search("ada", principal, { entityTypes: "", actorType: "robot" })).found).toHaveLength(4);
+
+    const client = new MessageLayerClient({ baseUrl: server.address, principal });
+    expect((await client.searchSuggest("ada", { limit: 1 })).suggestions).toHaveLength(1);
+    expect((await client.searchSuggest("bot")).suggestions).toEqual([
+      { entityType: "actor", entityId: bot, label: "Ada Bot", actorType: "agent" },
+    ]);
+  });
+
+  test("fails when it can't check who may read a hit", async () => {
+    const { principal, say, server } = await start(await database(), async ({ db }) => ({
+      search: async () => {
+        const { rows } = await db.query("SELECT id FROM search_documents WHERE entity_type = 'message'");
+        await db.query("ALTER TABLE channels RENAME TO lost");
+        return { documents: rows.map((row) => ({ documentId: String(row.id), score: 1 })), degraded: false };
+      },
+      documentsChanged: () => undefined,
+      settled: async () => undefined,
+      dispose: async () => undefined,
+    }));
+    await say("open");
+    await expect.poll(async () => (await server.db.query("SELECT 1 FROM search_documents WHERE body = 'open'")).rows).toHaveLength(1);
+    const response = await fetch(`${server.address}/v1/search?q=open`, {
+      headers: { "x-principal": JSON.stringify(principal) },
+    });
+    expect(response.status).toBe(500);
+  });
+
+  test("an index that ignores what a principal may read leaks nothing", async () => {
+    const { channel, principal, say, search, server } = await start(await database(), async ({ db }) => ({
+      search: async () => {
+        const { rows } = await db.query("SELECT id FROM search_documents ORDER BY id");
+        const ids = [...rows.map((row) => String(row.id)), "gone"];
+        return { documents: ids.map((documentId) => ({ documentId, score: 1 })), degraded: false };
+      },
+      documentsChanged: () => undefined,
+      settled: async () => undefined,
+      dispose: async () => undefined,
+    }));
+    const secret = await channel("secret", "private");
+    const [hidden, open] = [await say("hidden", secret), await say("open")];
+    await expect.poll(async () => (await search("anything")).found).toEqual(expect.arrayContaining([hidden, open]));
+
+    const outsider = { ...principal, actorId: await server.service.createActor(principal.orgId, "human", "Out") };
+    const { found } = await search("anything", outsider);
+    expect(found).toContain(open);
+    expect(found).not.toContain(hidden);
+    expect(found).not.toContain(secret);
+  });
+});
+
+describe("hybrid search", () => {
+  test("finds a message by meaning, and keeps private ones private", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const { channel, principal, say, search, server, settled } = await start(
+      db,
+      postgresSearch({ embedder: embedder(provider, { queryPrefix: "Query: " }) }),
+    );
+    const secret = await channel("secret", "private");
+    const [automobile, puppy, hidden] = [
+      await say("the automobile is parked outside"),
+      await say("our puppy sleeps"),
+      await say("the board buys an automobile", secret),
+    ];
+    await expect.poll(async () => Object.values(await vectorsOf(db))).toEqual([true, true, true]);
+    await settled();
+
+    const mine = await search("car");
+    expect(mine.degraded).toBe(false);
+    expect(new Set(mine.found.slice(0, 2))).toEqual(new Set([automobile, hidden]));
+    expect(mine.found.at(-1)).toBe(puppy);
+
+    const outsider = { ...principal, actorId: await server.service.createActor(principal.orgId, "human", "Out") };
+    expect((await search("car", outsider)).found).toEqual([automobile, puppy]);
+    expect(provider.requests.at(-1)).toEqual({
+      model: "test-model",
+      input: ["Query: car"],
+      authorization: "Bearer test-key",
+    });
+  });
+
+  test("gives keyword results and says so while the provider is down, then catches up", async () => {
+    const provider = await embeddings();
+    provider.intercept = () => ({ status: 429, body: "slow down" });
+    const db = await database();
+    const { logs, say, search } = await start(db, postgresSearch({ embedder: embedder(provider) }));
+    const automobile = await say("the automobile is parked outside");
+
+    await expect.poll(async () => (await search("automobile")).found).toEqual([automobile]);
+    expect(await search("car")).toEqual({ found: [], degraded: true });
+    expect(logs).toContainEqual(expect.stringContaining("searched by keyword only"));
+    await expect.poll(() => logs).toContainEqual(expect.stringContaining("indexing failed, trying again in 30 s"));
+
+    provider.intercept = () => undefined;
+    await say("our puppy sleeps");
+    await expect.poll(async () => (await search("car")).found[0]).toBe(automobile);
+  });
+
+  test("a text that the provider refuses is found by keyword, and doesn't hold up the others", async () => {
+    const provider = await embeddings();
+    provider.intercept = (input) =>
+      input.some((text) => text.includes("forbidden")) ? { status: 400, body: "refused" } : undefined;
+    const db = await database();
+    const before = await start(db, postgresSearch());
+    const forbidden = await before.say("a forbidden automobile");
+    const automobile = await before.say("an automobile");
+    await expect.poll(async () => (await before.search("automobile")).found).toHaveLength(2);
+
+    const { logs, search } = await start(db, postgresSearch({ embedder: embedder(provider) }), before.principal.orgId);
+    await expect.poll(async () => await vectorsOf(db)).toEqual({ "a forbidden automobile": false, "an automobile": true });
+    await expect.poll(() => logs).toContainEqual(expect.stringContaining("is found by keyword only: embeddings request failed: HTTP 400"));
+    expect((await search("car")).found).toEqual([automobile]);
+    expect((await search("forbidden")).found).toContain(forbidden);
+  });
+
+  test("another model embeds every document again, the same one none", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const first = await start(db, postgresSearch({ embedder: embedder(provider) }));
+    await first.say("the automobile is parked outside");
+    await expect.poll(async () => Object.values(await vectorsOf(db))).toEqual([true]);
+    await first.close();
+    const documents = () => provider.requests.map((request) => `${request.model}: ${request.input.join()}`);
+    expect(documents()).toEqual(["test-model: the automobile is parked outside"]);
+
+    const reopened = await start(db, postgresSearch({ embedder: embedder(provider) }), first.principal.orgId);
+    await reopened.settled();
+    expect(documents()).toHaveLength(1);
+
+    const other = await start(
+      db,
+      postgresSearch({ embedder: embedder(provider, { model: "other", batchSize: 1, maxInputChars: 14 }) }),
+      first.principal.orgId,
+    );
+    await other.settled();
+    expect(documents().slice(1)).toEqual(["other: the automobile"]);
+    expect((await other.search("car")).found).toHaveLength(1);
+  });
+
+  test("stopping the server stops the embedding of a backlog", async () => {
+    const provider = await embeddings();
+    const db = await database();
+    const before = await start(db, postgresSearch());
+    await Promise.all(Array.from({ length: 12 }, async (_, i) => before.say(`automobile ${i}`)));
+    await expect.poll(async () => (await before.search("automobile")).found).toHaveLength(12);
+
+    const { close, logs } = await start(
+      db,
+      postgresSearch({
+        embedder: {
+          ...embedder(provider),
+          batchSize: 1,
+          embed: async (_texts, _input, signal) =>
+            new Promise((_, reject) => {
+              signal.addEventListener("abort", () => reject(new Error("aborted")));
+            }),
+        },
+      }),
+      before.principal.orgId,
+    );
+    await close();
+    expect(logs.filter((line) => line.includes("indexing failed"))).toEqual([]);
+  });
+
+  test.each([
+    ["{}", "unexpected embeddings response"],
+    [JSON.stringify({ data: [] }), "expected 1 embeddings with 4 dimensions from test-model/4/6000, got 0 with 0"],
+    [JSON.stringify({ data: [{ index: 0, embedding: [1] }] }), "got 1 with 1"],
+  ])("reports a provider that answers %s", async (body, message) => {
+    const provider = await embeddings();
+    provider.intercept = () => ({ status: 200, body });
+    const { logs, search } = await start(await database(), postgresSearch({ embedder: embedder(provider) }));
+
+    expect(await search("car")).toEqual({ found: [], degraded: true });
+    expect(logs).toContainEqual(expect.stringContaining(message));
+  });
+});
+
+describe("index maintenance", () => {
+  // PGlite can't rebuild an index concurrently. tests/postgres/search-index.test.ts has the case that works.
+  test("a failed rebuild is reported and tried again", async () => {
+    const db = await database();
+    const { logs, say, search, settled } = await start(db, async (ctx) =>
+      createSqlSearchIndex(ctx, rebuiltDialect, undefined),
+    );
+    const failures = () => logs.filter((line) => line.includes("[search] indexing failed, trying again in 30 s"));
+
+    await say("lynx");
+    await expect.poll(failures).not.toEqual([]);
+    const before = failures().length;
+    await say("another lynx");
+    await expect.poll(async () => (await search("lynx")).found).toHaveLength(2);
+    await settled();
+    expect(failures().length).toBeGreaterThan(before);
+  });
+
+  test("goes on with the next message after one couldn't be indexed", async () => {
+    const db = await database();
+    const { say, search } = await start(db, postgresSearch());
+    const indexed = async (body: string) =>
+      (await db.query("SELECT 1 FROM search_documents WHERE body = ?", [body])).rows.length;
+
+    await db.query("ALTER TABLE search_documents ADD CONSTRAINT no_lynx CHECK (body <> 'lynx')");
+    await say("lynx");
+    const next = await say("ocelot");
+
+    await expect.poll(async () => (await search("ocelot")).found).toEqual([next]);
+    expect(await indexed("lynx")).toBe(0);
+  });
+
+  test("Lakebase search says which extension the database lacks", async () => {
+    await expect(start(await database(), lakebaseSearch())).rejects.toThrow("lakebase_text");
+  });
+});

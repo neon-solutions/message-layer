@@ -1,0 +1,104 @@
+import { Client } from "pg";
+import { expect, test } from "vitest";
+import { createPostgresDatabase } from "../../src/db.js";
+import { postgresSearch, searchPlugin } from "../../src/plugins/search.js";
+import type { SearchIndexFactory } from "../../src/plugins/search.js";
+import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
+import { startServer } from "../../src/server-runtime.js";
+import type { Principal } from "../../src/types.js";
+import { rebuiltDialect } from "../helpers/rebuilt-dialect.js";
+
+const url = process.env.POSTGRES_TEST_URL;
+
+const withServer = async (
+  createIndex: SearchIndexFactory,
+  run: (setup: {
+    say: (text: string) => Promise<void>;
+    count: (q: string) => Promise<number>;
+    file: () => Promise<unknown>;
+    logs: string[];
+  }) => Promise<void>,
+): Promise<void> => {
+  if (url === undefined || url.length === 0) {
+    throw new Error("set POSTGRES_TEST_URL to an empty Postgres database (see CONTRIBUTING.md)");
+  }
+
+  // The other tests leave documents in the database, and this one counts them.
+  const schema = `search_${crypto.randomUUID().replaceAll("-", "")}`;
+  const admin = new Client({ connectionString: url });
+  await admin.connect();
+  await admin.query(`CREATE SCHEMA ${schema}`);
+  const own = new URL(url);
+  own.searchParams.set("options", `-c search_path=${schema}`);
+  const db = await createPostgresDatabase(own.href);
+  const logs: string[] = [];
+  const server = await startServer({
+    port: 0,
+    db,
+    logger: (line) => logs.push(line),
+    config: {
+      port: 0,
+      storage: { adapter: "postgres", path: url },
+      artifacts: { kind: "memory" },
+      plugins: [searchPlugin({ index: createIndex })],
+    },
+  });
+
+  try {
+    const orgId = await server.service.createOrg("Acme");
+    const principal: Principal = {
+      actorId: await server.service.createActor(orgId, "human", "Ada"),
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "test",
+    };
+    const streamId = await server.service.createChannel(principal, "general", "public");
+
+    await run({
+      logs,
+      say: async (text) => {
+        await server.service.appendMessage(principal, {
+          streamId,
+          streamType: "channel",
+          idempotencyKey: crypto.randomUUID(),
+          parts: [{ type: "text", payload: { text } }],
+        });
+      },
+      count: async (q) => {
+        const response = await fetch(`${server.address}/v1/search?${new URLSearchParams({ q, entityTypes: "message" })}`, {
+          headers: { "x-principal": JSON.stringify(principal) },
+        });
+        return ((await response.json()) as { hits: unknown[] }).hits.length;
+      },
+      file: async () =>
+        (await db.query("SELECT relfilenode FROM pg_class WHERE oid = to_regclass('idx_search_documents_text')")).rows[0]
+          ?.relfilenode,
+    });
+  } finally {
+    await server.close();
+    await db.close?.();
+    await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+    await admin.end();
+  }
+};
+
+test("search indexes and finds messages that arrive at once", async () => {
+  await withServer(postgresSearch(), async ({ count, say }) => {
+    await Promise.all(Array.from({ length: 10 }, async (_, i) => say(`lynx ${i}`)));
+    await expect.poll(async () => count("lynx")).toBe(10);
+  });
+});
+
+test("an index that keeps old statistics is rebuilt once the documents doubled", async () => {
+  await withServer(
+    async (ctx) => createSqlSearchIndex(ctx, rebuiltDialect, undefined),
+    async ({ count, file, logs, say }) => {
+      const before = await file();
+
+      await Promise.all(Array.from({ length: 40 }, async (_, i) => say(`ocelot ${i}`)));
+      await expect.poll(async () => count("ocelot")).toBe(20);
+      await expect.poll(file, { timeout: 10_000 }).not.toBe(before);
+      expect(logs.filter((line) => line.startsWith("[search]"))).toEqual([]);
+    },
+  );
+});

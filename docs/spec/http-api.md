@@ -632,8 +632,8 @@ The `search` plugin ships in `src/plugins/search.ts` and enables two
 routes when added to `config.plugins`. It maintains a derived index of
 the entities the message-layer manages — actors (`human`, `agent`, `app`),
 channels, threads, messages, and (when the `memory` plugin is enabled)
-memory units — and serves privacy-filtered lexical queries across all of
-them in a single request.
+memory units — and serves privacy-filtered queries across all of them in
+a single request, by keyword and, if the server has an `embedder`, by meaning.
 
 Every result is filtered through the same core checks the rest of the
 system uses (`assertCanReadStream` for stream-scoped entities, org
@@ -652,7 +652,11 @@ Mixed-entity ranked search.
 | actorType     | enum     | —       | `human` \| `agent` \| `app`. Restricts `actor` hits. |
 | limit         | number   | `20`    | Max hits, capped at 100. |
 
-**Response** `200` — `{ "query": "...", "hits": SearchHit[] }`
+**Response** `200` — `{ "query": "...", "hits": SearchHit[], "degraded": false }`
+
+`degraded` is `true` when the server searches by meaning too but its
+embedding provider failed or took over 3 seconds. The hits are then those
+found by keyword. `score` orders the hits of one response only.
 
 ### `GET /v1/search/suggest?q=...`
 
@@ -665,7 +669,7 @@ command-bar UX. Capped at 20 suggestions.
 ```json
 {
   "documentId": "...", "entityType": "actor|channel|thread|message|memory",
-  "entityId": "...", "score": 7.4, "title": "...", "snippet": "...",
+  "entityId": "...", "score": 0.0325, "title": "...", "snippet": "...",
   "highlights": ["..."],
   "sourceStreamId": "..."|null, "sourceStreamType": "channel|thread"|null,
   "sourceVisibility": "private|public"|null,

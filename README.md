@@ -394,10 +394,11 @@ Derives reusable **memory units** from text parts of `message.appended` events. 
 Composes optionally with the `search` plugin via `registerMemoryIndexProvider` — neither plugin requires the other.
 
 #### `search`
-Privacy-aware lexical search across actors (`human` / `agent` / `app`), channels, threads, messages, threaded messages, and (when `memory` is enabled) memory units. Results are filtered through the same core privacy checks the rest of the system uses — private messages and threads never leak to non-members.
+Privacy-aware search across actors (`human` / `agent` / `app`), channels, threads, messages, threaded messages, and (when `memory` is enabled) memory units. Results are filtered through the same core privacy checks the rest of the system uses — private messages and threads never leak to non-members.
 
 - Adds `GET /v1/search?q=…&entityTypes=…&streamId=…&actorType=…&limit=…` — mixed-entity ranked search
 - Adds `GET /v1/search/suggest?q=…` — lightweight autosuggest for actors / channels / threads
+- Searches by keyword on any Postgres or PGlite. `searchPlugin({ index: lakebaseSearch({ embedder }) })` does hybrid search with Lakebase Search on Neon, and `postgresSearch({ embedder })` with pgvector ([docs](website/docs/plugins/memory-and-search.mdx))
 
 #### `durable-streams`
 Append-only named streams with optional TTL, consumer checkpoints, and tail-read SSE. Useful for agent task queues and async pipelines. Chunk data is stored in SQL rows.

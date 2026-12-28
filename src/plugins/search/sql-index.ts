@@ -1,0 +1,262 @@
+import { Schema } from "effect";
+import type { DbClient, SqlDatabase, SqlValue } from "../../db.js";
+import type { PluginLogger } from "../../plugins.js";
+import { decodeSqlRows } from "../sql-decode.js";
+import type { Embedder } from "./embeddings.js";
+import type { RankedDocument, SearchIndex, SearchRequest } from "./search-index.js";
+import { embedPending, embedTexts, setUpVectors } from "./vectors.js";
+
+type IndexDefinition = { readonly name: string; readonly definition: string };
+
+/** What differs between the search engines that run inside Postgres. */
+export type SearchDialect = {
+  readonly keyword: {
+    readonly extension?: string;
+    readonly index: IndexDefinition;
+    /**
+     * Selects `id` and `score`, lower is better, of the best documents `d`. The query is its one
+     * parameter, and `$where` is where the condition of the search goes, after that parameter.
+     */
+    readonly matches: string;
+  };
+  readonly vector: {
+    readonly extension: string;
+    readonly index: IndexDefinition;
+    /** Set in the transaction of each search. */
+    readonly setting: string;
+  };
+  /** Its indexes keep the statistics of when they were built, so they are rebuilt as data grows. */
+  readonly rebuildAsDataGrows: boolean;
+};
+
+/** How many documents each way of searching puts forward. */
+const CANDIDATES = 100;
+
+/** Reciprocal rank fusion, with the constant of the paper: Cormack et al., SIGIR 2009. */
+const RRF_K = 60;
+const RETRY_MS = 30_000;
+
+/** Someone waits for the results, and keyword search has some without the query's vector. */
+const QUERY_TIMEOUT_MS = 3000;
+
+const decodeCount = Schema.decodeUnknownPromise(
+  Schema.Tuple([Schema.Struct({ count: Schema.Int })]),
+);
+
+const RankedRowSchema = Schema.Struct({ id: Schema.String, score: Schema.Finite });
+
+const buildIndex = async (
+  db: SqlDatabase,
+  dialect: SearchDialect,
+  { definition, name }: IndexDefinition,
+  count: number,
+): Promise<void> => {
+  const existing = await db.query("SELECT 1 WHERE to_regclass(?) IS NOT NULL", [name]);
+
+  await db.query(`CREATE INDEX IF NOT EXISTS ${name} ON search_documents USING ${definition}`);
+
+  // The one instance whose update finds the old count does the rebuild.
+  const claimed = await db.query(
+    `INSERT INTO search_index_state(key, value) VALUES (?, ?)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
+      WHERE CAST(search_index_state.value AS INTEGER) * 2 < CAST(EXCLUDED.value AS INTEGER)
+     RETURNING key`,
+    [name, String(count)],
+  );
+
+  if (dialect.rebuildAsDataGrows && existing.rows.length > 0 && claimed.rows.length > 0) {
+    try {
+      await db.query(`REINDEX INDEX CONCURRENTLY ${name}`);
+    } catch (error) {
+      await db.query("UPDATE search_index_state SET value = '0' WHERE key = ?", [name]);
+
+      throw error;
+    }
+  }
+};
+
+/** Returns how many documents there are. */
+const buildIndexes = async (
+  db: SqlDatabase,
+  dialect: SearchDialect,
+  withVectors: boolean,
+): Promise<number> => {
+  const { rows } = await db.query("SELECT CAST(COUNT(*) AS INTEGER) AS count FROM search_documents");
+  const [{ count }] = await decodeCount(rows);
+  // One after the other: two concurrent rebuilds on one table wait for each other.
+  await buildIndex(db, dialect, dialect.keyword.index, count);
+
+  if (withVectors) {
+    await buildIndex(db, dialect, dialect.vector.index, count);
+  }
+
+  return count;
+};
+
+const rank = (name: string, matches: string): string =>
+  `${name} AS (SELECT id, RANK() OVER (ORDER BY score) AS rank FROM (${matches}) matches)`;
+
+type Statement = { readonly sql: string; readonly params: readonly SqlValue[] };
+
+const buildSearch = (
+  dialect: SearchDialect,
+  { query, where, limit }: SearchRequest,
+  queryVector: readonly number[] | null,
+): Statement => {
+  const lists = [
+    { name: "keyword", sql: dialect.keyword.matches.replace("$where", () => where.sql), params: [query, ...where.params] },
+    {
+      name: "names",
+      sql: `SELECT d.id, length(d.title) AS score FROM search_documents d
+             WHERE d.entity_type IN ('actor','channel') AND strpos(lower(d.title), lower(?)) > 0
+               AND ${where.sql} ORDER BY score, d.id LIMIT ${CANDIDATES}`,
+      params: [query, ...where.params],
+    },
+  ];
+
+  if (queryVector !== null) {
+    lists.push({
+      name: "meaning",
+      sql: `SELECT d.id, d.embedding <=> CAST(? AS vector) AS score FROM search_documents d
+             WHERE d.embedding IS NOT NULL AND ${where.sql} ORDER BY score LIMIT ${CANDIDATES}`,
+      params: [JSON.stringify(queryVector), ...where.params],
+    });
+  }
+
+  return {
+    sql: `WITH ${lists.map((list) => rank(list.name, list.sql)).join(",\n")}
+      SELECT r.id, CAST(SUM(1.0 / (${RRF_K} + r.rank)) AS DOUBLE PRECISION) AS score
+        FROM (${lists.map((list) => `SELECT id, rank FROM ${list.name}`).join(" UNION ALL ")}) r
+        JOIN search_documents d ON d.id = r.id
+       GROUP BY r.id, d.updated_at ORDER BY score DESC, d.updated_at DESC, r.id LIMIT ?`,
+    params: [...lists.flatMap((list) => list.params), limit],
+  };
+};
+
+const runSearch = async (
+  db: DbClient,
+  search: Statement,
+): Promise<RankedDocument[]> => {
+  const { rows } = await db.query(search.sql, search.params);
+
+  return decodeSqlRows(RankedRowSchema, rows, "search_documents").map((row) => ({
+    documentId: row.id,
+    score: row.score,
+  }));
+};
+
+const embedQuery = async (
+  embedder: Embedder | undefined,
+  query: string,
+  logger: PluginLogger,
+): Promise<readonly number[] | null> => {
+  if (embedder === undefined) {
+    return null;
+  }
+
+  try {
+    const vectors = await embedTexts(
+      embedder,
+      [query],
+      "query",
+      AbortSignal.timeout(QUERY_TIMEOUT_MS),
+    );
+
+    return vectors.flat();
+  } catch (error) {
+    logger(`[search] searched by keyword only, the query has no vector: ${String(error)}`);
+
+    return null;
+  }
+};
+
+export const createSqlSearchIndex = async (
+  { db, logger }: { readonly db: SqlDatabase; readonly logger: PluginLogger },
+  dialect: SearchDialect,
+  embedder: Embedder | undefined,
+): Promise<SearchIndex> => {
+  await db.query("CREATE TABLE IF NOT EXISTS search_index_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+
+  if (dialect.keyword.extension !== undefined) {
+    await db.query(`CREATE EXTENSION IF NOT EXISTS ${dialect.keyword.extension} CASCADE`);
+  }
+
+  if (embedder !== undefined) {
+    await setUpVectors(db, dialect.vector.extension, embedder);
+  }
+
+  let indexed = await buildIndexes(db, dialect, embedder !== undefined);
+  let changes = 0;
+  let running: Promise<void> | undefined = undefined;
+  let changed = false;
+  const stopped = new AbortController();
+  let retry: NodeJS.Timeout | undefined = undefined;
+
+  const catchUp = async (): Promise<void> => {
+    changed = false;
+
+    if (embedder !== undefined) {
+      await embedPending(db, embedder, logger, stopped.signal);
+    }
+
+    // Counting reads the whole table, so it waits until a tenth of it may be new.
+    if (dialect.rebuildAsDataGrows && changes * 10 >= indexed) {
+      const counted = changes;
+
+      indexed = await buildIndexes(db, dialect, embedder !== undefined);
+      changes -= counted;
+    }
+
+    if (changed && !stopped.signal.aborted) {
+      await catchUp();
+    }
+  };
+
+  const run = async (): Promise<void> => {
+    try {
+      await catchUp();
+    } catch (error) {
+      logger(`[search] indexing failed, trying again in ${RETRY_MS / 1000} s: ${String(error)}`);
+      clearTimeout(retry);
+      retry = setTimeout(start, RETRY_MS).unref();
+    } finally {
+      running = undefined;
+    }
+  };
+
+  const start = (): void => {
+    changed = true;
+    running ??= run();
+  };
+
+  return {
+    async search(request) {
+      const queryVector = await embedQuery(embedder, request.query, logger);
+      const search = buildSearch(dialect, request, queryVector);
+
+      if (queryVector === null) {
+        return { documents: await runSearch(db, search), degraded: embedder !== undefined };
+      }
+
+      const documents = await db.tx(async (tx) => {
+        await tx.query(`SET LOCAL ${dialect.vector.setting}`);
+
+        return runSearch(tx, search);
+      });
+
+      return { documents, degraded: false };
+    },
+    documentsChanged() {
+      changes += 1;
+      start();
+    },
+    async settled() {
+      await running;
+    },
+    async dispose() {
+      stopped.abort();
+      await running;
+      clearTimeout(retry);
+    },
+  };
+};

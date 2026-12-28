@@ -1,4 +1,4 @@
-import type { PGlite } from "@electric-sql/pglite";
+import type { Extensions, PGlite } from "@electric-sql/pglite";
 import { Result, Schema } from "effect";
 import { Pool } from "pg";
 import { listenToBusyConnections } from "./busy-connections.js";
@@ -275,9 +275,17 @@ export const createPostgresDatabaseFromPool = async (
   return db;
 };
 
-export const createPgliteDatabase = async (path = "memory://"): Promise<SqlDatabase> => {
+export type PgliteDatabaseOptions = {
+  /** Such as `{ vector }` from `@electric-sql/pglite/vector`, for search by meaning. */
+  readonly extensions?: Extensions;
+};
+
+export const createPgliteDatabase = async (
+  path = "memory://",
+  options: PgliteDatabaseOptions = {},
+): Promise<SqlDatabase> => {
   const { PGlite } = await import("@electric-sql/pglite");
-  const pglite = new PGlite(path);
+  const pglite = new PGlite(path, { extensions: options.extensions });
   const db = new PgliteClient(pglite);
 
   await pglite.exec(CORE_SCHEMA_SQL);

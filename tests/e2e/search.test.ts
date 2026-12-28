@@ -508,11 +508,15 @@ describe("search ↔ memory plugin composition", () => {
 
     const outsiderId = await h.service.createActor(orgId, "human", "outsider");
     const outsider: Principal = { actorId: outsiderId, orgId, scopes: [], provider: "test" };
-    const res = await http<{ hits: SearchHit[] }>(
-      h.app,
-      "GET",
-      `/v1/search?q=${encodeURIComponent("findings")}`,
-      outsider,
+    const res = await eventually(
+      () =>
+        http<{ hits: SearchHit[] }>(
+          h.app,
+          "GET",
+          `/v1/search?q=${encodeURIComponent("findings")}`,
+          outsider,
+        ),
+      (r) => r.body.hits.length > 0,
     );
     expect(res.status).toBe(200);
     const memHit = res.body.hits.find((h) => h.entityType === "memory");

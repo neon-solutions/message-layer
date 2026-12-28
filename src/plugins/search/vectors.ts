@@ -1,0 +1,166 @@
+import { Schema } from "effect";
+import type { SqlDatabase } from "../../db.js";
+import type { PluginLogger } from "../../plugins.js";
+import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
+import { EmbeddingRejectedError } from "./embeddings.js";
+import type { Embedder, EmbeddingInput } from "./embeddings.js";
+
+const CONCURRENT_BATCHES = 4;
+const TIMEOUT_MS = 30_000;
+
+const StateRowSchema = Schema.Struct({ value: Schema.String });
+
+const PendingRowSchema = Schema.Struct({
+  id: Schema.String,
+  body: Schema.String,
+  body_hash: Schema.String,
+});
+
+type PendingRow = typeof PendingRowSchema.Type;
+
+/** None if the provider refuses the text. */
+type Vector = readonly number[] | null;
+
+/** Documents whose current text has no vector yet. Names and thread titles are found by keyword. */
+const PENDING =
+  "entity_type IN ('message','memory') AND embedded_hash IS DISTINCT FROM body_hash";
+
+export const setUpVectors = async (
+  db: SqlDatabase,
+  extension: string,
+  embedder: Embedder,
+): Promise<void> => {
+  await db.query(`CREATE EXTENSION IF NOT EXISTS ${extension} CASCADE`);
+
+  const { rows } = await db.query("SELECT value FROM search_index_state WHERE key = 'embedder'");
+  const previous = decodeFirstSqlRow(StateRowSchema, rows, "search_index_state");
+
+  // The vectors of another model can't be compared with this one's.
+  if (previous?.value !== embedder.id) {
+    await db.query(
+      `ALTER TABLE search_documents DROP COLUMN IF EXISTS embedding,
+                                    DROP COLUMN IF EXISTS embedded_hash`,
+    );
+  }
+
+  await db.query(
+    `ALTER TABLE search_documents ADD COLUMN IF NOT EXISTS embedding vector(${embedder.dimensions}),
+                                  ADD COLUMN IF NOT EXISTS embedded_hash TEXT`,
+  );
+  await db.query(
+    `INSERT INTO search_index_state(key, value) VALUES ('embedder', ?)
+     ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+    [embedder.id],
+  );
+  await db.query(
+    `CREATE INDEX IF NOT EXISTS idx_search_documents_pending ON search_documents(id) WHERE ${PENDING}`,
+  );
+};
+
+export const embedTexts = async (
+  embedder: Embedder,
+  texts: readonly string[],
+  input: EmbeddingInput,
+  signal: AbortSignal,
+): Promise<readonly (readonly number[])[]> => {
+  const vectors = await embedder.embed(texts, input, signal);
+  const wrong = vectors.find((vector) => vector.length !== embedder.dimensions);
+
+  if (vectors.length !== texts.length || wrong !== undefined) {
+    throw new Error(
+      `expected ${texts.length} embeddings with ${embedder.dimensions} dimensions from ${embedder.id}, got ${vectors.length} with ${(wrong ?? vectors.at(0))?.length ?? 0}`,
+    );
+  }
+
+  return vectors;
+};
+
+const storeVectors = async (
+  db: SqlDatabase,
+  documents: readonly PendingRow[],
+  vectors: readonly Vector[],
+): Promise<void> => {
+  const rows = vectors.map((vector, position) => ({
+    id: documents.at(position)?.id,
+    body_hash: documents.at(position)?.body_hash,
+    embedding: JSON.stringify(vector),
+  }));
+
+  await db.query(
+    `UPDATE search_documents d
+        SET embedding = CAST(NULLIF(v.embedding, 'null') AS vector), embedded_hash = v.body_hash
+       FROM jsonb_to_recordset(CAST(? AS JSONB)) AS v(id TEXT, body_hash TEXT, embedding TEXT)
+      WHERE d.id = v.id`,
+    [JSON.stringify(rows)],
+  );
+};
+
+/** Gives every document without a vector one. Stops early once `signal` aborts. */
+export const embedPending = async (
+  db: SqlDatabase,
+  embedder: Embedder,
+  logger: PluginLogger,
+  signal: AbortSignal,
+): Promise<void> => {
+  const embed = async (documents: readonly PendingRow[]): Promise<readonly Vector[]> => {
+    try {
+      return await embedTexts(
+        embedder,
+        documents.map((document) => document.body),
+        "document",
+        AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+      );
+    } catch (error) {
+      if (!(error instanceof EmbeddingRejectedError)) {
+        throw error;
+      }
+
+      const [document] = documents;
+
+      if (document !== undefined && documents.length === 1) {
+        logger(`[search] document ${document.id} is found by keyword only: ${error.message}`);
+
+        return [null];
+      }
+
+      // One text can get the whole batch refused.
+      const vectors = await Promise.all(documents.map(async (one) => embed([one])));
+
+      return vectors.flat();
+    }
+  };
+
+  const embedNext = async (): Promise<void> => {
+    const { rows } = await db.query(
+      `SELECT id, body, body_hash FROM search_documents WHERE ${PENDING} ORDER BY id LIMIT ?`,
+      [embedder.batchSize * CONCURRENT_BATCHES],
+    );
+
+    const pending = decodeSqlRows(PendingRowSchema, rows, "search_documents");
+
+    const batches = Array.from(
+      { length: Math.ceil(pending.length / embedder.batchSize) },
+      (_, n) => pending.slice(n * embedder.batchSize, (n + 1) * embedder.batchSize),
+    );
+
+    const stored = await Promise.allSettled(
+      batches.map(async (batch) => storeVectors(db, batch, await embed(batch))),
+    );
+
+    const failure = stored.find((result) => result.status === "rejected");
+
+    if (signal.aborted) {
+      return;
+    }
+
+    if (failure !== undefined) {
+      throw failure.reason;
+    }
+
+    if (pending.length > 0) {
+      await embedNext();
+    }
+  };
+
+  await embedNext();
+};

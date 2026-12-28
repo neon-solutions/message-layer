@@ -1,5 +1,7 @@
 export { createPgliteDatabase } from "../db.js";
 
+export type { PgliteDatabaseOptions } from "../db.js";
+
 export type PgliteStorageDescriptor = {
   readonly adapter: "pglite";
   readonly path: string;

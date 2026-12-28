@@ -1,6 +1,6 @@
 ---
 title: Memory and search plugins
-description: Derive deduplicated, privacy-scoped memory units from messages and run mixed-entity lexical search across your org.
+description: Derive privacy-scoped memory units from messages, and search messages, people and channels by keyword and by meaning.
 ---
 
 ## `memory`
@@ -33,7 +33,80 @@ Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotio
 Import: `import { searchPlugin } from "message-layer/plugins/search"`
 Name: `"search"`
 
-Maintains a `search_documents` index populated from domain events (`membership.updated`, `channel.created`, `thread.created`, `message.appended`, `message.edited`, `message.redacted` and optional `MemoryIndexEvent`s). Every hit is privacy-filtered against core `assertCanReadStream` and org membership checks before being returned.
+Maintains a `search_documents` table from domain events (`membership.updated`, `channel.created`, `channel.deleted`, `thread.created`, `message.appended`, `message.edited`, `message.redacted` and optional `MemoryIndexEvent`s). An index ranks only the documents that the principal may read, and each hit is checked against core `assertCanReadStream` again before it is returned.
+
+### Choose an index
+
+| `index` | Needs | Keyword search | Search by meaning, with an `embedder` |
+| --- | --- | --- | --- |
+| `postgresSearch()`, the default | Any Postgres, or PGlite | Postgres full-text search, ranked like BM25 | pgvector 0.8 or later, HNSW |
+| `lakebaseSearch()` | Neon or Databricks Lakebase, Postgres 16 or later | `lakebase_text`, BM25 | `lakebase_vector`, ANN |
+
+Without an `embedder`, search is by keyword. With one, it is hybrid: both rankings are combined with reciprocal rank fusion, so a search for "car" also finds "the automobile is parked outside".
+
+```typescript
+import { lakebaseSearch, openAiEmbedder, searchPlugin } from "message-layer/plugins/search";
+
+const embedder = openAiEmbedder({
+  baseUrl: `${process.env.NEON_AI_GATEWAY_BASE_URL}/v1`,
+  apiKey: process.env.NEON_AI_GATEWAY_TOKEN,
+  model: "qwen3-embedding-0-6b",
+  dimensions: 1024,
+  queryPrefix: "Instruct: Given a question, retrieve the chat messages that answer it\nQuery: ",
+});
+
+await startServer({
+  config: {
+    // ...
+    plugins: [searchPlugin({ index: lakebaseSearch({ embedder }) })],
+  },
+});
+```
+
+The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. A new message is found by keyword at once and by meaning after it is embedded. Changing the model or its dimensions embeds everything again.
+
+While the provider fails or takes over 3 seconds, `GET /v1/search` returns the keyword results with `"degraded": true`. Texts that the provider refuses are logged and stay findable by keyword.
+
+To run hybrid search on PGlite, pass a database with pgvector:
+
+```typescript
+import { vector } from "@electric-sql/pglite/vector";
+import { createPgliteDatabase } from "message-layer/storage/pglite";
+
+const db = await createPgliteDatabase("./.data/db", { extensions: { vector } });
+
+await startServer({ db, config: { /* ... */ plugins: [searchPlugin({ index: postgresSearch({ embedder }) })] } });
+```
+
+### Bring your own
+
+`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint. For another provider, implement `Embedder`:
+
+```typescript
+type Embedder = {
+  id: string; // a new id embeds everything again
+  dimensions: number;
+  batchSize: number;
+  embed: (texts: readonly string[], input: "document" | "query", signal: AbortSignal) => Promise<number[][]>;
+};
+```
+
+Throw `EmbeddingRejectedError` for texts that the provider will never accept. Other errors are tried again after 30 seconds.
+
+For another search engine, implement `SearchIndexFactory`. It ranks rows of `search_documents`, and the plugin loads, checks and formats the hits:
+
+```typescript
+type SearchIndexFactory = (ctx: { db: SqlDatabase; logger: PluginLogger }) => Promise<{
+  // `where` is a condition on `search_documents d`: what the principal may read and asked for.
+  search: (request: { query: string; where: { sql: string; params: SqlValue[] }; limit: number }) => Promise<{
+    documents: { documentId: string; score: number }[];
+    degraded: boolean;
+  }>;
+  documentsChanged: () => void;
+  settled: () => Promise<void>;
+  dispose: () => Promise<void>;
+}>;
+```
 
 ### Routes added
 
@@ -51,3 +124,5 @@ Maintains a `search_documents` index populated from domain events (`membership.u
 | `streamId` | `string` | all | Restrict stream-scoped hits to one stream |
 | `actorType` | `"human" \| "agent" \| "app"` | all | Restrict `actor` hits by type |
 | `limit` | `integer` | `20` (max `100`) | Maximum hits returned |
+
+The response is `{ query, hits, degraded }`. `score` orders the hits of one response and can't be compared with the scores of another. Words are matched by their English stem.

@@ -6,17 +6,18 @@ import type { PluginRuntimeContext } from "../../plugins.js";
 import { NotFoundError, PermissionError } from "../../types.js";
 import type { Principal } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
+import { ANY_WORD, readableBy } from "./documents.js";
 import {
   SearchDocumentRowSchema,
   SearchQuerySchema,
   SuggestQuerySchema,
+  SuggestionRowSchema,
   isSearchEntityType,
   parseCsv,
   rowToHit,
-  scoreDoc,
-  tokenize,
 } from "./schemas.js";
-import type { ScoredDoc, SearchDocumentRow, SearchSuggestion } from "./schemas.js";
+import type { SearchDocumentRow, SearchHit, SearchSuggestion } from "./schemas.js";
+import type { RankedDocument, SearchIndex } from "./search-index.js";
 
 const assertActorInOrg = async (
   ctx: PluginRuntimeContext,
@@ -30,25 +31,14 @@ const assertActorInOrg = async (
   return row.rows.length > 0;
 };
 
-export const isVisibleToPrincipal = async (
+const canReadStream = async (
   ctx: PluginRuntimeContext,
   principal: Principal,
-  row: SearchDocumentRow,
+  streamId: string,
+  streamType: "channel" | "thread",
 ): Promise<boolean> => {
-  if (row.org_id !== principal.orgId) {
-    return false;
-  }
-
-  if (row.entity_type === "actor" || (row.entity_type === "memory" && row.promoted === 1)) {
-    return assertActorInOrg(ctx, principal);
-  }
-
-  if (row.source_stream_id === null || row.source_stream_type === null) {
-    return false;
-  }
-
   try {
-    await ctx.service.assertCanReadStream(principal, row.source_stream_id, row.source_stream_type);
+    await ctx.service.assertCanReadStream(principal, streamId, streamType);
 
     return true;
   } catch (error) {
@@ -65,66 +55,67 @@ const parseActorTypeParam = (
 ): "human" | "agent" | "app" | undefined =>
   raw === "human" || raw === "agent" || raw === "app" ? raw : undefined;
 
-const querySearchCandidates = async (
-  ctx: PluginRuntimeContext,
-  orgId: string,
-  parsed: typeof SearchQuerySchema.Type,
-): Promise<SearchDocumentRow[]> => {
-  const params: (string | number | null)[] = [orgId];
-  let sql = "SELECT * FROM search_documents WHERE org_id=?";
+/** The text around the words of the query, up to three pieces. Empty if it has none of them. */
+const HIGHLIGHTS = `CASE WHEN d.search_text @@ q.terms THEN
+  to_json(string_to_array(
+    ts_headline('english', left(d.body, 200000), q.terms,
+      'StartSel="", StopSel="", MaxFragments=3, MaxWords=16, MinWords=6, FragmentDelimiter=' || chr(30)),
+    chr(30)))
+  ELSE '[]' END`;
 
-  if (parsed.entityTypes !== undefined && parsed.entityTypes.length > 0) {
-    sql += ` AND entity_type IN (${parsed.entityTypes.map(() => "?").join(",")})`;
-    params.push(...parsed.entityTypes);
-  }
-
-  if (parsed.streamId !== undefined) {
-    sql += " AND source_stream_id=?";
-    params.push(parsed.streamId);
-  }
-
-  if (parsed.actorType !== undefined) {
-    sql += " AND (actor_type=? OR entity_type<>'actor')";
-    params.push(parsed.actorType);
-  }
-
-  sql += " ORDER BY updated_at DESC LIMIT 500";
-  const res = await ctx.service.db.query(sql, params);
-
-  return decodeSqlRows(SearchDocumentRowSchema, res.rows, "search_documents");
-};
-
-const filterVisibleScored = async (
+/** Loads what an index ranked, without what is gone or may not be read. */
+const loadHits = async (
   ctx: PluginRuntimeContext,
   principal: Principal,
-  rows: readonly SearchDocumentRow[],
-  options: { readonly tokens: readonly string[]; readonly maxResults?: number },
-): Promise<ScoredDoc[]> => {
-  const visible: ScoredDoc[] = [];
+  query: string,
+  ranked: readonly RankedDocument[],
+): Promise<SearchHit[]> => {
+  const { rows } = await ctx.db.query(
+    `SELECT d.id, d.entity_type, d.entity_id, d.source_stream_id, d.source_stream_type,
+            d.source_visibility, d.promoted, d.title, d.actor_type, d.metadata_json, d.updated_at,
+            CASE WHEN length(d.body) > 160 THEN left(d.body, 157) || '…' ELSE d.body END AS snippet,
+            CAST(${HIGHLIGHTS} AS TEXT) AS highlights
+       FROM search_documents d, (SELECT ${ANY_WORD} AS terms) q
+      WHERE d.org_id = ? AND d.id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))`,
+    [query, principal.orgId, JSON.stringify(ranked.map((document) => document.documentId))],
+  );
 
-  for (const row of rows) {
-    const ranked = scoreDoc(row, options.tokens);
+  const found = new Map(
+    decodeSqlRows(SearchDocumentRowSchema, rows, "search_documents").map((row) => [row.id, row]),
+  );
 
-    if (ranked.score <= 0) {
-      continue;
+  const streams = new Map<string, Promise<boolean>>();
+
+  /** Asks once per stream. */
+  const canRead = async (row: SearchDocumentRow): Promise<boolean> => {
+    if (row.source_stream_id === null || row.source_stream_type === null || row.promoted === 1) {
+      return true;
     }
 
-    // oxlint-disable-next-line no-await-in-loop -- bound per-request authz queries and support early stop
-    if (await isVisibleToPrincipal(ctx, principal, row)) {
-      visible.push(ranked);
+    const answer =
+      streams.get(row.source_stream_id) ??
+      canReadStream(ctx, principal, row.source_stream_id, row.source_stream_type);
 
-      if (options.maxResults !== undefined && visible.length >= options.maxResults) {
-        break;
-      }
-    }
-  }
+    streams.set(row.source_stream_id, answer);
 
-  return visible;
+    return answer;
+  };
+
+  const hits = await Promise.all(
+    ranked.map(async ({ documentId, score }) => {
+      const row = found.get(documentId);
+
+      return row !== undefined && (await canRead(row)) ? [rowToHit(row, score)] : [];
+    }),
+  );
+
+  return hits.flat();
 };
 
 const handleSearchRoute = async (
   c: HttpRouteContext,
   ctx: PluginRuntimeContext,
+  index: SearchIndex,
 ): Promise<Response> => {
   const principal = parsePrincipalHeader(c.req.header("x-principal"));
 
@@ -152,17 +143,16 @@ const handleSearchRoute = async (
   }
 
   const parsed = decoded.success;
-  const rows = await querySearchCandidates(ctx, principal.orgId, parsed);
 
-  const scored = await filterVisibleScored(ctx, principal, rows, {
-    tokens: tokenize(parsed.q),
+  const { degraded, documents } = await index.search({
+    query: parsed.q,
+    where: readableBy(principal, parsed),
+    limit: parsed.limit ?? 20,
   });
 
-  scored.sort((a, b) => b.score - a.score);
+  const hits = await loadHits(ctx, principal, parsed.q, documents);
 
-  const hits = scored.slice(0, parsed.limit ?? 20).map((doc) => rowToHit(doc));
-
-  return c.json({ query: parsed.q, hits });
+  return c.json({ query: parsed.q, hits, degraded });
 };
 
 const handleSuggestRoute = async (
@@ -190,34 +180,31 @@ const handleSuggestRoute = async (
     return c.json({ error: "actor is not in org", code: "PERMISSION_DENIED" }, 403);
   }
 
-  const parsed = decoded.success;
+  const { limit, q } = decoded.success;
+  const { sql, params } = readableBy(principal, { entityTypes: ["actor", "channel", "thread"] });
 
-  const res = await ctx.service.db.query(
-    `SELECT * FROM search_documents
-      WHERE org_id=? AND entity_type IN ('actor','channel','thread')
-      ORDER BY updated_at DESC LIMIT 500`,
-    [principal.orgId],
+  const { rows } = await ctx.db.query(
+    `SELECT d.entity_type, d.entity_id, d.title, d.actor_type
+       FROM search_documents d, (SELECT lower(?) AS typed) q
+      WHERE strpos(lower(d.title), q.typed) > 0 AND ${sql}
+      ORDER BY strpos(lower(d.title), q.typed) = 1 DESC, d.entity_type = 'thread', length(d.title), d.id
+      LIMIT ?`,
+    [q, ...params, limit ?? 8],
   );
 
-  const limit = parsed.limit ?? 8;
-  const rows = decodeSqlRows(SearchDocumentRowSchema, res.rows, "search_documents");
+  const suggestions = decodeSqlRows(SuggestionRowSchema, rows, "search_documents").map(
+    (row): SearchSuggestion => ({
+      entityType: row.entity_type,
+      entityId: row.entity_id,
+      label: row.title,
+      actorType: row.actor_type,
+    }),
+  );
 
-  const visible = await filterVisibleScored(ctx, principal, rows, {
-    tokens: tokenize(parsed.q),
-    maxResults: limit,
-  });
-
-  const suggestions: SearchSuggestion[] = visible.map(({ row }) => ({
-    entityType: row.entity_type,
-    entityId: row.entity_id,
-    label: row.title,
-    actorType: row.actor_type,
-  }));
-
-  return c.json({ query: parsed.q, suggestions });
+  return c.json({ query: q, suggestions });
 };
 
-export const registerSearchRoutes = (ctx: PluginRuntimeContext): void => {
-  ctx.app.get("/v1/search", async (c) => handleSearchRoute(c, ctx));
+export const registerSearchRoutes = (ctx: PluginRuntimeContext, index: SearchIndex): void => {
+  ctx.app.get("/v1/search", async (c) => handleSearchRoute(c, ctx, index));
   ctx.app.get("/v1/search/suggest", async (c) => handleSuggestRoute(c, ctx));
 };
