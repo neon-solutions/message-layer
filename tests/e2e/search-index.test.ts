@@ -157,6 +157,32 @@ describe("keyword search", () => {
     expect((await search("zebra")).found).toHaveLength(1);
   });
 
+  test("finds messages with characters that Postgres can't store, also when it starts", async () => {
+    const db = await database();
+    const first = await start(db, postgresSearch());
+    const nul = await first.say("a lynx\0\0 with NULs");
+    const half = await first.say("a lynx \ud83d with half an emoji 🐈");
+    const escaped = await first.say("a lynx in \\u0000 or \\\\ud83d as text");
+    const all = [nul, half, escaped].toSorted();
+    await expect.poll(async () => (await first.search("lynx")).found.toSorted()).toEqual(all);
+    expect((await first.search("lynx\0")).found).toHaveLength(3);
+    const bodies = async () =>
+      (await db.query("SELECT body FROM search_documents WHERE entity_type = 'message' ORDER BY body")).rows.map(
+        (row) => row.body,
+      );
+    const expected = [
+      "a lynx   with NULs",
+      "a lynx   with half an emoji 🐈",
+      "a lynx in \\u0000 or \\\\ud83d as text",
+    ].toSorted();
+    expect((await bodies()).toSorted()).toEqual(expected);
+
+    await first.close();
+    await db.query("DELETE FROM search_documents");
+    const again = await start(db, postgresSearch(), first.principal.orgId);
+    expect((await again.search("lynx")).found.toSorted()).toEqual(all);
+  });
+
   test("deleting a channel removes its text from the index", async () => {
     const db = await database();
     const { channel, search, server, principal } = await start(db, postgresSearch());

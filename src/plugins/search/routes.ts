@@ -50,6 +50,10 @@ const canReadStream = async (
   }
 };
 
+/** Postgres takes no text with a NUL. */
+const queryText = (c: HttpRouteContext): string =>
+  (c.req.query("q") ?? "").replaceAll("\0", " ");
+
 const parseActorTypeParam = (
   raw: string | undefined,
 ): "human" | "agent" | "app" | undefined =>
@@ -127,7 +131,7 @@ const handleSearchRoute = async (
   const streamIdRaw = c.req.query("streamId");
 
   const decoded = Schema.decodeResult(SearchQuerySchema)({
-    q: c.req.query("q") ?? "",
+    q: queryText(c),
     entityTypes: parseCsv(c.req.query("entityTypes"))?.filter((v) => isSearchEntityType(v)),
     streamId: streamIdRaw !== undefined && streamIdRaw.length > 0 ? streamIdRaw : undefined,
     actorType: parseActorTypeParam(c.req.query("actorType")),
@@ -168,7 +172,7 @@ const handleSuggestRoute = async (
   const limitRaw = c.req.query("limit");
 
   const decoded = Schema.decodeResult(SuggestQuerySchema)({
-    q: c.req.query("q") ?? "",
+    q: queryText(c),
     limit: limitRaw !== undefined && limitRaw.length > 0 ? Number(limitRaw) : undefined,
   });
 
