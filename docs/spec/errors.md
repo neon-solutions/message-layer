@@ -43,6 +43,8 @@ permission request without parsing the human-readable message.
 | Unknown enum value (e.g. unsupported `streamType` or part type)  | `400`  |
 | Resolving a permission request that is not in `open` state       | `400`  |
 | `capability` query param missing on `GET /v1/grants/check`       | `400`  |
+| `afterSeq`, `fromSeq`, `lastSeenSeq`, `lastAckSeq`, or the `maxUses` of a new grant is a fraction or above 2147483647 | `400`  |
+| U+0000 in a text field. JSON values can have it (message parts, `context`, `constraints`, `metadata`, `argsSchema`), apart from the actor of a mention and the name of a command. | `400`  |
 | `api-key-header-auth` in strict mode with env var unset          | `503`  |
 
 ## Idempotency and errors

@@ -229,6 +229,34 @@ test("what happened while the client had no access stays out, even if it is back
   expect(detached).toBe(1);
 });
 
+test("a subscribe with a value that can't be stored says what is wrong with it", async () => {
+  const { db, bus, admin, channel } = await createWorld("ws-unstorable");
+  const received: string[] = [];
+
+  await converse(
+    { db, bus, principal: admin },
+    [
+      { type: "subscribe", streamId: channel, fromSeq: 2_147_483_648 },
+      { type: "subscribe", streamId: `${channel}\u0000` },
+    ],
+    (frame, done) => {
+      received.push(frame.error ?? frame.type);
+
+      if (received.length === 3) {
+        done();
+      }
+    },
+  );
+
+  await db.close?.();
+
+  expect(received.toSorted()).toEqual([
+    "fromSeq must be an integer up to 2147483647",
+    "text contains a character that can't be stored, such as U+0000",
+    "welcome",
+  ]);
+});
+
 test("a stream works again after the bus refused a listener", async () => {
   const { db, bus, admin, channel } = await createWorld("ws-busy-bus");
   let isBusy = true;

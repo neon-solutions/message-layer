@@ -40,11 +40,11 @@ export type GrantApi = {
   readonly hasGrant: (
     input: GrantLookupInput,
     reader?: SqlReader,
-  ) => Effect.Effect<boolean, DatabaseError>;
+  ) => Effect.Effect<boolean, ValidationFailedError | DatabaseError>;
   readonly requireGrantCreate: (
     principal: Principal,
     reader?: SqlReader,
-  ) => Effect.Effect<void, PermissionDeniedError | DatabaseError>;
+  ) => Effect.Effect<void, PermissionDeniedError | ValidationFailedError | DatabaseError>;
   readonly insertGrantInTx: (
     tx: SqlTransaction,
     params: InsertGrantTxInput,
@@ -76,7 +76,7 @@ export type GrantApi = {
     orgId: string,
     actorId: string,
     capability: string,
-  ) => Effect.Effect<boolean, DatabaseError>;
+  ) => Effect.Effect<boolean, ValidationFailedError | DatabaseError>;
   readonly checkGrantForPrincipal: (
     principal: Principal,
     actorId: string,

@@ -165,7 +165,7 @@ const resolveStreamChannelQuery = (
   db: SqlReader,
   streamId: string,
   streamType: StreamType,
-): Effect.Effect<ResolvedStreamChannel | null, DatabaseError> =>
+): Effect.Effect<ResolvedStreamChannel | null, ValidationFailedError | DatabaseError> =>
   Effect.gen(function* () {
     if (streamType === "channel") {
       const channel = yield* loadChannelQuery(db, streamId);
@@ -253,21 +253,23 @@ export type PrivacyApi = {
   readonly loadChannel: (
     channelId: string,
     reader?: SqlReader,
-  ) => Effect.Effect<LoadedChannel | null, DatabaseError>;
-  readonly loadThread: (threadId: string) => Effect.Effect<LoadedThread | null, DatabaseError>;
+  ) => Effect.Effect<LoadedChannel | null, ValidationFailedError | DatabaseError>;
+  readonly loadThread: (
+    threadId: string,
+  ) => Effect.Effect<LoadedThread | null, ValidationFailedError | DatabaseError>;
   readonly isChannelMember: (
     orgId: string,
     actorId: string,
     channelId: string,
-  ) => Effect.Effect<boolean, DatabaseError>;
+  ) => Effect.Effect<boolean, ValidationFailedError | DatabaseError>;
   readonly inferStreamType: (
     streamId: string,
     reader?: SqlReader,
-  ) => Effect.Effect<StreamType, ResourceNotFoundError | DatabaseError>;
+  ) => Effect.Effect<StreamType, ResourceNotFoundError | ValidationFailedError | DatabaseError>;
   readonly resolveStreamChannel: (
     streamId: string,
     streamType: StreamType,
-  ) => Effect.Effect<ResolvedStreamChannel | null, DatabaseError>;
+  ) => Effect.Effect<ResolvedStreamChannel | null, ValidationFailedError | DatabaseError>;
   readonly assertStreamReadable: (
     principal: Principal,
     streamId: string,
@@ -275,7 +277,7 @@ export type PrivacyApi = {
     reader?: SqlReader,
   ) => Effect.Effect<
     ResolvedStreamChannel,
-    PermissionDeniedError | ResourceNotFoundError | DatabaseError
+    PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
   >;
   readonly assertCanReadStream: (
     principal: Principal,
