@@ -74,6 +74,9 @@ const ThreadParentSchema = Schema.Struct({
 
 export type ThreadParent = typeof ThreadParentSchema.Type;
 
+/** Every part is stored as a row with its origin, so a small body must not become many large rows. */
+const MAX_PARTS = 1000;
+
 export const DeliverySchema = Schema.Struct({
   message: Schema.Struct({
     id: Schema.NonEmptyString,
@@ -82,7 +85,7 @@ export const DeliverySchema = Schema.Struct({
       name: Schema.NonEmptyString,
       type: ActorTypeSchema,
     }),
-    parts: Schema.Array(WirePartSchema).check(Schema.isMinLength(1)),
+    parts: Schema.Array(WirePartSchema).check(Schema.isMinLength(1), Schema.isMaxLength(MAX_PARTS)),
   }),
   thread: Schema.optional(ThreadParentSchema),
 });

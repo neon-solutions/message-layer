@@ -21,8 +21,11 @@ import {
   renewLease,
 } from "./store.js";
 import type { ConnectDeps, Lease, Link, PendingStream } from "./store.js";
+import { readBody, toLine } from "./text.js";
 
 const PAGE_SIZE = 50;
+const MAX_REPLY_BYTES = 64 * 1024;
+const MAX_REASON_LENGTH = 300;
 
 export type OutboundOptions = {
   readonly privateKey: KeyObject;
@@ -214,13 +217,13 @@ const postDelivery = async (
     signal: AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs)]),
   });
 
-  const reply = await response.text();
+  const reply = String((await readBody(response.body, MAX_REPLY_BYTES)) ?? "");
 
   return {
     status: response.status,
     // A proxy's maintenance page can answer 200 too, and moving on would lose the message.
     isAccepted: response.status === 200 && Option.isSome(decodeReceipt(reply)),
-    reason: `peer answered ${response.status}: ${reply.slice(0, 300)}`,
+    reason: `peer answered ${response.status}: ${toLine(reply, MAX_REASON_LENGTH)}`,
   };
 };
 

@@ -18,6 +18,7 @@ import {
   remotePrincipal,
 } from "./store.js";
 import type { ConnectDeps, Link } from "./store.js";
+import { readBody, toLine } from "./text.js";
 
 const MAX_NAME_LENGTH = 80;
 const MAX_TEXT_BODY_BYTES = 1024 * 1024;
@@ -52,30 +53,10 @@ class PausedError extends Error {
 const failure = (status: number, code: string, message: string): Response =>
   Response.json({ error: message, code }, { status });
 
-const readBody = async (request: Request, maxBytes: number): Promise<Buffer | null> => {
-  const chunks: Uint8Array[] = [];
-  let size = 0;
+const authorName = (name: string): string => {
+  const line = toLine(name, MAX_NAME_LENGTH);
 
-  for await (const chunk of request.body ?? []) {
-    size += chunk.byteLength;
-
-    if (size > maxBytes) {
-      return null;
-    }
-
-    chunks.push(chunk);
-  }
-
-  return Buffer.concat(chunks);
-};
-
-const localName = (link: Link, name: string): string => {
-  const clean = name
-    .replaceAll(/[\p{C}\s]+/gu, " ")
-    .trim()
-    .slice(0, MAX_NAME_LENGTH);
-
-  return `${clean.length > 0 ? clean : "unnamed"} (${link.peer.name})`;
+  return line.length > 0 ? line : "unnamed";
 };
 
 const assertNotPaused = async (deps: ConnectDeps, link: Link): Promise<void> => {
@@ -102,7 +83,7 @@ const resolveAuthor = async (
       const created = await deps.service.createActor(
         link.orgId,
         author.type,
-        localName(link, author.name),
+        `${authorName(author.name)} (${link.peer.name})`,
       );
 
       await deps.service.addChannelMember(link.principal, link.channelId, created);
@@ -131,20 +112,33 @@ const findThread = async (
   return decodeFirstSqlRow(IdRowSchema, rows, "threads")?.id ?? null;
 };
 
-const resolveTarget = async (
+/** Null for a message in the channel itself. */
+const resolveParent = async (
   deps: ConnectDeps,
   link: Link,
-  actorId: string,
   thread: Delivery["thread"],
-): Promise<Target> => {
+): Promise<string | null> => {
   if (thread === undefined) {
-    return { streamId: link.channelId, streamType: "channel" };
+    return null;
   }
 
   const parentId = await findSharedMessage(deps, link, thread);
 
   if (parentId === null) {
     throw new RejectedError("parent message is not shared");
+  }
+
+  return parentId;
+};
+
+const resolveTarget = async (
+  deps: ConnectDeps,
+  link: Link,
+  actorId: string,
+  parentId: string | null,
+): Promise<Target> => {
+  if (parentId === null) {
+    return { streamId: link.channelId, streamType: "channel" };
   }
 
   const threadId = await findOrLink(
@@ -238,8 +232,10 @@ const acceptDelivery = async (
 
   await assertNotPaused(deps, link);
 
+  // Before the author, so a refused reply doesn't add anyone to the channel.
+  const parentId = await resolveParent(deps, link, delivery.thread);
   const actorId = await resolveAuthor(deps, link, message.author);
-  const target = await resolveTarget(deps, link, actorId, delivery.thread);
+  const target = await resolveTarget(deps, link, actorId, parentId);
 
   const delivered = await findDelivered(deps, link, {
     streamId: target.streamId,
@@ -274,7 +270,8 @@ const acceptDelivery = async (
   const origin: JsonObject = {
     id: link.id,
     peer: link.peer.name,
-    author: { name: message.author.name, type: message.author.type },
+    // Repeated in every part, so its length has to be bounded.
+    author: { name: authorName(message.author.name), type: message.author.type },
   };
 
   const parts = await mapInOrder(readers, async (readPart): Promise<MessagePart> => {
@@ -331,7 +328,7 @@ const readDelivery = async (
   maxArtifactBytes: number,
 ): Promise<Delivery | Response> => {
   const maxBodyBytes = Math.ceil((maxArtifactBytes * 4) / 3) + MAX_TEXT_BODY_BYTES;
-  const body = await readBody(request, maxBodyBytes);
+  const body = await readBody(request.body, maxBodyBytes);
 
   if (body === null) {
     return failure(413, "TOO_LARGE", `body is over ${maxBodyBytes} bytes`);

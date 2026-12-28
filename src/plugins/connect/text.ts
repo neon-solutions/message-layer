@@ -1,0 +1,27 @@
+/** Null when it is longer than `maxBytes`. The rest isn't read then. */
+export const readBody = async (
+  body: AsyncIterable<Uint8Array> | null,
+  maxBytes: number,
+): Promise<Buffer | null> => {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+
+  for await (const chunk of body ?? []) {
+    size += chunk.byteLength;
+
+    if (size > maxBytes) {
+      return null;
+    }
+
+    chunks.push(chunk);
+  }
+
+  return Buffer.concat(chunks);
+};
+
+/** One line without control characters, safe to show in names, logs and status. */
+export const toLine = (value: string, maxLength: number): string =>
+  value
+    .replaceAll(/[\p{C}\s]+/gu, " ")
+    .trim()
+    .slice(0, maxLength);

@@ -625,10 +625,18 @@ describe("delivery authentication", () => {
       deliveryOf("r1", "x", { authorId: "" }),
       deliveryOf("r2", "x", { parentMessageId: secret.messageId }),
       deliveryOf("r3", "x", { parentMessageId: "unknown" }),
+      JSON.stringify({
+        message: {
+          id: "r4",
+          author: { id: "a", name: "Dana", type: "agent" },
+          parts: Array.from({ length: 1001 }, () => ({ type: "text", text: "" })),
+        },
+      }),
     ]) {
       expect((await connect.fetch(signed(acme, globex, body))).status).toBe(422);
     }
     expect(await read(globex)).toEqual([]);
+    expect([...(await actorNames(globex)).values()]).not.toContain("Dana (acme)");
   });
 
   test("a remote name can't pass for a local one, and a mention can't reach outside the channel", async () => {
@@ -967,6 +975,27 @@ describe("overlapping work", () => {
     await acme.service.addChannelMember(acme.admin, acme.channelId, app);
     expect(await deliverWhileRemoving("r4", dana)).toBe(422);
     expect(await read(acme)).toHaveLength(2);
+  });
+
+  test("a peer can't fill memory, logs or parts with what it chooses", async () => {
+    const { acme, globex } = await createPair();
+    const logs: string[] = [];
+    const connect = await embed(acme, globex, { logger: (line) => logs.push(line) });
+    const name = "D".repeat(5000);
+    await connect.fetch(signed(globex, acme, deliveryOf("r1", "hi", { authorName: name })));
+    const [received] = await read(acme);
+    expect(received!.parts[0]!.payload.connect).toMatchObject({ author: { name: name.slice(0, 80) } });
+
+    let reply = "no\u0000\u001b[2J\nforged line";
+    await serve(globex, async () => new Response(reply, { status: 422 }));
+    await say(acme, "one");
+    await connect.flush();
+    expect(logs[0]).toMatch(/rejected: peer answered 422: no \[2J forged line$/);
+    reply = "x".repeat(100_000);
+    await say(acme, "two");
+    await connect.flush();
+    expect(logs[1]).toMatch(/rejected: peer answered 422: $/);
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 2 }]);
   });
 
   test("a 200 that isn't from Connect doesn't count as delivered", async () => {

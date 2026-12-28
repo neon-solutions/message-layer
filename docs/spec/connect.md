@@ -37,8 +37,13 @@ A connection names a local channel and the peer. Both sides use the same `id`, m
 ### Server plugin
 
 ```ts
-{ name: "connect", options: { connections: [connection] } }
+plugins: [
+  { name: "api-key-header-auth", options: { strict: true } },
+  { name: "connect", options: { connections: [connection] } },
+]
 ```
+
+A peer needs to reach only `mountPath`. The `/v1` API trusts its `x-principal` header, so a server that a peer can reach also needs an [authentication plugin](authentication.md#server-level-api-key-gating) or a proxy that exposes only `mountPath`.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -78,6 +83,7 @@ const service = new MessageLayer(db, { storage: new S3StorageAdapter({ bucket })
 - Text, attachments and mentions in messages posted after the connection was first started, and in threads on those messages.
 - Only the `text` of a text part is sent. Other payload fields stay local.
 - A mention of a remote member arrives as a mention. A mention of anyone else arrives as `@label` text.
+- A message with more than 1,000 parts is rejected.
 - Every other part type arrives as the text `[<type> not shared]`.
 - An attachment over the size limit arrives as `[attachment <filename> not shared: too large]`. A deleted attachment, or one that belongs to another channel or thread, arrives as `[attachment not shared]`. One the recipient's own limits refuse arrives as `[attachment <filename> refused]`.
 - Private threads in a public channel stay local.
@@ -92,7 +98,10 @@ Threads are matched by their parent message. If one side has several threads on 
 - Removing a remote author from the channel blocks them. Their next messages are rejected and counted in the sender's `status()`.
 - Received parts carry `payload.connect = { id, peer, author }`, so a reader of the message can tell where it came from.
 
-Remote text is untrusted input. An agent that acts on channel messages should check `payload.connect`.
+Remote text is untrusted input. An agent that acts on channel messages should check `payload.connect`:
+
+- A remote author can't remove it. A local author can add it to their own message, so don't treat it as proof of who wrote something. The message's actor is.
+- Search and memory results have the author's actor id and the text, without `payload.connect`.
 
 ## Delivery
 
