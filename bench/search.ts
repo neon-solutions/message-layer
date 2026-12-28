@@ -3,10 +3,11 @@
  * and how long does it take? See README.md.
  */
 import { parseArgs } from "node:util";
-import { connect } from "../src/db.js";
+import { connect, createPgliteDatabase } from "../src/db.js";
 import { lakebaseSearch, openAiEmbedder, postgresSearch, searchPlugin } from "../src/plugins/search.js";
 import type { SearchIndex } from "../src/plugins/search.js";
 import { startServer } from "../src/server-runtime.js";
+import { vector } from "../src/storage/pglite.js";
 import { loadQuestion } from "./load.js";
 import type { LoadedQuestion } from "./load.js";
 import { loadQuestions } from "./longmemeval.js";
@@ -21,11 +22,22 @@ const { values } = parseArgs({
   },
 });
 
+const indexes = { postgres: postgresSearch, lakebase: lakebaseSearch };
+
+const isIndex = (name: string): name is keyof typeof indexes => Object.hasOwn(indexes, name);
+
+if (!isIndex(values.index)) {
+  throw new Error(`--index is ${Object.keys(indexes).join(" or ")}, not ${values.index}`);
+}
+
 // Not DATABASE_URL, which may be set to the database of an app.
 const databaseUrl = process.env.BENCH_DATABASE_URL;
 const adapter = databaseUrl === undefined ? "pglite" : "postgres";
 const path = databaseUrl ?? "memory://bench";
-const db = await connect(path, adapter);
+const db =
+  databaseUrl === undefined
+    ? await createPgliteDatabase(path, { extensions: { vector } })
+    : await connect(path, adapter);
 const loaded: LoadedQuestion[] = [];
 
 const questions = await loadQuestions(values.data, Number(values.questions));
@@ -57,7 +69,7 @@ const embedder = values.embeddings
     })
   : undefined;
 
-const createIndex = values.index === "lakebase" ? lakebaseSearch({ embedder }) : postgresSearch({ embedder });
+const createIndex = indexes[values.index]({ embedder });
 let index: SearchIndex | undefined = undefined;
 
 const startedAt = performance.now();
@@ -84,7 +96,7 @@ const server = await startServer({
 /** A provider's rate limit can stop the indexing, which then goes on by itself. */
 const waitForVectors = async (): Promise<void> => {
   for (;;) {
-    await index?.settled();
+    await index?.settled?.();
 
     const { rows } = await db.query(
       "SELECT CAST(COUNT(*) AS INTEGER) AS n FROM search_documents WHERE entity_type = 'message' AND embedded_hash IS DISTINCT FROM body_hash",

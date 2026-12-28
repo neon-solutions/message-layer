@@ -1,4 +1,3 @@
-import { vector } from "@electric-sql/pglite/vector";
 import { afterEach, describe, expect, test } from "vitest";
 import { createPgliteDatabase, type SqlDatabase } from "../../src/db.js";
 import { EmbeddingRejectedError, lakebaseSearch, openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
@@ -7,6 +6,7 @@ import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
 import { MessageLayerClient } from "../../src/sdk/index.js";
 import { rebuiltDialect } from "../helpers/rebuilt-dialect.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
+import { vector } from "../../src/storage/pglite.js";
 import type { Principal } from "../../src/types.js";
 import { EMBEDDING_DIMENSIONS, startEmbeddingsServer, type EmbeddingsServer } from "../helpers/embeddings-server.js";
 
@@ -63,7 +63,7 @@ const start = async (db: SqlDatabase, createIndex: SearchIndexFactory, orgId?: s
         searchPlugin({
           index: async (ctx) => {
             const index = await createIndex(ctx);
-            settled = index.settled;
+            settled = index.settled ?? settled;
             return index;
           },
         }),
@@ -279,7 +279,6 @@ describe("requests", () => {
         return { documents: rows.map((row) => ({ documentId: String(row.id), score: 1 })), degraded: false };
       },
       documentsChanged: () => undefined,
-      settled: async () => undefined,
       dispose: async () => undefined,
     }));
     await say("open");
@@ -298,7 +297,6 @@ describe("requests", () => {
         return { documents: ids.map((documentId) => ({ documentId, score: 1 })), degraded: false };
       },
       documentsChanged: () => undefined,
-      settled: async () => undefined,
       dispose: async () => undefined,
     }));
     const secret = await channel("secret", "private");
@@ -588,8 +586,8 @@ describe("hybrid search", () => {
 
   test.each([
     ["{}", "unexpected embeddings response"],
-    [JSON.stringify({ data: [] }), "expected 1 embeddings with 4 dimensions from test-model/4/6000, got 0 with 0"],
-    [JSON.stringify({ data: [{ index: 0, embedding: [1] }] }), "got 1 with 1"],
+    [JSON.stringify({ data: [] }), "expected 1 embeddings from test-model/4/6000, got 0"],
+    [JSON.stringify({ data: [{ index: 0, embedding: [1] }] }), "expected embeddings with 4 dimensions from test-model/4/6000, got 1. Set `dimensions: 1`, or `requestDimensions: true`"],
   ])("reports a provider that answers %s", async (body, message) => {
     const provider = await embeddings();
     provider.intercept = () => ({ status: 200, body });
@@ -699,7 +697,13 @@ describe("index maintenance", () => {
     expect(await indexed("lynx")).toBe(0);
   });
 
-  test("Lakebase search says which extension the database lacks", async () => {
+  test("says which extension the database lacks", async () => {
     await expect(start(await database(), lakebaseSearch())).rejects.toThrow("lakebase_text");
+
+    const withoutVector = await createPgliteDatabase("memory://");
+    cleanups.push(async () => withoutVector.close?.());
+    await expect(start(withoutVector, postgresSearch({ embedder: embedder(await embeddings()) }))).rejects.toThrow(
+      'search with an embedder needs the Postgres extension "vector". On PGlite, use postgresSearch and pass `{ extensions: { vector } }`',
+    );
   });
 });

@@ -276,7 +276,7 @@ export const createPostgresDatabaseFromPool = async (
 };
 
 export type PgliteDatabaseOptions = {
-  /** Such as `{ vector }` from `@electric-sql/pglite/vector`, for search by meaning. */
+  /** Such as `{ vector }` from `message-layer/storage/pglite`, for search by meaning. */
   readonly extensions?: Extensions;
 };
 

@@ -650,8 +650,8 @@ results and can be filtered with `entityTypes: ["memory"]`.
 
 Mixed-entity search across actors, channels, threads, messages, and
 memory units. Privacy is delegated to core `assertCanReadStream` and
-org-membership checks. `degraded` is `true` when the server couldn't search
-by meaning and returned what it found by keyword.
+org-membership checks. `degraded` is `true` when the embedding provider
+failed or was too slow, and the hits are what the server found by keyword.
 
 #### `searchSuggest(query: string, options?: { limit?: number }): Promise<{ query: string; suggestions: SearchSuggestion[] }>`
 

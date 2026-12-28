@@ -29,8 +29,9 @@ export type SearchIndex = {
   readonly search: (request: SearchRequest) => Promise<RankedDocuments>;
   /** Called after documents were written. Doesn't wait for the work that starts. */
   readonly documentsChanged: () => void;
-  /** Resolves once the work that `documentsChanged` started is done. */
-  readonly settled: () => Promise<void>;
+  /** Resolves once the work that `documentsChanged` started is done. For tests and scripts. */
+  readonly settled?: () => Promise<void>;
+  /** Called when the server stops, before the database closes. */
   readonly dispose: () => Promise<void>;
 };
 

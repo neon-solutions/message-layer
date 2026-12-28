@@ -41,7 +41,14 @@ export const setUpVectors = async (
   extension: string,
   embedder: Embedder,
 ): Promise<void> => {
-  await db.query(`CREATE EXTENSION IF NOT EXISTS ${extension} CASCADE`);
+  try {
+    await db.query(`CREATE EXTENSION IF NOT EXISTS ${extension} CASCADE`);
+  } catch (error) {
+    throw new Error(
+      `search with an embedder needs the Postgres extension "${extension}". On PGlite, use postgresSearch and pass \`{ extensions: { vector } }\` to createPgliteDatabase.`,
+      { cause: error },
+    );
+  }
 
   await db.tx(async (tx) => {
     // Another server may start with another model at the same time.
@@ -94,9 +101,15 @@ export const embedTexts = async (
   const vectors = await Promise.race([embed(), aborted.promise]);
   const wrong = vectors.find((vector) => vector.length !== embedder.dimensions);
 
-  if (vectors.length !== texts.length || wrong !== undefined) {
+  if (vectors.length !== texts.length) {
     throw new Error(
-      `expected ${texts.length} embeddings with ${embedder.dimensions} dimensions from ${embedder.id}, got ${vectors.length} with ${(wrong ?? vectors.at(0))?.length ?? 0}`,
+      `expected ${texts.length} embeddings from ${embedder.id}, got ${vectors.length}`,
+    );
+  }
+
+  if (wrong !== undefined) {
+    throw new Error(
+      `expected embeddings with ${embedder.dimensions} dimensions from ${embedder.id}, got ${wrong.length}. Set \`dimensions: ${wrong.length}\`, or \`requestDimensions: true\` if the model can shorten its vectors.`,
     );
   }
 

@@ -47,9 +47,15 @@ Without an `embedder`, search is by keyword. With one, it is hybrid: both rankin
 ```typescript
 import { lakebaseSearch, openAiEmbedder, searchPlugin } from "message-layer/plugins/search";
 
+const { NEON_AI_GATEWAY_BASE_URL, NEON_AI_GATEWAY_TOKEN } = process.env;
+
+if (!NEON_AI_GATEWAY_BASE_URL || !NEON_AI_GATEWAY_TOKEN) {
+  throw new Error("NEON_AI_GATEWAY_BASE_URL and NEON_AI_GATEWAY_TOKEN are required");
+}
+
 const embedder = openAiEmbedder({
-  baseUrl: `${process.env.NEON_AI_GATEWAY_BASE_URL}/v1`,
-  apiKey: process.env.NEON_AI_GATEWAY_TOKEN,
+  baseUrl: `${NEON_AI_GATEWAY_BASE_URL}/v1`,
+  apiKey: NEON_AI_GATEWAY_TOKEN,
   model: "qwen3-embedding-0-6b",
   dimensions: 1024,
   queryPrefix: "Instruct: Given a question, retrieve the chat messages that answer it\nQuery: ",
@@ -63,7 +69,7 @@ await startServer({
 });
 ```
 
-The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. That includes private channels, and the text of each search query. A new message is found by keyword at once and by meaning after it is embedded. Changing the model or its dimensions embeds everything again. While servers are replaced, those with the model from before search by keyword. What they receive is found by keyword at first too, and by meaning after the next message on a server with the new model.
+The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. That includes private channels, and the text of each search query. A new message is found by keyword at once and by meaning after it is embedded. Changing the model, `dimensions` or `maxInputChars` embeds everything again. While servers are replaced, those with the model from before search by keyword. A message that such a server receives is found by meaning only after a server with the new model receives another one.
 
 While the provider fails or takes over 3 seconds, `GET /v1/search` returns the keyword results with `"degraded": true`. Texts that the provider refuses are logged and stay findable by keyword.
 
@@ -72,8 +78,7 @@ Every index ranks only what the principal may read. `lakebaseSearch()` weighs a 
 To run hybrid search on PGlite, pass a database with pgvector:
 
 ```typescript
-import { vector } from "@electric-sql/pglite/vector";
-import { createPgliteDatabase } from "message-layer/storage/pglite";
+import { createPgliteDatabase, vector } from "message-layer/storage/pglite";
 
 const db = await createPgliteDatabase("./.data/db", { extensions: { vector } });
 
@@ -82,7 +87,9 @@ await startServer({ db, config: { /* ... */ plugins: [searchPlugin({ index: post
 
 ### Bring your own
 
-`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint. For fewer `dimensions` than the model has by default, also pass `requestDimensions: true`, if the model can shorten its vectors. `text-embedding-3-large` needs that with `postgresSearch`, since pgvector's index takes up to 2,000 dimensions. For another provider, implement `Embedder`:
+`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint. For fewer `dimensions` than the model has by default, also pass `requestDimensions: true`, if the model can shorten its vectors. `text-embedding-3-large` needs that with `postgresSearch`, since pgvector's index takes up to 2,000 dimensions. Texts are cut after `maxInputChars`, 6,000 by default, and sent `batchSize` at a time, 64 by default.
+
+For another provider, implement `Embedder`:
 
 ```typescript
 type Embedder = {
@@ -104,9 +111,8 @@ type SearchIndexFactory = (ctx: { db: SqlDatabase; logger: PluginLogger }) => Pr
     documents: { documentId: string; score: number }[];
     degraded: boolean;
   }>;
-  documentsChanged: () => void;
-  settled: () => Promise<void>;
-  dispose: () => Promise<void>;
+  documentsChanged: () => void; // called after documents were written
+  dispose: () => Promise<void>; // called when the server stops
 }>;
 ```
 

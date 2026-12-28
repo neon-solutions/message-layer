@@ -282,24 +282,24 @@ export const createSqlSearchIndex = async (
     }
   };
 
-  const index: SearchIndex = {
+  const settled = async (): Promise<void> => {
+    if (running !== undefined) {
+      await running;
+      await settled();
+    }
+  };
+
+  return {
     search: async (request) => searchWith(request, { db, dialect, embedder, logger }),
     documentsChanged() {
       changes += 1;
       start();
     },
-    async settled() {
-      if (running !== undefined) {
-        await running;
-        await index.settled();
-      }
-    },
+    settled,
     async dispose() {
       stopped.abort();
       await running;
       retry.stop();
     },
   };
-
-  return index;
 };
