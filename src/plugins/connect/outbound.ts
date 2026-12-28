@@ -138,11 +138,13 @@ const attachmentPart = async (
       };
     }
 
-    options.signal.throwIfAborted();
+    const signal = sendSignal(options);
+
+    signal.throwIfAborted();
 
     const { content } = await orAbort(
       deps.service.downloadArtifact(link.principal, input.artifactId),
-      sendSignal(options),
+      signal,
     );
 
     return {

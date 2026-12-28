@@ -105,23 +105,30 @@ export const findOrLink = async (
  * holds the lease, its first message may already be on the way under the old id.
  */
 const correctId = async (deps: ConnectDeps, connection: ConnectConnection): Promise<void> => {
-  await deps.db.query(
-    `UPDATE connect_connections SET id = ?
-      WHERE channel_id = ?
-        AND (lease_until IS NULL OR lease_until < ?)
-        AND NOT EXISTS (SELECT 1 FROM connect_connections o WHERE o.id = ?)
-        AND NOT EXISTS (SELECT 1 FROM connect_cursors c WHERE c.connection_id = connect_connections.id)
-        AND NOT EXISTS (
-          SELECT 1 FROM connect_links l
-           WHERE l.connection_id = connect_connections.id AND l.remote_id <> ?)`,
-    [
-      connection.id,
+  await deps.db.tx(async (tx) => {
+    // Without the lock, the update could miss a cursor written after it started.
+    await tx.query("SELECT id FROM connect_connections WHERE channel_id = ? FOR UPDATE", [
       connection.channelId,
-      new Date().toISOString(),
-      connection.id,
-      CONNECTION_ACTOR,
-    ],
-  );
+    ]);
+
+    await tx.query(
+      `UPDATE connect_connections SET id = ?
+        WHERE channel_id = ?
+          AND (lease_until IS NULL OR lease_until < ?)
+          AND NOT EXISTS (SELECT 1 FROM connect_connections o WHERE o.id = ?)
+          AND NOT EXISTS (SELECT 1 FROM connect_cursors c WHERE c.connection_id = connect_connections.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM connect_links l
+             WHERE l.connection_id = connect_connections.id AND l.remote_id <> ?)`,
+      [
+        connection.id,
+        connection.channelId,
+        new Date().toISOString(),
+        connection.id,
+        CONNECTION_ACTOR,
+      ],
+    );
+  });
 };
 
 const recordConnection = async (
