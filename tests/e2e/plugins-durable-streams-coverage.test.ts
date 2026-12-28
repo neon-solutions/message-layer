@@ -791,5 +791,27 @@ describe("Wave 4C-1: durable-streams & durable-streams-storage 100% coverage", (
         now: new Date().toISOString(),
       }),
     ).rejects.toThrow("stream is closed");
+
+    // The stream is deleted between its commit and the answer
+    const vanishRes = await fetch(base, {
+      method: "POST",
+      headers: { "x-principal": JSON.stringify(owner) },
+      body: JSON.stringify({ targetStreamId: pubCh, targetStreamType: "channel" }),
+    });
+    const vanishId = ((await vanishRes.json()) as { durableStreamId: string }).durableStreamId;
+    const unsubVanish = srv.bus.subscribe(async (ev) => {
+      if (ev.type === "message.appended") {
+        await srv.db.query("DELETE FROM dss_streams WHERE id=?", [vanishId]);
+      }
+    });
+    expect(
+      (
+        await fetch(`${base}/${vanishId}/commit`, {
+          method: "POST",
+          headers: { "x-principal": JSON.stringify(owner) },
+        })
+      ).status,
+    ).toBe(404);
+    unsubVanish();
   });
 });

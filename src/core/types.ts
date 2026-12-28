@@ -1,3 +1,4 @@
+import type { DbClient } from "../db.js";
 import type { EventBus } from "../event-bus.js";
 import type { StorageAdapter } from "../storage.js";
 import type {
@@ -175,6 +176,20 @@ export type AppendMessageInput = {
   parts: MessagePart[];
   idempotencyKey: string;
   autoRequestOnDeny?: boolean;
+};
+
+/**
+ * A message whose parts come from rows that must not change before it is stored, such as the chunks
+ * of a stream. Both callbacks run in the transaction of the append. If either rejects, nothing is
+ * stored.
+ */
+export type MessageSource = {
+  /** Locks and reads the rows, before the append locks the org. `null` appends nothing. */
+  readonly compose: (
+    tx: DbClient,
+  ) => Promise<(AppendMessageInput & { readonly autoRequestOnDeny?: false | undefined }) | null>;
+  /** Records in the same rows that the message exists, while the append holds the org. */
+  readonly stored: (tx: DbClient, message: AppendMessageSuccess) => Promise<void>;
 };
 
 export type AppendMessageSuccess = {

@@ -20,6 +20,8 @@ Provides append-only, resumable chunk streams in SQL for progressive agent outpu
 | `POST` | `/v1/durable-streams/:streamId/close` | Close stream and write backup to artifact storage |
 | `POST` | `/v1/durable-streams/:streamId/commit` | Concatenate all chunks and append as a single message on `targetStreamId` |
 
+A stream gets one message. A chunk that arrives during a commit is either in the message or refused with `400`, and every other commit answers with the same `committedMessageId`. A commit that is refused leaves the stream as it was.
+
 ## `durable-streams-storage`
 
 Import: `import { durableStreamsStoragePlugin } from "message-layer/plugins/durable-streams-storage"`
