@@ -5,20 +5,18 @@ import { parsePrincipalHeader } from "../../http/helpers.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { NotFoundError, PermissionError, ValidationError } from "../../types.js";
 import type { Principal } from "../../types.js";
-import {
-  PromoteBodySchema,
-  clampLimit,
-  highlightMatches,
-  scoreUnit,
-  tokenize,
-} from "./schemas.js";
-import type { MemoryUnit } from "./schemas.js";
+import { createStreamReader, readableStreams } from "../readable-streams.js";
+import type { Condition } from "../readable-streams.js";
+import type { RankedDocument, SearchIndex } from "../search/search-index.js";
+import { ANY_WORD, highlights } from "../search/text.js";
+import { decodeSqlRows } from "../sql-decode.js";
+import { MEMORY_UNITS, PromoteBodySchema, clampLimit } from "./schemas.js";
 import {
   assertActorInOrg,
-  listMemoryRowsForStream,
-  listPromotedMemoryRows,
+  listMemoriesOfStream,
+  listPromotedMemories,
+  loadMemories,
   loadMemoryById,
-  visibleStreamIdsFor,
 } from "./store.js";
 
 const withMemoryErrorHandling = async (
@@ -49,35 +47,6 @@ const withMemoryErrorHandling = async (
   }
 };
 
-const collectSearchCandidates = async (
-  ctx: PluginRuntimeContext,
-  principal: Principal,
-  streamIdFilter: string | undefined,
-): Promise<MemoryUnit[]> => {
-  const normalizedFilter =
-    streamIdFilter !== undefined && streamIdFilter.length > 0 ? streamIdFilter : null;
-
-  const visibleStreamIds = await visibleStreamIdsFor(ctx, principal, normalizedFilter);
-  const perStream: MemoryUnit[] = [];
-
-  // oxlint-disable-next-line anti-slop-martinfowler/loops -- sequential stream fetches bound per-request DB fan-out
-  for (const sid of visibleStreamIds) {
-    // oxlint-disable-next-line no-await-in-loop -- bound per-request DB fan-out across visible streams
-    const units = await listMemoryRowsForStream(ctx, principal.orgId, sid);
-
-    perStream.push(...units);
-  }
-
-  const promoted =
-    normalizedFilter === null ? await listPromotedMemoryRows(ctx, principal.orgId) : [];
-
-  const deduped = new Map(
-    [...perStream, ...promoted].map((unit) => [unit.id, unit] as const),
-  );
-
-  return [...deduped.values()];
-};
-
 const handleListMemory = async (
   c: HttpRouteContext,
   ctx: PluginRuntimeContext,
@@ -95,7 +64,7 @@ const handleListMemory = async (
     if (streamId !== undefined && streamId.length > 0) {
       await ctx.service.assertCanReadStream(principal, streamId);
 
-      const allUnits = await listMemoryRowsForStream(ctx, principal.orgId, streamId);
+      const allUnits = await listMemoriesOfStream(ctx.db, principal.orgId, streamId);
       const units = promotedOnly ? allUnits.filter((u) => u.promoted) : allUnits;
 
       return c.json({ units });
@@ -110,15 +79,83 @@ const handleListMemory = async (
 
     await assertActorInOrg(ctx, principal);
 
-    const units = await listPromotedMemoryRows(ctx, principal.orgId);
+    const units = await listPromotedMemories(ctx.db, principal.orgId);
 
     return c.json({ units });
   });
 };
 
+const HighlightRowSchema = Schema.Struct({
+  id: Schema.String,
+  highlights: Schema.String.pipe(Schema.Array, Schema.fromJsonString),
+});
+
+const loadHighlights = async (
+  ctx: PluginRuntimeContext,
+  query: string,
+  memoryIds: readonly string[],
+): Promise<ReadonlyMap<string, readonly string[]>> => {
+  const { rows } = await ctx.db.query(
+    `SELECT d.id, ${highlights("canonical_text")} AS highlights
+       FROM memory_units d, (SELECT ${ANY_WORD} AS terms) q
+      WHERE d.id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))`,
+    [query, JSON.stringify(memoryIds)],
+  );
+
+  return new Map(
+    decodeSqlRows(HighlightRowSchema, rows, "memory_units").map((row) => [row.id, row.highlights]),
+  );
+};
+
+/** Loads what an index ranked, without what is gone, out of date, or may not be read. */
+const loadHits = async (
+  ctx: PluginRuntimeContext,
+  principal: Principal,
+  query: string,
+  ranked: readonly RankedDocument[],
+) => {
+  const ids = ranked.map((document) => document.documentId);
+  const readable = createStreamReader(ctx, principal);
+
+  const [units, around] = await Promise.all([
+    loadMemories(ctx.db, ids),
+    loadHighlights(ctx, query, ids),
+  ]);
+
+  const found = new Map(units.map((unit) => [unit.id, unit]));
+
+  const hits = await Promise.all(
+    ranked.map(async ({ documentId, score }) => {
+      const unit = found.get(documentId);
+      const highlighted = around.get(documentId);
+
+      if (unit === undefined || highlighted === undefined || unit.orgId !== principal.orgId) {
+        return [];
+      }
+
+      return unit.promoted || (await readable(unit.sourceStreamId, unit.sourceStreamType))
+        ? [{ unit, score: Number(score.toFixed(6)), highlights: highlighted }]
+        : [];
+    }),
+  );
+
+  return hits.flat();
+};
+
+const readableMemories = (principal: Principal, streamId: string): Condition => {
+  const streams = readableStreams(principal);
+  const readable = `${MEMORY_UNITS.current} AND d.org_id = ? AND (d.promoted = 1 OR d.source_stream_id IN (${streams.sql}))`;
+  const params = [principal.orgId, ...streams.params];
+
+  return streamId.length === 0
+    ? { sql: readable, params }
+    : { sql: `${readable} AND d.source_stream_id = ?`, params: [...params, streamId] };
+};
+
 const handleSearchMemory = async (
   c: HttpRouteContext,
   ctx: PluginRuntimeContext,
+  index: SearchIndex,
 ): Promise<Response> => {
   const principal = parsePrincipalHeader(c.req.header("x-principal"));
 
@@ -127,34 +164,27 @@ const handleSearchMemory = async (
   }
 
   return withMemoryErrorHandling(c, ctx, async () => {
-    const q = (c.req.query("q") ?? "").trim();
+    // Postgres takes no text with a NUL.
+    const q = (c.req.query("q") ?? "").replaceAll("\0", " ").trim();
 
     if (q.length === 0) {
       return c.json({ error: "q is required", code: "VALIDATION" }, 400);
     }
 
-    const limit = clampLimit(c.req.query("limit"));
-
     await assertActorInOrg(ctx, principal);
 
-    const candidates = await collectSearchCandidates(ctx, principal, c.req.query("streamId"));
-    const queryTokens = tokenize(q);
+    const limit = clampLimit(c.req.query("limit"));
 
-    const ranked = candidates
-      .flatMap((unit) => {
-        const score = scoreUnit(unit, queryTokens);
+    const { degraded, documents } = await index.search({
+      query: q,
+      where: readableMemories(principal, c.req.query("streamId") ?? ""),
+      limit,
+    });
 
-        return score > 0 ? [{ unit, score }] : [];
-      })
-      .toSorted((a, b) => b.score - a.score)
-      .slice(0, limit)
-      .map(({ unit, score }) => ({
-        unit,
-        score: Number(score.toFixed(3)),
-        highlights: highlightMatches(unit.canonicalText, queryTokens),
-      }));
+    const hits = await loadHits(ctx, principal, q, documents);
 
-    return c.json({ query: q, hits: ranked });
+    // An index may return more than it was asked for.
+    return c.json({ query: q, hits: hits.slice(0, limit), degraded });
   });
 };
 
@@ -170,7 +200,7 @@ const handleGetMemory = async (
 
   return withMemoryErrorHandling(c, ctx, async () => {
     const memoryId = c.req.param("memoryId");
-    const unit = await loadMemoryById(ctx, principal.orgId, memoryId);
+    const unit = await loadMemoryById(ctx.db, principal.orgId, memoryId);
 
     if (unit === null) {
       return c.json({ error: "not found", code: "NOT_FOUND" }, 404);
@@ -198,7 +228,7 @@ const handlePromoteMemory = async (
     await assertActorInOrg(ctx, principal);
 
     const memoryId = c.req.param("memoryId");
-    const unit = await loadMemoryById(ctx, principal.orgId, memoryId);
+    const unit = await loadMemoryById(ctx.db, principal.orgId, memoryId);
 
     if (unit === null) {
       return c.json({ error: "not found", code: "NOT_FOUND" }, 404);
@@ -227,15 +257,15 @@ const handlePromoteMemory = async (
       summary: decoded.success.summary,
     });
 
-    const updated = await loadMemoryById(ctx, principal.orgId, memoryId);
+    const updated = await loadMemoryById(ctx.db, principal.orgId, memoryId);
 
     return c.json({ unit: updated ?? unit });
   });
 };
 
-export const registerMemoryRoutes = (ctx: PluginRuntimeContext): void => {
+export const registerMemoryRoutes = (ctx: PluginRuntimeContext, index: SearchIndex): void => {
   ctx.app.get("/v1/memory", async (c) => handleListMemory(c, ctx));
-  ctx.app.get("/v1/memory/search", async (c) => handleSearchMemory(c, ctx));
+  ctx.app.get("/v1/memory/search", async (c) => handleSearchMemory(c, ctx, index));
   ctx.app.get("/v1/memory/:memoryId", async (c) => handleGetMemory(c, ctx));
   ctx.app.post("/v1/memory/:memoryId/promote", async (c) => handlePromoteMemory(c, ctx));
 };

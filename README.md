@@ -383,11 +383,17 @@ connectPlugin({
 - Options, serverless hosts and the protocol: [`docs/spec/connect.md`](docs/spec/connect.md)
 
 #### `memory`
-Derives reusable **memory units** from text parts of `message.appended` events. Units are normalized, chunked, deduplicated by content hash, and tagged with extracted keywords — never a 1:1 copy of message text. Source `streamId` / `streamType` / `visibility` are snapshotted at insert time so derived data cannot widen retroactively.
+Turns messages into **memory units** through an engine: `sentenceMemory()` (default, no model) or `mastraMemory({ model })` from `message-layer/plugins/memory/mastra`, where a model writes dated observations with [Mastra](https://mastra.ai/docs/memory/observational-memory).
+
+```ts
+memoryPlugin({ engine: mastraMemory({ model: "openai/gpt-5-mini" }), index: lakebaseSearch({ embedder }) });
+```
+
+Editing or redacting a message removes what was made from it. Source `streamId` / `streamType` / `visibility` are snapshotted at insert time so derived data cannot widen retroactively.
 
 - Adds `GET /v1/memory?streamId=…` — list memory bound to a stream
 - Adds `GET /v1/memory?promoted=true` — list org-wide promoted memory
-- Adds `GET /v1/memory/search?q=…` — lexical search over visible memory
+- Adds `GET /v1/memory/search?q=…` — search visible memory by keyword, and by meaning with an embedder
 - Adds `GET /v1/memory/:id` — fetch one unit (with provenance + keywords)
 - Adds `POST /v1/memory/:id/promote` — promote a unit org-wide (requires `memory:promote`)
 
@@ -524,7 +530,7 @@ Every authenticated request carries an `x-principal` JSON header. See [`docs/spe
 | `GET` | `/v1/webhooks/subscriptions` | List webhook subscriptions (`webhooks` plugin) |
 | `PATCH` | `/v1/webhooks/subscriptions/:id` | Enable/disable webhook (`webhooks` plugin) |
 | `GET` | `/v1/memory?streamId=…` | List memory units bound to a stream (`memory` plugin) |
-| `GET` | `/v1/memory/search?q=…` | Lexical search over visible memory (`memory` plugin) |
+| `GET` | `/v1/memory/search?q=…` | Search visible memory (`memory` plugin) |
 | `GET` | `/v1/memory/:id` | Fetch one memory unit (`memory` plugin) |
 | `POST` | `/v1/memory/:id/promote` | Promote memory org-wide (`memory` plugin) |
 | `GET` | `/v1/search?q=…` | Mixed-entity privacy-aware search (`search` plugin) |

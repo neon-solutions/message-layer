@@ -1,6 +1,7 @@
-import { Option, Predicate, Schema } from "effect";
+import { Predicate } from "effect";
 import type { SqlDatabase } from "../../db.js";
 import type { DomainEvent } from "../../types.js";
+import { deletedStreams } from "../deleted-channel.js";
 import {
   deleteDocumentsOfStreams,
   deleteMemoriesOfMessage,
@@ -10,27 +11,11 @@ import {
   indexThreadsOnMessages,
 } from "./documents.js";
 
-const ChannelDeletedSchema = Schema.Struct({
-  kind: Schema.Literal("channel.deleted"),
-  channelId: Schema.String,
-  threadIds: Schema.Array(Schema.String),
-});
-
-const indexDeletedChannel = async (db: SqlDatabase, event: DomainEvent): Promise<void> => {
-  const deleted = Schema.decodeUnknownOption(ChannelDeletedSchema)(event.payload);
-
-  if (Option.isSome(deleted)) {
-    const { channelId, threadIds } = deleted.value;
-
-    await deleteDocumentsOfStreams(db, event.orgId, [channelId, ...threadIds]);
-  }
-};
-
 export const indexEvent = async (db: SqlDatabase, event: DomainEvent): Promise<void> => {
   const { actorId, channelId, messageId } = event.payload;
 
   if (event.type === "audit.logged") {
-    await indexDeletedChannel(db, event);
+    await deleteDocumentsOfStreams(db, event.orgId, deletedStreams(event));
   } else if (event.type === "channel.created" && Predicate.isString(channelId)) {
     await indexChannels(db, { id: channelId });
   } else if (event.type === "thread.created" && Predicate.isString(event.payload.parentMessageId)) {

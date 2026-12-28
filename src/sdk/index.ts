@@ -369,7 +369,7 @@ export class MessageLayerClient {
   async searchMemory(
     query: string,
     options?: { readonly streamId?: string; readonly limit?: number },
-  ): Promise<{ query: string; hits: MemoryHit[] }> {
+  ): Promise<{ query: string; hits: MemoryHit[]; degraded: boolean }> {
     return searchMemoryUnits(this.transport, query, options);
   }
 

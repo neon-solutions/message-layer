@@ -15,19 +15,19 @@ export const lakebaseSearch =
         keyword: {
           extension: "lakebase_text",
           index: {
-            name: "idx_search_documents_bm25",
+            name: `idx_${ctx.table.name}_bm25`,
             definition: "lakebase_bm25 (search_text) WITH (prefilter = true)",
           },
           matches: `
              SELECT id, score FROM (
-               SELECT d.id, d.search_text <@> to_bm25query(to_tsvector('english', ?), 'idx_search_documents_bm25') AS score
-                 FROM search_documents d WHERE $where
+               SELECT d.id, d.search_text <@> to_bm25query(to_tsvector('english', ?), 'idx_${ctx.table.name}_bm25') AS score
+                 FROM ${ctx.table.name} d WHERE $where
              ) scored WHERE score < 0 ORDER BY score LIMIT ${CANDIDATES}`,
         },
         vector: {
           extension: "lakebase_vector",
           index: {
-            name: "idx_search_documents_ann",
+            name: `idx_${ctx.table.name}_ann`,
             definition: "lakebase_ann (embedding vector_cosine_ops)",
           },
           setting: "lakebase_ann.prefilter = on",

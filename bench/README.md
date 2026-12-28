@@ -41,3 +41,34 @@ The search of version 0.5 and `postgresSearch()` on 120 questions, 64,939 docume
 | `postgresSearch()` | 0.883 | 0.702 | 0.917 | 14.4 s | 31 ms | 40 ms |
 
 The latency that the benchmark prints includes the way to the database and to the embedding provider. On Neon, the keyword and the vector query of a 500-message org take 3 to 4 ms each in the database. Over all 32,000 documents they take 25 to 55 ms and 3 to 12 ms.
+
+## Memory
+
+`pnpm bench:memory` loads the same questions, waits until the memory plugin has read every message, and measures `GET /v1/memory/search`.
+
+```bash
+pnpm bench:memory                                  # sentenceMemory(), PGlite, keyword search
+pnpm bench:memory --index lakebase --embeddings    # hybrid search, with the variables from above
+pnpm bench:memory --engine mastra --questions 30   # mastraMemory(), with --model gpt-5-4-mini
+pnpm bench:memory --answers                        # also asks the model each question
+```
+
+The metrics by session are the ones of search. `answered` is how often the model answers right from the best memories that fit into `--context` characters, 4,000 by default. The same model compares its answer with the one in the dataset.
+
+### Results
+
+The memory of version 0.5 and `sentenceMemory()` with `postgresSearch()`, 60 questions, 29,321 messages, PGlite on an Apple laptop:
+
+| Memory | session all@5 | session all@10 | session ndcg@10 | Reading all messages | p50 | p95 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 0.5 | 0.717 | 0.767 | 0.713 | 115 s | 85 ms | 112 ms |
+| `sentenceMemory()` | 0.817 | 0.917 | 0.826 | 57 s | 36 ms | 58 ms |
+
+Both engines with `lakebaseSearch({ embedder })` on Neon, 30 questions, 14,609 messages, `gpt-5-4-mini`:
+
+| Engine | session all@5 | session all@10 | session ndcg@10 | answered | Memories |
+| --- | --- | --- | --- | --- | --- |
+| `sentenceMemory()` | 0.933 | 1.000 | 0.957 | 0.733 (22) | 123,323 |
+| `mastraMemory()` | 0.900 | 0.967 | 0.917 | 0.867 (26) | 9,569 |
+
+Three of the four questions between them are about preferences, where `mastraMemory()` answers 4 of 5 and `sentenceMemory()` 1 of 5. 30 questions are too few to say that one engine is better.

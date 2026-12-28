@@ -66,8 +66,8 @@ This is AGENTS.md rule #5 ("permission-first design") end to end.
 ### 4. Memory derivation
 
 The `memory` plugin subscribes to `message.appended`, normalizes text
-parts into **memory units** (chunked, deduplicated by content hash,
-keyword-tagged), and records them in its own `memory_units` /
+parts into **memory units** (one per sentence of a long message,
+deduplicated by content hash, keyword-tagged), and records them in its own `memory_units` /
 `memory_source_messages` tables. Each unit snapshots `source_stream_id`,
 `source_stream_type`, and `source_visibility` at insertion time so a
 later visibility change can never retroactively widen the audience

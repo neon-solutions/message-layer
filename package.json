@@ -67,6 +67,10 @@
       "import": "./dist/plugins/memory.js",
       "types": "./dist/plugins/memory.d.ts"
     },
+    "./plugins/memory/mastra": {
+      "import": "./dist/plugins/memory/mastra.js",
+      "types": "./dist/plugins/memory/mastra.d.ts"
+    },
     "./plugins/search": {
       "import": "./dist/plugins/search.js",
       "types": "./dist/plugins/search.d.ts"
@@ -116,6 +120,7 @@
     "test:coverage": "vitest run --coverage",
     "test:live:neon": "vitest run --config vitest.live.config.ts",
     "test:postgres": "vitest run --config vitest.postgres.config.ts",
+    "bench:memory": "tsx bench/memory.ts",
     "bench:search": "tsx bench/search.ts",
     "test:oracles": "vitest run tests/oracles",
     "oracle:gaps": "oracle-gaps --package . --source src/plugins/webhook-ssrf-guard.ts,src/core/messages.ts,src/core/messages-edit.ts,src/core/messages-write.ts,src/core/channels-delete.ts,src/core/db.ts,src/message-targets-backfill.ts,src/core/commands.ts,src/core/permission-requests-resolve.ts,src/core/messages-parts.ts",
@@ -148,16 +153,26 @@
     "ws": "8.18.3"
   },
   "peerDependencies": {
-    "@mariozechner/pi-coding-agent": "0.66.1"
+    "@mariozechner/pi-coding-agent": "0.66.1",
+    "@mastra/core": ">=1.86.0 <2",
+    "@mastra/memory": ">=1.45.0 <2"
   },
   "peerDependenciesMeta": {
     "@mariozechner/pi-coding-agent": {
+      "optional": true
+    },
+    "@mastra/core": {
+      "optional": true
+    },
+    "@mastra/memory": {
       "optional": true
     }
   },
   "devDependencies": {
     "@effect/tsgo": "0.74.4",
     "@mariozechner/pi-coding-agent": "0.66.1",
+    "@mastra/core": "1.91.0",
+    "@mastra/memory": "1.45.0",
     "@oxlint/plugins": "1.96.0",
     "@tanstack/oracles": "0.0.11",
     "@types/node": "22.16.5",
@@ -169,7 +184,8 @@
     "oxlint-tsgolint": "7.0.2009",
     "tsx": "4.20.3",
     "typescript": "5.8.3",
-    "vitest": "5.1.2"
+    "vitest": "5.1.2",
+    "zod": "^4.6.7"
   },
   "packageManager": "pnpm@10.33.0",
   "engines": {

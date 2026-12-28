@@ -1,8 +1,14 @@
 import type { DbClient, SqlDatabase, SqlValue } from "../../db.js";
 import type { Principal } from "../../types.js";
-import { SOURCE_VERSION_SQL, STALE_SOURCES_SQL } from "../memory/schemas.js";
+import { SOURCE_VERSION_SQL, isCurrentMemory } from "../memory/schemas.js";
+import { MESSAGE_TEXT } from "../message-text.js";
+import { READABLE_STREAMS_INDEXES, readableStreams } from "../readable-streams.js";
+import type { Condition } from "../readable-streams.js";
+import type { SearchTable } from "./search-index.js";
+import { textColumns } from "./text.js";
 
-/** `search_text` leaves out what is over 200,000 characters: Postgres refuses a tsvector over 1 MB. */
+const { bodyHash, searchText } = textColumns("body");
+
 export const SEARCH_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS search_documents (
     id TEXT PRIMARY KEY,
@@ -15,8 +21,8 @@ export const SEARCH_SCHEMA = [
     promoted INTEGER NOT NULL DEFAULT 0,
     title TEXT NOT NULL,
     body TEXT NOT NULL,
-    search_text TSVECTOR NOT NULL GENERATED ALWAYS AS (to_tsvector('english', left(body, 200000))) STORED,
-    body_hash TEXT NOT NULL GENERATED ALWAYS AS (md5(body)) STORED,
+    ${searchText},
+    ${bodyHash},
     actor_type TEXT,
     metadata_json TEXT NOT NULL,
     source_changed_seq INTEGER,
@@ -29,14 +35,9 @@ export const SEARCH_SCHEMA = [
   SOURCE_VERSION_SQL,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_entity ON search_documents(entity_type, entity_id)`,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_stream ON search_documents(org_id, source_stream_id)`,
-  `CREATE INDEX IF NOT EXISTS idx_channels_org ON channels(org_id)`,
-  `CREATE INDEX IF NOT EXISTS idx_threads_org ON threads(org_id)`,
+  ...READABLE_STREAMS_INDEXES,
   `CREATE INDEX IF NOT EXISTS idx_threads_parent ON threads(parent_message_id)`,
 ];
-
-/** A tsquery for documents with any word of the parameter. */
-export const ANY_WORD =
-  "CAST(replace(CAST(plainto_tsquery('english', ?) AS TEXT), ' & ', ' | ') AS tsquery)";
 
 const documentId = (type: string, orgId: string, entityId: string): string =>
   `left(encode(sha256(convert_to(${orgId} || '|${type}|' || ${entityId}, 'UTF8')), 'hex'), 32)`;
@@ -54,21 +55,6 @@ const upsert = (select: string): string =>
      AND (d.promoted, d.title, d.body, d.metadata_json, d.source_changed_seq)
          IS DISTINCT FROM (EXCLUDED.promoted, EXCLUDED.title, EXCLUDED.body, EXCLUDED.metadata_json,
                            EXCLUDED.source_changed_seq)`;
-
-/**
- * `payload_json` without the NULs and halves of a character that JSON can escape and JSONB refuses.
- * `JSON.stringify` escapes no whole character this way. Escaped backslashes are written another way
- * first, so that `\u0000` in the text of a message stays.
- */
-const PAYLOAD = String.raw`CAST(regexp_replace(replace(payload_json, '\\', '\u005c'),
-  '\\u(0000|d[89a-f][0-9a-f]{2})', ' ', 'g') AS JSONB)`;
-
-/** The text parts of message `m`, NULL if it has none. */
-const MESSAGE_TEXT = `(
-  SELECT NULLIF(string_agg(p.payload ->> 'text', E'\\n' ORDER BY p.part_index), '')
-    FROM (SELECT part_index, ${PAYLOAD} AS payload
-            FROM message_parts WHERE message_id = m.id AND part_type = 'text') p
-   WHERE jsonb_typeof(p.payload -> 'text') = 'string')`;
 
 const cut = (text: string, length: number): string =>
   `CASE WHEN length(${text}) > ${length} THEN left(${text}, ${length - 3}) || '…' ELSE ${text} END`;
@@ -199,38 +185,47 @@ const hasMemoryTables = async (db: DbClient): Promise<boolean> => {
   return rows.length > 0;
 };
 
-/** Memory replaces units whose message changed, but only while it is on, and keeps those of deleted ones. */
-const isCurrent = (memoryId: string): string =>
-  `EXISTS (SELECT 1 FROM memory_source_messages s JOIN messages m ON m.id = s.message_id
-            WHERE s.memory_id = ${memoryId})
-   AND NOT EXISTS (SELECT 1 FROM ${STALE_SOURCES_SQL} WHERE s.memory_id = ${memoryId})`;
-
-/** Whether `d` is still what its source says. An update may be late, or have failed. */
-export const currentDocuments = async (db: DbClient): Promise<string> =>
-  `CASE d.entity_type
+export const searchDocuments = async (db: DbClient): Promise<SearchTable> => ({
+  name: "search_documents",
+  body: "body",
+  embedded: "entity_type IN ('message','memory')",
+  named: "entity_type IN ('actor','channel')",
+  // An update may be late, or have failed.
+  current: `CASE d.entity_type
      WHEN 'message' THEN ${isCurrentMessage}
      WHEN 'thread' THEN EXISTS (
        SELECT 1 FROM threads t LEFT JOIN messages m ON m.id = t.parent_message_id
         WHERE t.id = d.entity_id AND m.changed_seq IS NOT DISTINCT FROM d.source_changed_seq)
-     WHEN 'memory' THEN ${(await hasMemoryTables(db)) ? isCurrent("d.entity_id") : "FALSE"}
-     ELSE TRUE END`;
+     WHEN 'memory' THEN ${(await hasMemoryTables(db)) ? isCurrentMemory("d.entity_id") : "FALSE"}
+     ELSE TRUE END`,
+});
 
 const deleteStaleMemories = async (db: DbClient, scope: Scope): Promise<void> => {
   const { sql, params } = scoped("d.entity_id", scope);
 
   await db.query(
     `DELETE FROM search_documents d
-      WHERE d.entity_type = 'memory' AND ${sql} AND NOT (${isCurrent("d.entity_id")})`,
+      WHERE d.entity_type = 'memory' AND ${sql} AND NOT (${isCurrentMemory("d.entity_id")})`,
     params,
   );
 };
 
+export const deleteMemories = async (db: DbClient, memoryIds: readonly string[]): Promise<void> => {
+  await db.query(
+    `DELETE FROM search_documents
+      WHERE entity_type = 'memory' AND entity_id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))`,
+    [JSON.stringify(memoryIds)],
+  );
+};
+
+/** Also when memory is off, or handles the same event later. */
 export const deleteMemoriesOfMessage = async (db: DbClient, messageId: string): Promise<void> => {
   if (await hasMemoryTables(db)) {
     await db.query(
-      `DELETE FROM search_documents
-        WHERE entity_type = 'memory' AND entity_id IN (
-          SELECT s.memory_id FROM ${STALE_SOURCES_SQL} WHERE m.id = ?)`,
+      `DELETE FROM search_documents d
+        WHERE d.entity_type = 'memory' AND d.entity_id IN (
+          SELECT s.memory_id FROM memory_source_messages s WHERE s.message_id = ?)
+          AND NOT (${isCurrentMemory("d.entity_id")})`,
       [messageId],
     );
   }
@@ -255,7 +250,7 @@ export const indexMemories = async (db: DbClient, scope: Scope): Promise<void> =
                 'promoted', u.promoted = 1, 'promotionSummary', u.promotion_summary,
                 'createdAt', u.created_at) AS TEXT),
               NULL, u.created_at, u.updated_at
-         FROM memory_units u WHERE ${sql} AND ${isCurrent("u.id")}`,
+         FROM memory_units u WHERE ${sql} AND ${isCurrentMemory("u.id")}`,
     ),
     params,
   );
@@ -293,32 +288,18 @@ export type DocumentFilter = {
   readonly actorType?: string;
 };
 
-type Condition = { readonly sql: string; readonly params: readonly SqlValue[] };
-
 const oneOf = (values: readonly string[]): string => values.map(() => "?").join(",");
 
-/** The same rule as `PrivacyService.assertStreamReadable`, as a condition on `search_documents d`. */
-export const readableBy = (
-  principal: Principal,
-  filter: DocumentFilter,
-): Condition => {
-  const joined = `(SELECT mem.channel_id FROM memberships mem
-                    WHERE mem.org_id = ? AND mem.actor_id = ? AND mem.channel_id IS NOT NULL)`;
+export const readableBy = (principal: Principal, filter: DocumentFilter): Condition => {
+  const streams = readableStreams(principal);
 
   const clauses = [
-    `d.org_id = ?`,
+    "d.org_id = ?",
     `(d.entity_type = 'actor' OR (d.entity_type = 'memory' AND d.promoted = 1)
-      OR d.source_stream_id IN (
-        SELECT c.id FROM channels c
-         WHERE c.org_id = ? AND (c.visibility = 'public' OR c.id IN ${joined})
-        UNION ALL
-        SELECT t.id FROM threads t JOIN channels c ON c.id = t.channel_id
-         WHERE t.org_id = ? AND ((t.visibility = 'public' AND c.visibility = 'public')
-                                 OR t.channel_id IN ${joined})))`,
+      OR d.source_stream_id IN (${streams.sql}))`,
   ];
 
-  const { actorId, orgId } = principal;
-  const params: SqlValue[] = [orgId, orgId, orgId, actorId, orgId, orgId, actorId];
+  const params: SqlValue[] = [principal.orgId, ...streams.params];
 
   if (filter.entityTypes !== undefined && filter.entityTypes.length > 0) {
     clauses.push(`d.entity_type IN (${oneOf(filter.entityTypes)})`);

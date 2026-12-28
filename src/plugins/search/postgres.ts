@@ -7,13 +7,13 @@ import { CANDIDATES, createSqlSearchIndex } from "./sql-index.js";
  * that Postgres can compute quickly. How rare a word is and how long documents are comes from the
  * documents that match and may be read, so a score says nothing about the others.
  */
-const RANK_BY_WORDS = `
+const rankByWords = (table: string): string => `
    WITH words AS MATERIALIZED (
      SELECT word, CAST('''' || replace(replace(word, '\\', '\\\\'), '''', '''''') || '''' AS tsquery) AS term
        FROM unnest(tsvector_to_array(to_tsvector('english', ?))) AS word
    ), found AS MATERIALIZED (
      SELECT d.id, w.word, ts_rank(d.search_text, w.term) AS frequency, length(d.search_text) AS length
-       FROM words w JOIN search_documents d ON d.search_text @@ w.term
+       FROM words w JOIN ${table} d ON d.search_text @@ w.term
       WHERE $where
    ), documents AS (
      SELECT COUNT(*) AS count, AVG(length) AS length FROM (SELECT DISTINCT id, length FROM found) f
@@ -36,13 +36,13 @@ export const postgresSearch =
       ctx,
       {
         keyword: {
-          index: { name: "idx_search_documents_text", definition: "gin (search_text)" },
-          matches: RANK_BY_WORDS,
+          index: { name: `idx_${ctx.table.name}_text`, definition: "gin (search_text)" },
+          matches: rankByWords(ctx.table.name),
         },
         vector: {
           extension: "vector",
           index: {
-            name: "idx_search_documents_embedding",
+            name: `idx_${ctx.table.name}_embedding`,
             definition: "hnsw (embedding vector_cosine_ops)",
           },
           // Without it, a filter leaves only what is among the nearest `hnsw.ef_search` rows.

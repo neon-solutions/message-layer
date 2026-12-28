@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
-import { Predicate, Result, Schema } from "effect";
-import { JsonRecordSchema } from "../../core/schemas.js";
+import { Schema } from "effect";
+import { READABLE_STREAMS_INDEXES } from "../readable-streams.js";
+import type { SearchTable } from "../search/search-index.js";
+import { textColumns } from "../search/text.js";
 
 const StreamTypeSchema = Schema.Literals(["channel", "thread"]);
 const VisibilitySchema = Schema.Literals(["private", "public"]);
@@ -9,9 +11,29 @@ const VisibilitySchema = Schema.Literals(["private", "public"]);
 export const SOURCE_VERSION_SQL =
   "ALTER TABLE IF EXISTS memory_source_messages ADD COLUMN IF NOT EXISTS changed_seq INTEGER";
 
-/** Sources (`s`) whose message (`m`) is redacted or has another version by now. */
-export const STALE_SOURCES_SQL = `memory_source_messages s JOIN messages m ON m.id = s.message_id
-  AND (m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq)`;
+/**
+ * Whether all messages of a memory are still what it was made from. If not, it is about to go, or
+ * goes the next time that memory is on.
+ *
+ * `OFFSET 0` makes Postgres look up the sources of each memory. Without it, a table that has grown
+ * since its last `ANALYZE` is read as a whole.
+ */
+export const isCurrentMemory = (memoryId: string): string =>
+  `EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = ${memoryId})
+   AND NOT EXISTS (
+     SELECT 1 FROM memory_source_messages s LEFT JOIN messages m ON m.id = s.message_id
+      WHERE s.memory_id = ${memoryId}
+        AND (m.id IS NULL OR m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq)
+      OFFSET 0)`;
+
+const { bodyHash, searchText } = textColumns("canonical_text");
+
+export const MEMORY_UNITS: SearchTable = {
+  name: "memory_units",
+  body: "canonical_text",
+  embedded: "TRUE",
+  current: isCurrentMemory("d.id"),
+};
 
 export const MEMORY_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS memory_units (
@@ -44,10 +66,29 @@ export const MEMORY_SCHEMA = [
     FOREIGN KEY (memory_id) REFERENCES memory_units(id) ON DELETE CASCADE
   )`,
   SOURCE_VERSION_SQL,
+  // Sources with the same one belong together: the memory was made from all of them at once.
+  `ALTER TABLE memory_source_messages ADD COLUMN IF NOT EXISTS derivation_id TEXT`,
+  `ALTER TABLE memory_units ADD COLUMN IF NOT EXISTS ${searchText},
+                            ADD COLUMN IF NOT EXISTS ${bodyHash}`,
+  // The messages that memory knows of, and which of them wait to be made into memories.
+  `CREATE TABLE IF NOT EXISTS memory_messages (
+    message_id TEXT PRIMARY KEY,
+    stream_id TEXT NOT NULL,
+    stream_seq INTEGER NOT NULL,
+    waiting BOOLEAN NOT NULL DEFAULT TRUE,
+    claimed_until TEXT,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+  )`,
+  `CREATE TABLE IF NOT EXISTS memory_engine (id TEXT PRIMARY KEY)`,
+  ...READABLE_STREAMS_INDEXES,
+  `CREATE INDEX IF NOT EXISTS idx_memory_messages_waiting ON memory_messages(stream_id, stream_seq) WHERE waiting`,
+  `CREATE INDEX IF NOT EXISTS idx_memory_source_derivation ON memory_source_messages(derivation_id)`,
   `CREATE INDEX IF NOT EXISTS idx_memory_units_stream ON memory_units(org_id, source_stream_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_memory_units_promoted ON memory_units(org_id, promoted, promoted_at)`,
   `CREATE INDEX IF NOT EXISTS idx_memory_source_message ON memory_source_messages(message_id)`,
 ];
+
+const JsonStringsSchema = Schema.String.pipe(Schema.Array, Schema.fromJsonString);
 
 export const MemoryRowSchema = Schema.Struct({
   id: Schema.String,
@@ -58,7 +99,8 @@ export const MemoryRowSchema = Schema.Struct({
   content_hash: Schema.String,
   canonical_text: Schema.String,
   summary: Schema.String,
-  keywords_json: Schema.String,
+  keywords_json: JsonStringsSchema,
+  source_message_ids: JsonStringsSchema,
   created_by_actor_id: Schema.String,
   promoted: Schema.Finite,
   promoted_at: Schema.NullOr(Schema.String),
@@ -69,37 +111,6 @@ export const MemoryRowSchema = Schema.Struct({
 });
 
 export type MemoryRow = typeof MemoryRowSchema.Type;
-
-export const ChangedMessageRowSchema = Schema.Struct({
-  id: Schema.String,
-  org_id: Schema.String,
-  stream_id: Schema.String,
-  actor_id: Schema.String,
-  created_at: Schema.String,
-});
-
-export const SourceMessageRowSchema = Schema.Struct({
-  memory_id: Schema.String,
-  message_id: Schema.String,
-});
-
-export const VisibilityRowSchema = Schema.Struct({
-  visibility: VisibilitySchema,
-});
-
-export const MessagePartRowSchema = Schema.Struct({
-  changed_seq: Schema.NullOr(Schema.Finite),
-  part_type: Schema.String,
-  payload_json: Schema.NullOr(Schema.String),
-});
-
-export const MemoryIdRowSchema = Schema.Struct({
-  memory_id: Schema.String,
-});
-
-export const IdRowSchema = Schema.Struct({
-  id: Schema.String,
-});
 
 export const PromoteBodySchema = Schema.Struct({
   summary: Schema.optional(Schema.String.check(Schema.isMaxLength(500))),
@@ -126,7 +137,7 @@ export type MemoryUnit = {
 
 export type MemoryIndexEvent =
   | { readonly kind: "upsert"; readonly unit: MemoryUnit }
-  | { readonly kind: "delete"; readonly orgId: string; readonly memoryId: string };
+  | { readonly kind: "delete"; readonly memoryIds: readonly string[] };
 
 export type MemoryIndexProvider = (event: MemoryIndexEvent) => void | Promise<void>;
 
@@ -156,31 +167,6 @@ const STOPWORDS = new Set([
   "yes", "ok", "ya", "yeah", "uh", "um", "hmm", "lol",
 ]);
 
-const FILLER_PHRASES = new Set([
-  "ok", "okay", "thanks", "thank you", "ty", "lol", "haha", "hey", "hi",
-  "hello", "yes", "no", "yeah", "yep", "nope", "got it", "cool", "+1", "lgtm",
-]);
-
-export const normalizeText = (raw: string): string => raw.replaceAll(/\s+/gu, " ").trim();
-
-export const isFiller = (text: string): boolean => {
-  const lower = text.toLowerCase();
-
-  return lower.length <= 2 || FILLER_PHRASES.has(lower);
-};
-
-export const chunkIntoCandidates = (normalized: string): string[] => {
-  if (normalized.length <= 280) {
-    return [normalized];
-  }
-
-  return normalized
-    .split(/(?<=[.!?])\s+/gu)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .slice(0, 8);
-};
-
 export const summarize = (canonical: string): string =>
   canonical.length <= 140 ? canonical : `${canonical.slice(0, 137)}…`;
 
@@ -207,15 +193,7 @@ export const extractKeywords = (canonical: string): string[] => {
 export const contentHash = (orgId: string, streamId: string, canonical: string): string =>
   createHash("sha256").update(`${orgId}|${streamId}|${canonical.toLowerCase()}`).digest("hex");
 
-const StringArraySchema = Schema.Array(Schema.String);
-
-const parseKeywords = (raw: string): string[] => {
-  const decoded = Schema.decodeResult(Schema.fromJsonString(StringArraySchema))(raw);
-
-  return Result.isSuccess(decoded) ? [...decoded.success] : [];
-};
-
-export const mapRow = (row: MemoryRow, sourceMessageIds: string[]): MemoryUnit => ({
+export const mapRow = (row: MemoryRow): MemoryUnit => ({
   id: row.id,
   orgId: row.org_id,
   sourceStreamId: row.source_stream_id,
@@ -223,9 +201,9 @@ export const mapRow = (row: MemoryRow, sourceMessageIds: string[]): MemoryUnit =
   sourceVisibility: row.source_visibility,
   canonicalText: row.canonical_text,
   summary: row.summary,
-  keywords: parseKeywords(row.keywords_json),
+  keywords: [...row.keywords_json],
   createdByActorId: row.created_by_actor_id,
-  sourceMessageIds,
+  sourceMessageIds: [...row.source_message_ids],
   promoted: row.promoted === 1,
   promotedAt: row.promoted_at,
   promotedByActorId: row.promoted_by_actor_id,
@@ -234,96 +212,8 @@ export const mapRow = (row: MemoryRow, sourceMessageIds: string[]): MemoryUnit =
   updatedAt: row.updated_at,
 });
 
-export const tokenize = (query: string): string[] =>
-  query
-    .toLowerCase()
-    .split(/[^a-z0-9_-]+/gu)
-    .filter((tok) => tok.length >= 2);
-
-const escapeRegExp = (s: string): string =>
-  s.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
-
-export const scoreUnit = (unit: MemoryUnit, queryTokens: readonly string[]): number => {
-  if (queryTokens.length === 0) {
-    return 0;
-  }
-
-  const keywordSet = new Set(unit.keywords);
-  const lower = unit.canonicalText.toLowerCase();
-  let score = 0;
-
-  for (const token of queryTokens) {
-    if (keywordSet.has(token)) {
-      score += 5;
-      continue;
-    }
-
-    if (unit.keywords.some((kw) => kw.startsWith(token) || token.startsWith(kw))) {
-      score += 2;
-    }
-
-    if (new RegExp(`\\b${escapeRegExp(token)}\\b`, "u").test(lower)) {
-      score += 3;
-    }
-  }
-
-  if (score === 0) {
-    return 0;
-  }
-
-  const ageMs = Date.now() - new Date(unit.updatedAt).getTime();
-  const days = Math.max(0, ageMs / (1000 * 60 * 60 * 24));
-
-  return score + Math.max(0, 1 - days / 30);
-};
-
-export const highlightMatches = (canonical: string, queryTokens: readonly string[]): string[] => {
-  if (queryTokens.length === 0) {
-    return [];
-  }
-
-  const out: string[] = [];
-  const lower = canonical.toLowerCase();
-
-  for (const token of queryTokens) {
-    const idx = lower.indexOf(token);
-
-    if (idx === -1) {
-      continue;
-    }
-
-    const start = Math.max(0, idx - 24);
-    const end = Math.min(canonical.length, idx + token.length + 24);
-    const slice = canonical.slice(start, end);
-
-    out.push(start > 0 ? `…${slice}` : slice);
-
-    if (out.length >= 3) {
-      break;
-    }
-  }
-
-  return out;
-};
-
 export const clampLimit = (raw: string | undefined): number => {
   const n = Number(raw ?? "20");
 
   return !Number.isFinite(n) || n <= 0 ? 20 : Math.min(100, Math.floor(n));
-};
-
-export const extractTextFromPayload = (raw: string | null): string | null => {
-  if (raw === null || raw.length === 0) {
-    return null;
-  }
-
-  const decoded = Schema.decodeResult(Schema.fromJsonString(JsonRecordSchema))(raw);
-
-  if (Result.isFailure(decoded)) {
-    return null;
-  }
-
-  const { text } = decoded.success;
-
-  return Predicate.isString(text) && text.trim().length > 0 ? text : null;
 };
