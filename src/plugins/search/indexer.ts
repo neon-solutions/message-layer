@@ -332,8 +332,8 @@ const MemoryWithSourcesRowSchema = Schema.Struct({
 
 /** Memory replaces units whose message changed, but only while it is on. */
 const isCurrent = (memoryId: string): string =>
-  `${memoryId} IN (SELECT memory_id FROM memory_source_messages)
-   AND ${memoryId} NOT IN (SELECT s.memory_id FROM ${STALE_SOURCES_SQL})`;
+  `EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = ${memoryId})
+   AND NOT EXISTS (SELECT 1 FROM ${STALE_SOURCES_SQL} WHERE s.memory_id = ${memoryId})`;
 
 /** Memory can run without search and the other way round, so either may have missed changes. */
 const catchUpWithMemories = async (ctx: PluginRuntimeContext): Promise<void> => {

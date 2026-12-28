@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Predicate } from "effect";
+import type { DbClient } from "../../db.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import type { DomainEvent } from "../../types.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
@@ -38,11 +39,11 @@ type UpsertCandidateInput = {
 };
 
 const insertSource = async (
-  ctx: PluginRuntimeContext,
+  db: DbClient,
   input: UpsertCandidateInput,
   memoryId: string,
 ): Promise<void> => {
-  await ctx.service.db.query(
+  await db.query(
     `INSERT INTO memory_source_messages(memory_id,org_id,message_id,actor_id,created_at,changed_seq)
      VALUES (?,?,?,?,?,?)
      ON CONFLICT (memory_id, message_id) DO UPDATE SET changed_seq = EXCLUDED.changed_seq`,
@@ -59,28 +60,31 @@ const insertCandidateUnit = async (
   const summary = summarize(input.canonical);
   const keywords = extractKeywords(input.canonical);
 
-  await ctx.service.db.query(
-    `INSERT INTO memory_units(
-        id,org_id,source_stream_id,source_stream_type,source_visibility,
-        content_hash,canonical_text,summary,keywords_json,
-        created_by_actor_id,promoted,created_at,updated_at
-     ) VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?)`,
-    [
-      id,
-      input.orgId,
-      input.streamId,
-      input.resolved.streamType,
-      input.resolved.visibility,
-      hash,
-      input.canonical,
-      summary,
-      JSON.stringify(keywords),
-      input.actorId,
-      input.now,
-      input.now,
-    ],
-  );
-  await insertSource(ctx, input, id);
+  // A unit without its source would keep the text of a message that is redacted later.
+  await ctx.service.db.tx(async (tx) => {
+    await tx.query(
+      `INSERT INTO memory_units(
+          id,org_id,source_stream_id,source_stream_type,source_visibility,
+          content_hash,canonical_text,summary,keywords_json,
+          created_by_actor_id,promoted,created_at,updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,0,?,?)`,
+      [
+        id,
+        input.orgId,
+        input.streamId,
+        input.resolved.streamType,
+        input.resolved.visibility,
+        hash,
+        input.canonical,
+        summary,
+        JSON.stringify(keywords),
+        input.actorId,
+        input.now,
+        input.now,
+      ],
+    );
+    await insertSource(tx, input, id);
+  });
 
   return {
     id,
@@ -119,7 +123,7 @@ const upsertCandidateUnit = async (
     return insertCandidateUnit(ctx, input, hash);
   }
 
-  await insertSource(ctx, input, existing.id);
+  await insertSource(ctx.service.db, input, existing.id);
   await ctx.service.db.query("UPDATE memory_units SET updated_at=? WHERE id=?", [
     input.now,
     existing.id,
@@ -273,6 +277,12 @@ export const applyMessageEdit = async (
 
 /** Drops what was derived from an older version of a message that changed while memory was off. */
 export const catchUpWithChanges = async (ctx: PluginRuntimeContext): Promise<void> => {
+  // Before 0.4.0, a stop between two writes could leave a unit that no redaction finds.
+  await ctx.service.db.query(
+    `DELETE FROM memory_units u
+      WHERE NOT EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = u.id)`,
+  );
+
   const { rows } = await ctx.service.db.query(
     `SELECT DISTINCT m.id, m.org_id, m.stream_id, m.actor_id, m.created_at
        FROM ${STALE_SOURCES_SQL} ORDER BY m.id`,

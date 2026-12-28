@@ -401,12 +401,11 @@ describe("search plugin (standalone)", () => {
     await service.editMessage(admin, third, [{ type: "text", payload: { text: "herbs are dry" } }]);
     await expect.poll(memories, { timeout: 5000 }).toEqual([]);
     await alone.dispose();
-    // Memory stopped while it was deleting the unit.
+    // Before 0.4.0, memory could stop between deleting the source and the unit.
     await db.query("DELETE FROM memory_source_messages WHERE message_id=?", [second]);
     const both = await makeHarness(plugins, db);
     await expectStored([
       ...["figs are dry", "herbs are dry"].flatMap(about),
-      "unit grapes are sweet",
       "thread untitled",
       "thread untitled",
       "thread untitled",
