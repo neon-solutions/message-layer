@@ -505,6 +505,33 @@ describe("a promotion that is applied late", () => {
     await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(2);
   });
 
+  test("leaves the other memories of a later message as they are", async () => {
+    const engine: MemoryEngine = {
+      ...sentenceMemory(),
+      derive: async (messages) =>
+        messages.flatMap(({ id, text }) => text.split("|").map((part) => ({ text: part, sourceMessageIds: [id] }))),
+    };
+    const { client, general, principal, say, server } = await start(await database(), { engine });
+    const approved = await say("lynx");
+    const later = await say("lynx|ocelot");
+    const idOf = async (text: string) =>
+      (await client.listMemory(general)).find((one) => one.canonicalText === text && one.sourceMessageIds.includes(later))?.id ?? "";
+    await expect.poll(async () => idOf("ocelot")).not.toBe("");
+    const [lynx, ocelot] = [await idOf("lynx"), await idOf("ocelot")];
+    await client.promoteMemory(ocelot, "worth knowing");
+    await expect.poll(async () => client.listPromotedMemory()).toHaveLength(1);
+    await server.service.recordMemoryPromotion(principal, {
+      memoryId: lynx,
+      sourceStreamId: general,
+      sourceStreamType: "channel",
+      sources: [{ messageId: approved, changedSeq: null }],
+    });
+
+    await expect.poll(async () => client.listMemory(general)).toHaveLength(3);
+    const promoted = (await client.listPromotedMemory()).map((one) => [one.id, one.sourceMessageIds, one.promotionSummary]);
+    expect(promoted).toEqual([[ocelot, [later], "worth knowing"], [lynx, [approved], null]]);
+  });
+
   test("doesn't hold for another version of an approved message", async () => {
     const { approved, client, general, later, promote } = await twice();
     const [before] = await client.listMemory(general);

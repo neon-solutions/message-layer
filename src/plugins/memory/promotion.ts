@@ -72,6 +72,7 @@ export const applyPromotion = async (db: SqlDatabase, event: DomainEvent): Promi
     const forgotten = await forgetMessages(
       tx,
       later.map(({ messageId }) => messageId),
+      memoryId,
     );
 
     return { deleted: forgotten.deleted, kept: [memoryId, ...forgotten.kept] };

@@ -67,21 +67,23 @@ export type Forgotten = { readonly deleted: readonly string[]; readonly kept: re
 
 /**
  * Takes back what was made from messages that changed. What was made from others together with them
- * goes too, and those are read again.
+ * goes too, and those are read again. With a `memoryId`, only that memory gives the messages up.
  */
 export const forgetMessages = async (
   tx: DbClient,
   messageIds: readonly string[],
+  memoryId?: string,
 ): Promise<Forgotten> => {
   const ids = JSON.stringify(messageIds);
+  const ofMemory = memoryId === undefined ? "" : "AND memory_id = ?";
 
   const sources = await tx.query(
     `WITH changed AS (SELECT jsonb_array_elements_text(CAST(? AS JSONB)) AS id
      ), gone AS (
        DELETE FROM memory_source_messages
-        WHERE message_id IN (SELECT id FROM changed)
-           OR derivation_id IN (SELECT derivation_id FROM memory_source_messages
-                                 WHERE message_id IN (SELECT id FROM changed))
+        WHERE (message_id IN (SELECT id FROM changed)
+               OR derivation_id IN (SELECT derivation_id FROM memory_source_messages
+                                     WHERE message_id IN (SELECT id FROM changed))) ${ofMemory}
        RETURNING memory_id, message_id
      ), again AS (
        UPDATE memory_messages q
@@ -91,7 +93,7 @@ export const forgetMessages = async (
           AND q.message_id IN (SELECT id FROM changed UNION SELECT message_id FROM gone)
      )
      SELECT DISTINCT memory_id AS id FROM gone`,
-    [ids],
+    memoryId === undefined ? [ids] : [ids, memoryId],
   );
 
   const linked = idsOf(sources.rows, "memory_source_messages");
@@ -144,7 +146,7 @@ export const forgetStreams = async (
 
 /**
  * Before 0.5.3 a promoted memory went on to take messages, also ones that differ in case. Leaves it
- * the one that it was made from.
+ * the one that it was made from: with another one, it could keep a redacted spelling.
  */
 export const dropLaterSources = async (db: DbClient): Promise<void> => {
   await db.query(
