@@ -50,11 +50,12 @@ const assertPeerUrl = ({ id, peer }: ConnectConnection): void => {
   }
 };
 
-const assertUnique = (values: readonly string[], label: string): void => {
-  const repeated = values.find((value, index) => values.indexOf(value) !== index);
+const assertUniqueIds = (connections: readonly ConnectConnection[]): void => {
+  const ids = connections.map((connection) => connection.id);
+  const repeated = ids.find((id, index) => ids.indexOf(id) !== index);
 
   if (repeated !== undefined) {
-    throw new Error(`connect: ${label} ${repeated} is used by more than one connection`);
+    throw new Error(`connect: id ${repeated} is used by more than one connection`);
   }
 };
 
@@ -66,14 +67,7 @@ const openLinks = async (
     throw new Error("connect: add at least one connection");
   }
 
-  assertUnique(
-    connections.map((connection) => connection.id),
-    "id",
-  );
-  assertUnique(
-    connections.map((connection) => connection.channelId),
-    "channel",
-  );
+  assertUniqueIds(connections);
 
   const links = await mapInOrder(connections, async (connection) => {
     assertPeerUrl(connection);
@@ -143,6 +137,9 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
     }
   };
 
+  // One queue per connection, so a busy one can't hold back the others.
+  const flushes = [...links.values()].map((link) => coalesce(async () => flushOne(link)));
+
   return {
     publicKey,
     fetch: async (request) => {
@@ -158,9 +155,9 @@ export const createConnect = async (options: ConnectOptions): Promise<Connect> =
         return Response.json({ error: "delivery failed", code: "INTERNAL" }, { status: 500 });
       }
     },
-    flush: coalesce(async () => {
-      await Promise.all([...links.values()].map(async (link) => flushOne(link)));
-    }),
+    flush: async () => {
+      await Promise.all(flushes.map(async (flush) => flush()));
+    },
     status: async () => {
       const { rows } = await db.query(
         "SELECT id,rejected_count,last_error,last_error_at FROM connect_connections ORDER BY id",

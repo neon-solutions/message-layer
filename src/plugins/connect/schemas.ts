@@ -5,7 +5,7 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
   `CREATE TABLE IF NOT EXISTS connect_connections (
     id TEXT PRIMARY KEY,
     org_id TEXT NOT NULL,
-    channel_id TEXT NOT NULL,
+    channel_id TEXT NOT NULL UNIQUE,
     shared_after_seq INTEGER NOT NULL,
     rejected_count INTEGER NOT NULL DEFAULT 0,
     last_error TEXT,
@@ -65,6 +65,15 @@ const WirePartSchema = Schema.Union([
 
 export type WirePart = typeof WirePartSchema.Type;
 
+/** Ids are only unique per instance, so the id alone doesn't say which message is meant. */
+const ThreadParentSchema = Schema.Struct({
+  /** The id on the instance where the parent was written. */
+  parentMessageId: Schema.NonEmptyString,
+  parentFrom: Schema.Literals(["sender", "recipient"]),
+});
+
+export type ThreadParent = typeof ThreadParentSchema.Type;
+
 export const DeliverySchema = Schema.Struct({
   message: Schema.Struct({
     id: Schema.NonEmptyString,
@@ -75,12 +84,13 @@ export const DeliverySchema = Schema.Struct({
     }),
     parts: Schema.Array(WirePartSchema).check(Schema.isMinLength(1)),
   }),
-  thread: Schema.optional(Schema.Struct({ parentMessageId: Schema.NonEmptyString })),
+  thread: Schema.optional(ThreadParentSchema),
 });
 
 export type Delivery = typeof DeliverySchema.Type;
 
 export const ConnectionRowSchema = Schema.Struct({
+  id: Schema.String,
   org_id: Schema.String,
   channel_id: Schema.String,
   visibility: VisibilitySchema,
@@ -105,6 +115,7 @@ export const PendingStreamRowSchema = Schema.Struct({
   stream_id: Schema.String,
   stream_type: StreamTypeSchema,
   parent_message_id: Schema.NullOr(Schema.String),
+  parent_from: Schema.NullOr(ThreadParentSchema.fields.parentFrom),
   after_seq: Schema.Finite,
   last_seq: Schema.Finite,
 });

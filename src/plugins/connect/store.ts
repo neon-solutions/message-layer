@@ -10,7 +10,7 @@ import {
   LocalIdRowSchema,
   PendingStreamRowSchema,
 } from "./schemas.js";
-import type { ConnectConnection } from "./schemas.js";
+import type { ConnectConnection, ThreadParent } from "./schemas.js";
 
 export type ConnectDeps = {
   readonly db: SqlDatabase;
@@ -108,26 +108,31 @@ const recordConnection = async (
      SELECT ?, c.org_id, c.id, COALESCE(n.next_seq - 1, 0), ?
        FROM channels c LEFT JOIN stream_counters n ON n.stream_id = c.id
       WHERE c.id = ?
-     ON CONFLICT (id) DO NOTHING`,
+     ON CONFLICT DO NOTHING`,
     [connection.id, new Date().toISOString(), connection.channelId],
   );
 
   const { rows } = await deps.db.query(
-    `SELECT k.org_id, k.channel_id, c.visibility
+    `SELECT k.id, k.org_id, k.channel_id, c.visibility
        FROM connect_connections k JOIN channels c ON c.id = k.channel_id
-      WHERE k.id = ?`,
-    [connection.id],
+      WHERE k.id = ? OR k.channel_id = ?`,
+    [connection.id, connection.channelId],
   );
 
-  const row = decodeFirstSqlRow(ConnectionRowSchema, rows, "connect_connections");
+  const recorded = decodeSqlRows(ConnectionRowSchema, rows, "connect_connections");
+  const [row] = recorded;
 
-  if (row === null) {
+  if (row === undefined) {
     throw new Error(`connect: channel ${connection.channelId} of "${connection.id}" not found`);
   }
 
-  if (row.channel_id !== connection.channelId) {
+  const taken = recorded.find(
+    ({ id, channel_id: channelId }) => id !== connection.id || channelId !== connection.channelId,
+  );
+
+  if (taken !== undefined) {
     throw new Error(
-      `connect: "${connection.id}" already shares channel ${row.channel_id}; use a new id for ${connection.channelId}`,
+      `connect: "${taken.id}" already shares channel ${taken.channel_id}; a new connection needs a new id and a new channel`,
     );
   }
 
@@ -203,13 +208,6 @@ export const remoteIdsByActor = async (
   );
 };
 
-/** Actors that stand for remote authors, on any connection. Their messages are never sent on. */
-export const receivedActorIds = async (deps: ConnectDeps): Promise<ReadonlySet<string>> => {
-  const { rows } = await deps.db.query("SELECT local_id FROM connect_links WHERE kind='actor'");
-
-  return new Set(decodeSqlRows(LocalIdRowSchema, rows, "connect_links").map((row) => row.local_id));
-};
-
 export const isRedacted = async (deps: ConnectDeps, messageId: string): Promise<boolean> => {
   const { rows } = await deps.db.query("SELECT id FROM messages WHERE id=? AND redacted=1", [
     messageId,
@@ -280,24 +278,28 @@ export const releaseLease = async (
   );
 };
 
-/** The channel message the peer calls `messageId`: its own id here, or the peer's id if it came from there. */
+/** The channel message a thread hangs on, whichever side wrote it. */
 export const findSharedMessage = async (
   deps: ConnectDeps,
   link: Link,
-  messageId: string,
+  parent: ThreadParent,
 ): Promise<string | null> => {
-  const { rows } = await deps.db.query(
-    `SELECT m.id
-       FROM messages m JOIN connect_connections k ON k.id = ? AND k.channel_id = m.stream_id
-      WHERE m.id = ? AND m.stream_seq > k.shared_after_seq
-     UNION ALL
-     SELECT m.id
-       FROM connect_links a
-       JOIN messages m
-         ON m.org_id = ? AND m.stream_id = ? AND m.actor_id = a.local_id AND m.idempotency_key = ?
-      WHERE a.connection_id = ? AND a.kind = 'actor'`,
-    [link.id, messageId, link.orgId, link.channelId, idempotencyKey(link.id, messageId), link.id],
-  );
+  const { rows } =
+    parent.parentFrom === "recipient"
+      ? await deps.db.query(
+          `SELECT m.id
+             FROM messages m
+             JOIN connect_connections k ON k.id = ? AND k.channel_id = m.stream_id
+            WHERE m.id = ? AND m.stream_seq > k.shared_after_seq`,
+          [link.id, parent.parentMessageId],
+        )
+      : await deps.db.query(
+          `SELECT m.id
+             FROM connect_links a JOIN messages m ON m.actor_id = a.local_id
+            WHERE a.connection_id = ? AND a.kind = 'actor'
+              AND m.org_id = ? AND m.stream_id = ? AND m.idempotency_key = ?`,
+          [link.id, link.orgId, link.channelId, idempotencyKey(link.id, parent.parentMessageId)],
+        );
 
   return decodeFirstSqlRow(IdRowSchema, rows, "messages")?.id ?? null;
 };
@@ -318,8 +320,7 @@ export const findDelivered = async (
 export type PendingStream = {
   readonly streamId: string;
   readonly streamType: StreamType;
-  /** The parent message's id on the instance where it was written. */
-  readonly parentMessageId: string | null;
+  readonly parent: ThreadParent | null;
   readonly afterSeq: number;
   readonly lastSeq: number;
 };
@@ -332,13 +333,13 @@ export const pendingStreams = async (
   const { rows } = await deps.db.query(
     `WITH shared AS (
        SELECT k.channel_id AS stream_id, 'channel' AS stream_type, NULL AS parent_message_id,
-              k.shared_after_seq AS first_seq, '' AS created_at
+              NULL AS parent_from, k.shared_after_seq AS first_seq, '' AS created_at
          FROM connect_connections k WHERE k.id = ?
        UNION ALL
        SELECT t.id, 'thread',
               CASE WHEN a.local_id IS NULL THEN p.id
                    ELSE SUBSTR(p.idempotency_key, LENGTH('connect:' || k.id || ':') + 1) END,
-              0, t.created_at
+              CASE WHEN a.local_id IS NULL THEN 'sender' ELSE 'recipient' END, 0, t.created_at
          FROM connect_connections k
          JOIN channels c ON c.id = k.channel_id
          JOIN threads t
@@ -347,12 +348,8 @@ export const pendingStreams = async (
          LEFT JOIN connect_links a
            ON a.connection_id = k.id AND a.kind = 'actor' AND a.local_id = p.actor_id
         WHERE k.id = ?
-          -- A thread on another connection's message belongs to that connection's peer.
-          AND NOT EXISTS (
-            SELECT 1 FROM connect_links o
-             WHERE o.kind = 'actor' AND o.local_id = p.actor_id AND o.connection_id <> k.id)
      )
-     SELECT s.stream_id, s.stream_type, s.parent_message_id,
+     SELECT s.stream_id, s.stream_type, s.parent_message_id, s.parent_from,
             COALESCE(cur.sent_seq, s.first_seq) AS after_seq, n.next_seq - 1 AS last_seq
        FROM shared s
        JOIN stream_counters n ON n.stream_id = s.stream_id
@@ -365,7 +362,10 @@ export const pendingStreams = async (
   return decodeSqlRows(PendingStreamRowSchema, rows, "connect pending streams").map((row) => ({
     streamId: row.stream_id,
     streamType: row.stream_type,
-    parentMessageId: row.parent_message_id,
+    parent:
+      row.parent_message_id === null || row.parent_from === null
+        ? null
+        : { parentMessageId: row.parent_message_id, parentFrom: row.parent_from },
     afterSeq: row.after_seq,
     lastSeq: row.last_seq,
   }));

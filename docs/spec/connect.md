@@ -31,8 +31,7 @@ A connection names a local channel and the peer. Both sides use the same `id`.
 - `peer.name` is chosen locally and appears after every remote author's name, as in `Dana (globex)`.
 - `peer.url` must be HTTPS. HTTP is accepted for loopback hosts only.
 - At least one connection is required.
-- A channel can belong to one connection. A second connection on the same channel is refused at startup.
-- Reusing a connection `id` with a different channel is refused at startup.
+- A channel and a connection `id` belong together for good. Startup refuses a second connection on a channel and a different channel for an `id`. To share with another peer, create a new channel.
 
 ### Server plugin
 
@@ -77,9 +76,10 @@ const service = new MessageLayer(db, { storage: new S3StorageAdapter({ bucket })
 - Text, attachments and mentions in messages posted after the connection was first started, and in threads on those messages.
 - Only the `text` of a text part is sent. Other payload fields stay local.
 - A mention of a remote member arrives as a mention. A mention of anyone else arrives as `@label` text.
-- Every other part type arrives as the text `[<type> not shared]`. - An attachment over the size limit arrives as `[attachment <filename> not shared: too large]`. A deleted attachment, or one that belongs to another channel or thread, arrives as `[attachment not shared]`. One the recipient's own limits refuse arrives as `[attachment <filename> refused]`.
+- Every other part type arrives as the text `[<type> not shared]`.
+- An attachment over the size limit arrives as `[attachment <filename> not shared: too large]`. A deleted attachment, or one that belongs to another channel or thread, arrives as `[attachment not shared]`. One the recipient's own limits refuse arrives as `[attachment <filename> refused]`.
 - Private threads in a public channel stay local.
-- Redacted messages are not sent. Redacting a message after it was delivered does not redact the peer's copy.
+- Redacted messages are not sent, and the peer rejects replies in their threads. Redacting a message after it was delivered does not redact the peer's copy.
 
 Threads are matched by their parent message. If one side has several threads on the same message, they arrive in one thread.
 
@@ -124,11 +124,11 @@ The signature covers `message-layer-connect:v1`, the connection id, the recipien
       { "type": "artifact", "filename": "plan.png", "contentType": "image/png", "content": "<base64>" }
     ]
   },
-  "thread": { "parentMessageId": "…" }
+  "thread": { "parentMessageId": "…", "parentFrom": "sender" }
 }
 ```
 
-`parentMessageId` is the id the parent message has on the instance where it was written.
+`parentMessageId` is the id the parent message has on the instance where it was written, and `parentFrom` says whether that is the `sender` or the `recipient` of this delivery.
 
 | Status | Meaning | Sender |
 |---|---|---|

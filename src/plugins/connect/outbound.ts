@@ -15,7 +15,6 @@ import {
   isMember,
   isRedacted,
   pendingStreams,
-  receivedActorIds,
   rejectMessage,
   releaseLease,
   remoteIdsByActor,
@@ -154,7 +153,8 @@ const buildDelivery = async (
 
       const { part, bytes } = await attachmentPart(deps, link, {
         streamId: message.stream.streamId,
-        artifactId: textOf(payload, "artifactId"),
+        // Postgres refuses a NUL in a parameter, and the failed lookup would block the stream for good.
+        artifactId: textOf(payload, "artifactId").replaceAll("\0", ""),
         remainingBytes,
       });
 
@@ -164,11 +164,9 @@ const buildDelivery = async (
     },
   );
 
-  const { parentMessageId } = message.stream;
-
   return {
     message: { id: message.record.id, author: message.author, parts },
-    thread: parentMessageId === null ? undefined : { parentMessageId },
+    thread: message.stream.parent ?? undefined,
   };
 };
 
@@ -287,7 +285,6 @@ const flushStream = async (
   // Read after the messages: an author is linked before their first message is stored, so a
   // received message is always recognised and never sent back.
   const remoteActors = await remoteIdsByActor(deps, link);
-  const received = await receivedActorIds(deps);
 
   const authors = await loadActors(deps, link.orgId, [
     ...new Set(records.map((record) => record.actorId)),
@@ -296,13 +293,16 @@ const flushStream = async (
   await mapInOrder(records, async (record) => {
     const author = authors.get(record.actorId);
 
-    if (author !== undefined && !record.redacted && !received.has(record.actorId)) {
+    if (author !== undefined && !record.redacted && !remoteActors.has(record.actorId)) {
       await sendMessage(deps, link, { record, stream, author, remoteActors }, options);
     }
   });
 
   await advanceCursor(deps.db, link.id, stream.streamId, last.streamSeq);
-  await flushStream(deps, link, { ...stream, afterSeq: last.streamSeq }, options);
+
+  if (last.streamSeq < stream.lastSeq) {
+    await flushStream(deps, link, { ...stream, afterSeq: last.streamSeq }, options);
+  }
 };
 
 /** Throws on the first temporary failure. Does nothing while another host is sending. */

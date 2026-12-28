@@ -14,6 +14,7 @@ import {
 } from "../../src/plugins/connect.js";
 import { digestOf, readPrivateKey, signDelivery } from "../../src/plugins/connect/signing.js";
 import { acquireLease, findOrLink, rejectMessage } from "../../src/plugins/connect/store.js";
+import { InMemoryStorageAdapter } from "../../src/storage.js";
 import { startServer, type RunningServer } from "../../src/server-runtime.js";
 import { MessageLayer } from "../../src/service.js";
 import type { MessagePart, MessageRecord, Principal, Visibility } from "../../src/types.js";
@@ -214,7 +215,12 @@ function signed(from: Side, to: Side, body: string, overrides: SignedOverrides =
 const deliveryOf = (
   id: string,
   text: string,
-  extra: { authorId?: string; authorName?: string; parentMessageId?: string } = {},
+  extra: {
+    authorId?: string;
+    authorName?: string;
+    parentMessageId?: string;
+    parentFrom?: "sender" | "recipient";
+  } = {},
 ) =>
   JSON.stringify({
     message: {
@@ -222,7 +228,9 @@ const deliveryOf = (
       author: { id: extra.authorId ?? "remote-1", name: extra.authorName ?? "Dana", type: "agent" },
       parts: [{ type: "text", text }],
     },
-    thread: extra.parentMessageId ? { parentMessageId: extra.parentMessageId } : undefined,
+    thread: extra.parentMessageId
+      ? { parentMessageId: extra.parentMessageId, parentFrom: extra.parentFrom ?? "recipient" }
+      : undefined,
   });
 
 describe("two servers sharing a channel", () => {
@@ -776,33 +784,120 @@ describe("overlapping work", () => {
     expect(logs[1]).toContain("peer answered 503");
   });
 
-  test("a message received on one connection is not sent on another for the same channel", async () => {
+  test("a channel keeps its connection, so another peer never gets what was meant for the first", async () => {
     const { acme, globex } = await createPair();
-    const connect = await embed(acme, globex);
-    await connect.fetch(signed(globex, acme, deliveryOf("r1", "from globex")));
-    const sent: string[] = [];
-    await serve(globex, async (request) => {
-      sent.push(await request.text());
-      return Response.json({});
-    });
-    const replacement = await createConnect({
+    await embed(acme, globex);
+    const replace = createConnect({
       db: acme.db,
       service: acme.service,
       privateKey: acme.keys.privateKey,
       connections: [{ ...connectionTo(acme, globex), id: "acme-initech" }],
     });
-    await connect.fetch(signed(globex, acme, deliveryOf("r2", "more from globex")));
-    const [, latest] = await read(acme);
-    const thread = await acme.service.createThread(acme.admin, acme.channelId, latest!.id);
+    await expect(replace).rejects.toThrow(`"acme-globex" already shares channel ${acme.channelId}`);
+    await embed(acme, globex);
+  });
+
+  test("a reply finds its parent when both sides use the same id for different messages", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const { messageId: id } = await say(acme, "from acme");
+    await connect.fetch(signed(globex, acme, deliveryOf(id, "from globex")));
+    for (const [reply, parentFrom] of [["to globex", "sender"], ["to acme", "recipient"]] as const) {
+      const body = deliveryOf(reply, reply, { parentMessageId: id, parentFrom });
+      expect((await connect.fetch(signed(globex, acme, body))).status).toBe(200);
+    }
+    const [local, received] = await read(acme);
+    const threads = await acme.service.listThreads(acme.admin, acme.channelId);
+    const repliesTo = async (parent: MessageRecord) =>
+      texts(await read(acme, threads.find((thread) => thread.parentMessageId === parent.id)!.id));
+    expect(await repliesTo(local!)).toEqual(["to acme"]);
+    expect(await repliesTo(received!)).toEqual(["to globex"]);
+  });
+
+  test("numbers without a message don't keep a stream pending", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    await say(acme, "one");
+    await acme.db.query("DELETE FROM message_parts");
+    await acme.db.query("DELETE FROM messages");
+    await connect.flush();
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, lastError: null }]);
+  });
+
+  test("an attachment id with a NUL doesn't block the messages after it", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    await serve(globex, globexConnect.fetch);
     await acme.service.appendMessage(acme.admin, {
-      streamId: thread,
-      streamType: "thread",
-      parts: [{ type: "text", payload: { text: "for globex only" } }],
-      idempotencyKey: "reply",
+      streamId: acme.channelId,
+      streamType: "channel",
+      parts: [{ type: "artifact", payload: { artifactId: "\u0000" } }],
+      idempotencyKey: "nul",
     });
-    await replacement.flush();
-    expect(sent).toEqual([]);
-    expect(await replacement.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+    await say(acme, "next");
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["[attachment not shared]", "next"]);
+  });
+
+  test("a busy connection doesn't hold back another one", async () => {
+    const { acme, globex } = await createPair();
+    const initech = await createSide("initech");
+    await migrateConnect(acme.db);
+    const second = await acme.service.createChannel(acme.admin, "ext-initech");
+    const connect = await createConnect({
+      db: acme.db,
+      service: acme.service,
+      privateKey: acme.keys.privateKey,
+      connections: [
+        connectionTo(acme, globex),
+        { ...connectionTo(acme, initech), id: "acme-initech", channelId: second },
+      ],
+    });
+    let deliveries = 0;
+    let arrived = false;
+    let later = Promise.resolve();
+    await serve(initech, async () => {
+      arrived = true;
+      return Response.json({});
+    });
+    await serve(globex, async () => {
+      deliveries += 1;
+      if (deliveries === 1) {
+        await say({ ...acme, channelId: second }, "waiting");
+        later = connect.flush();
+      }
+      if (!arrived && deliveries < 100) await say(acme, `busy ${deliveries}`);
+      return Response.json({});
+    });
+    await say(acme, "busy");
+    await connect.flush();
+    await later;
+    expect(arrived).toBe(true);
+    expect(deliveries).toBeLessThan(100);
+  });
+
+  test("an author removed while their attachment is stored doesn't get the message in", async () => {
+    const { acme, globex } = await createPair("public");
+    const storage = new InMemoryStorageAdapter();
+    const service = new MessageLayer(acme.db, { storage });
+    const connect = await embed({ ...acme, service }, globex);
+    await connect.fetch(signed(globex, acme, deliveryOf("r1", "hello")));
+    const [{ actorId }] = (await read(acme)) as [MessageRecord];
+    const put = storage.put.bind(storage);
+    storage.put = async (...args) => {
+      await acme.service.removeChannelMember(acme.admin, acme.channelId, actorId);
+      return put(...args);
+    };
+    const body = JSON.stringify({
+      message: {
+        id: "r2",
+        author: { id: "remote-1", name: "Dana", type: "agent" },
+        parts: [{ type: "artifact", filename: "a.txt", contentType: "text/plain", content: "aGk=" }],
+      },
+    });
+    expect((await connect.fetch(signed(globex, acme, body))).status).toBe(422);
+    expect(texts(await read(acme))).toEqual(["hello"]);
   });
 
   test("a retry after a failed append reuses the attachment", async () => {
@@ -914,14 +1009,14 @@ describe("configuration", () => {
     await expect(create([good], "nope")).rejects.toThrow("privateKey is not a key");
     await expect(create([good], globex.keys.publicKey)).rejects.toThrow("privateKey is not a key");
     await expect(create([good, good])).rejects.toThrow("id acme-globex is used by more than one");
-    await expect(create([good, { ...good, id: "two" }])).rejects.toThrow("is used by more than one");
+    await expect(create([{ ...good, channelId: "missing" }])).rejects.toThrow("not found");
+    await expect(create([good, { ...good, id: "two" }])).rejects.toThrow("already shares channel");
     await expect(
       create([{ ...good, peer: { ...good.peer, url: "http://globex.example/connect" } }]),
     ).rejects.toThrow("must use https");
     await expect(create([{ ...good, peer: { ...good.peer, publicKey: "x" } }])).rejects.toThrow(
       'peer.publicKey of "acme-globex"',
     );
-    await expect(create([{ ...good, channelId: "missing" }])).rejects.toThrow("not found");
     await create([good]);
     const other = await acme.service.createChannel(acme.admin, "other");
     await expect(create([{ ...good, channelId: other }])).rejects.toThrow("already shares channel");

@@ -70,6 +70,12 @@ const localName = (link: Link, name: string): string => {
   return `${clean.length > 0 ? clean : "unnamed"} (${link.peer.name})`;
 };
 
+const assertNotRemoved = async (deps: ConnectDeps, link: Link, actorId: string): Promise<void> => {
+  if (!(await isMember(deps, link, actorId))) {
+    throw new RejectedError("author was removed from the channel");
+  }
+};
+
 const resolveAuthor = async (
   deps: ConnectDeps,
   link: Link,
@@ -92,9 +98,7 @@ const resolveAuthor = async (
     async (created) => deps.service.removeChannelMember(link.principal, link.channelId, created),
   );
 
-  if (!(await isMember(deps, link, actorId))) {
-    throw new RejectedError("author was removed from the channel");
-  }
+  await assertNotRemoved(deps, link, actorId);
 
   return actorId;
 };
@@ -123,7 +127,7 @@ const resolveTarget = async (
     return { streamId: link.channelId, streamType: "channel" };
   }
 
-  const parentId = await findSharedMessage(deps, link, thread.parentMessageId);
+  const parentId = await findSharedMessage(deps, link, thread);
 
   if (parentId === null) {
     throw new RejectedError("parent message is not shared");
@@ -253,6 +257,9 @@ const acceptDelivery = async (
 
     return { type: local.type, payload: { ...local.payload, connect: origin } };
   });
+
+  // Storing attachments takes a while, and a public channel accepts posts from non-members.
+  await assertNotRemoved(deps, link, actorId);
 
   const appended = await deps.service.appendMessage(remotePrincipal(link, actorId), {
     ...target,
