@@ -187,7 +187,7 @@ test.each(["rows", "objects"] as const)("requests at once never write one backup
 
 test("a commit can't overtake a close that has refused a chunk already", async () => {
   const pool = new Pool({ connectionString: url, max: 1 });
-  const busyDb = createPostgresDatabaseFromPool(pool, { closePool: true });
+  const busyDb = await createPostgresDatabaseFromPool(pool, { closePool: true });
   const busy = await openServers(busyDb, servers.storage);
   let isBusy = true;
 
