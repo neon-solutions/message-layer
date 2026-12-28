@@ -87,7 +87,7 @@ const start = async (
     if (type === "audit.logged") {
       await deleted(await forgetStreams(db, deletedStreams(event)));
     } else if (type === "memory.promoted") {
-      await changed([await applyPromotion(db, event)]);
+      tellChanged(await applyPromotion(db, event));
     } else if (streamId !== null && Predicate.isString(messageId)) {
       if (type === "message.appended") {
         await addMessage(db, messageId);

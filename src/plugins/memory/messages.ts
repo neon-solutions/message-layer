@@ -29,7 +29,7 @@ type WaitingRow = typeof WaitingRowSchema.Type;
 const ENGINE_LOCK = "hashtextextended('memory engine', 0)";
 
 /** The changes to the memories of one stream wait for each other, and for `catchUp`, on all servers. */
-const lockStreams = async (tx: DbClient, streamIds: readonly string[]): Promise<void> => {
+export const lockStreams = async (tx: DbClient, streamIds: readonly string[]): Promise<void> => {
   await tx.query(
     `SELECT pg_advisory_xact_lock_shared(${ENGINE_LOCK}),
             pg_advisory_xact_lock(hashtextextended('memory of ' || id, 0))
@@ -127,10 +127,22 @@ export const forgetStreams = async (
     return idsOf(rows, "memory_units");
   });
 
+/**
+ * Before 0.5.3 a promoted memory went on to take messages, also ones that differ in case. Leaves it
+ * the one that it was made from.
+ */
+export const dropLaterSources = async (db: DbClient): Promise<void> => {
+  await db.query(
+    `DELETE FROM memory_source_messages s USING memory_units u
+      WHERE u.id = s.memory_id AND s.derivation_id IS NULL AND s.created_at <> u.created_at`,
+  );
+};
+
 /** Brings memory up to what happened while it was off. */
 export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgotten> =>
   db.tx(async (tx) => {
     await tx.query(`SELECT pg_advisory_xact_lock(${ENGINE_LOCK})`);
+    await dropLaterSources(tx);
     await tx.query(
       "DELETE FROM memory_messages q WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = q.message_id)",
     );
@@ -146,13 +158,6 @@ export const catchUp = async (db: SqlDatabase, engineId: string): Promise<Forgot
       await tx.query(
         `UPDATE memory_messages q SET waiting = (m.redacted = 0), claim_id = NULL, claimed_until = NULL
            FROM messages m WHERE m.id = q.message_id`,
-      );
-      // Before 0.5.3 a promoted memory went on to take messages, also ones that differ in case.
-      await tx.query(
-        `DELETE FROM memory_source_messages s
-          WHERE s.derivation_id IS NULL
-            AND s.created_at > (SELECT MIN(f.created_at) FROM memory_source_messages f
-                                 WHERE f.memory_id = s.memory_id)`,
       );
       await tx.query("DELETE FROM memory_engine");
       await tx.query("INSERT INTO memory_engine(id) VALUES (?)", [engineId]);

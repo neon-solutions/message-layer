@@ -7,9 +7,13 @@ import { textColumns } from "../search/text.js";
 const StreamTypeSchema = Schema.Literals(["channel", "thread"]);
 const VisibilitySchema = Schema.Literals(["private", "public"]);
 
-/** The message's `changed_seq` when its text was read, which tells what version a unit is from. */
-export const SOURCE_VERSION_SQL =
-  "ALTER TABLE IF EXISTS memory_source_messages ADD COLUMN IF NOT EXISTS changed_seq INTEGER";
+/**
+ * The message's `changed_seq` when its text was read, which tells what version a unit is from. And
+ * which sources belong together: the memory was made from all of them at once. The same text can be
+ * made more than once, also from the same message.
+ */
+export const SOURCE_COLUMNS_SQL = `ALTER TABLE IF EXISTS memory_source_messages
+   ADD COLUMN IF NOT EXISTS changed_seq INTEGER, ADD COLUMN IF NOT EXISTS derivation_id TEXT`;
 
 /**
  * Whether all messages of a memory are still what it was made from. If not, it is about to go, or
@@ -73,11 +77,8 @@ export const MEMORY_SCHEMA = [
     created_at TEXT NOT NULL,
     FOREIGN KEY (memory_id) REFERENCES memory_units(id) ON DELETE CASCADE
   )`,
-  SOURCE_VERSION_SQL,
-  // Sources with the same one belong together: the memory was made from all of them at once. The
-  // same text can be made more than once, also from the same message.
-  `ALTER TABLE memory_source_messages ADD COLUMN IF NOT EXISTS derivation_id TEXT,
-                                      DROP CONSTRAINT IF EXISTS memory_source_messages_pkey`,
+  SOURCE_COLUMNS_SQL,
+  `ALTER TABLE memory_source_messages DROP CONSTRAINT IF EXISTS memory_source_messages_pkey`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_sources
      ON memory_source_messages(memory_id, message_id, derivation_id)`,
   `ALTER TABLE memory_units ADD COLUMN IF NOT EXISTS ${searchText},

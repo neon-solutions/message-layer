@@ -461,6 +461,23 @@ test("the first promotion of a memory counts", async () => {
   expect(await client.listPromotedMemory()).toMatchObject([{ promotionSummary: "first" }]);
 });
 
+test("a promotion that is applied late holds for the messages that were approved", async () => {
+  const { client, general, principal, say, server } = await start(await database(), {});
+  const [approved, later] = [await say("the lynx sleeps"), await say("the lynx sleeps")];
+  await expect.poll(async () => (await client.listMemory(general))[0]?.sourceMessageIds).toEqual([approved, later]);
+  const [unit] = await client.listMemory(general);
+  const promotion = { memoryId: unit?.id ?? "", sourceStreamId: general, sourceStreamType: "channel" as const };
+
+  // The approved message is gone.
+  await server.service.recordMemoryPromotion(principal, { ...promotion, sourceMessageIds: ["redacted"] });
+  await server.service.recordMemoryPromotion(principal, { ...promotion, sourceMessageIds: [approved] });
+  await expect
+    .poll(async () => (await client.listMemory(general)).map((one) => [one.promoted, one.sourceMessageIds]))
+    .toEqual(expect.arrayContaining([[true, [approved]], [false, [later]]]));
+  expect(await client.listMemory(general)).toHaveLength(2);
+  await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(2);
+});
+
 describe("while memory was off", () => {
   test("an edit of a message that had nothing to remember is read", async () => {
     const db = await database();
@@ -568,28 +585,93 @@ describe("another engine", () => {
     await expect.poll(second.memories).toEqual(["the ocelot sleeps"]);
   });
 
-  test("a promoted memory isn't made a second time, and gives up messages that came after it was promoted", async () => {
+  test("a promoted memory isn't made a second time", async () => {
     const db = await database();
     const first = await start(db, {});
-    const lynx = await first.say("the lynx sleeps");
-    await expect.poll(first.memories).toHaveLength(1);
-    const [unit] = await first.client.listMemory(first.general);
-    await first.client.promoteMemory(unit?.id ?? "");
-    await expect.poll(async () => first.client.listPromotedMemory()).toHaveLength(1);
-    const later = await first.say("the lynx sleeps");
-    await expect.poll(first.memories).toHaveLength(2);
+    const promoted = await promotedWithTwo(first, "the lynx sleeps", "the lynx sleeps");
     await first.close();
-    // As a version before 0.5.3 left it.
-    await db.query("UPDATE memory_source_messages SET memory_id = ?, derivation_id = NULL WHERE message_id = ?", [unit?.id ?? "", later]);
-
     const second = await start(db, { engine: { ...sentenceMemory(), id: "sentences again" } }, first);
-    const units = async () =>
-      (await second.client.listMemory(second.general)).map(({ promoted, sourceMessageIds }) => [promoted, sourceMessageIds]);
-    await expect.poll(units).toHaveLength(2);
-    expect(await units()).toEqual(expect.arrayContaining([[true, [lynx]], [false, [later]]]));
-    expect((await second.client.listPromotedMemory()).map(({ sourceMessageIds }) => sourceMessageIds)).toEqual([[lynx]]);
-    await second.server.service.redactMessage(second.principal, later);
-    await expect.poll(units).toEqual([[true, [lynx]]]);
+    await expect.poll(async () => sourcesOf(second)).toEqual([[promoted.first], [promoted.later]]);
+    expect(await second.client.listPromotedMemory()).toMatchObject([{ sourceMessageIds: [promoted.first] }]);
+  });
+});
+
+const sourcesOf = async ({ client, general }: Setup) =>
+  (await client.listMemory(general)).map(({ sourceMessageIds }) => sourceMessageIds);
+
+/** A memory that was promoted between two messages. */
+const promotedWithTwo = async ({ client, general, memories, say }: Setup, text: string, laterText: string) => {
+  const first = await say(text);
+  await expect.poll(memories).toHaveLength(1);
+  const [unit] = await client.listMemory(general);
+  const memoryId = unit?.id ?? "";
+  await client.promoteMemory(memoryId);
+  await expect.poll(async () => client.listPromotedMemory()).toHaveLength(1);
+  const later = await say(laterText);
+  await expect.poll(memories).toHaveLength(2);
+  return { first, later, memoryId };
+};
+
+describe("a promoted memory from before 0.5.3, which took later messages", () => {
+  const before = async (db: SqlDatabase) => {
+    const first = await start(db, {});
+    const promoted = await promotedWithTwo(first, "the lynx sleeps", "The LYNX sleeps");
+    await first.close();
+    await db.query("DELETE FROM memory_engine");
+    await db.query("DELETE FROM search_documents");
+    await db.query("UPDATE memory_source_messages SET memory_id = ?, derivation_id = NULL", [promoted.memoryId]);
+    await db.query(
+      `UPDATE memory_source_messages s SET created_at = u.created_at FROM memory_units u
+        WHERE u.id = s.memory_id AND s.message_id = ?`,
+      [promoted.first],
+    );
+    return { ...promoted, setup: first };
+  };
+  const found = async ({ client }: Setup) =>
+    (await client.search("lynx", { entityTypes: ["memory"] })).hits.map(({ metadata, promoted }) => [
+      promoted,
+      metadata.sourceMessageIds,
+    ]);
+
+  test("keeps the one it was made from", async () => {
+    const db = await database();
+    const { first, later, setup } = await before(db);
+    const now = await start(db, {}, setup);
+    await expect.poll(async () => sourcesOf(now)).toEqual([[first], [later]]);
+    await expect.poll(async () => found(now)).toHaveLength(2);
+    expect(await found(now)).toEqual(expect.arrayContaining([[true, [first]], [false, [later]]]));
+  });
+
+  test("goes if that one was redacted", async () => {
+    const db = await database();
+    const { first, later, setup } = await before(db);
+    await db.query("DELETE FROM memory_source_messages WHERE message_id = ?", [first]);
+    const off = await start(db, null, setup);
+    await off.server.service.redactMessage(off.principal, first);
+    await off.close();
+    const now = await start(db, {}, setup);
+    await expect.poll(now.memories).toEqual(["The LYNX sleeps"]);
+    expect(await now.client.listPromotedMemory()).toEqual([]);
+    await expect.poll(async () => found(now)).toEqual([[false, [later]]]);
+  });
+
+  test("shows no other in the search results while memory is off", async () => {
+    const db = await database();
+    const { first, setup } = await before(db);
+    const server = await startServer({
+      port: 0,
+      db,
+      logger: () => undefined,
+      config: {
+        port: 0,
+        storage: { adapter: "pglite", path: "memory://" },
+        artifacts: { kind: "memory" },
+        plugins: [searchPlugin()],
+      },
+    });
+    cleanups.push(async () => server.close());
+    const client = new MessageLayerClient({ baseUrl: server.address, principal: setup.principal });
+    expect(await found({ ...setup, client })).toEqual([[true, [first]]]);
   });
 });
 

@@ -10,6 +10,7 @@ import type { RegisterArtifactOptions } from "./artifacts.js";
 import { AuditService } from "./audit.js";
 import { ChannelService } from "./channels.js";
 import { ClientService } from "./clients.js";
+import type { RecordMemoryPromotionInput } from "./clients.js";
 import { CommandService } from "./commands.js";
 import { toBoundaryError } from "./errors.js";
 import type { MessageLayerDomainError } from "./errors.js";
@@ -409,12 +410,7 @@ export class MessageLayer {
 
   public async recordMemoryPromotion(
     principal: Principal,
-    input: {
-      readonly memoryId: string;
-      readonly sourceStreamId: string;
-      readonly sourceStreamType: StreamType;
-      readonly summary?: string;
-    },
+    input: RecordMemoryPromotionInput,
   ) {
     return this.runEffect(
       Effect.flatMap(ClientService, (svc) => svc.recordMemoryPromotion(principal, input)),

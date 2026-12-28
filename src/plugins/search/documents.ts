@@ -1,6 +1,7 @@
 import type { DbClient, SqlDatabase, SqlValue } from "../../db.js";
 import type { Principal } from "../../types.js";
-import { SOURCE_VERSION_SQL, isCurrentMemory, sourceMessageIds } from "../memory/schemas.js";
+import { SOURCE_COLUMNS_SQL, isCurrentMemory, sourceMessageIds } from "../memory/schemas.js";
+import { dropLaterSources } from "../memory/messages.js";
 import { MESSAGE_TEXT } from "../message-text.js";
 import { READABLE_STREAMS_INDEXES, readableStreams } from "../readable-streams.js";
 import type { Condition } from "../readable-streams.js";
@@ -32,7 +33,7 @@ export const SEARCH_SCHEMA = [
     FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE
   )`,
   // Search reads it even if memory was last on in a version without it.
-  SOURCE_VERSION_SQL,
+  SOURCE_COLUMNS_SQL,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_entity ON search_documents(entity_type, entity_id)`,
   `CREATE INDEX IF NOT EXISTS idx_search_documents_stream ON search_documents(org_id, source_stream_id)`,
   ...READABLE_STREAMS_INDEXES,
@@ -278,7 +279,11 @@ export const indexEverything = async (db: SqlDatabase): Promise<void> => {
   await indexChannels(db, "all");
   await indexMessages(db, "all");
   await indexThreadsOnMessages(db, "all");
-  await indexMemories(db, "all");
+
+  if (await hasMemoryTables(db)) {
+    await dropLaterSources(db);
+    await indexMemories(db, "all");
+  }
 };
 
 export type DocumentFilter = {

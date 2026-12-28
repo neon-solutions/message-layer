@@ -254,6 +254,7 @@ const handlePromoteMemory = async (
       memoryId,
       sourceStreamId: unit.sourceStreamId,
       sourceStreamType: unit.sourceStreamType,
+      sourceMessageIds: unit.sourceMessageIds,
       summary: decoded.success.summary,
     });
 

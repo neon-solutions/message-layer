@@ -602,7 +602,9 @@ source stream; promoted units are readable by any org member.
 Promote a unit org-wide. Requires `memory:promote` (scope or grant on
 the org). Calls `MessageLayer.recordMemoryPromotion`, which emits
 `memory.promoted` on the shared bus and into the audit log; the plugin
-listens and flips its local `promoted` bit in response.
+listens and flips its local `promoted` bit in response. The event names the
+unit's messages at that moment; one that joins before the bit is flipped gets
+a unit of its own.
 
 **Request**
 | Field    | Type   | Required | Description |
