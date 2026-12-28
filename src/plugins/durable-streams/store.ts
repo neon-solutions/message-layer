@@ -5,8 +5,9 @@ import type { PluginRuntimeContext } from "../../plugins.js";
 import { deriveStorageKey } from "../../storage.js";
 import { PermissionError, StreamTypeSchema, ValidationError } from "../../types.js";
 import type { Principal } from "../../types.js";
+import { hasOrgCapability } from "../org-capability.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
-import { StreamStatusSchema, hasDurableStreamCapability, safeJsonObject } from "./shared.js";
+import { StreamStatusSchema, safeJsonObject } from "./shared.js";
 
 const NullableString = Schema.NullOr(Schema.String);
 
@@ -108,11 +109,11 @@ export const assertDurableReadAccess = async (
     return;
   }
 
-  if (await hasDurableStreamCapability(principal, "durable_stream:read", ctx)) {
+  if (await hasOrgCapability(ctx, principal, "durable_stream:read")) {
     return;
   }
 
-  throw new PermissionError("missing durable_stream:read");
+  throw new PermissionError("missing durable_stream:read for the org");
 };
 
 export const assertDurableWriteAccess = async (
@@ -128,11 +129,11 @@ export const assertDurableWriteAccess = async (
     return;
   }
 
-  if (await hasDurableStreamCapability(principal, "durable_stream:write", ctx)) {
+  if (await hasOrgCapability(ctx, principal, "durable_stream:write")) {
     return;
   }
 
-  throw new PermissionError("missing durable_stream:write");
+  throw new PermissionError("missing durable_stream:write for the org");
 };
 
 export const readDurableChunks = async (

@@ -41,9 +41,9 @@ const ClientMessageSchema = Schema.Union([
 type SubscribeMessage = typeof SubscribeMessageSchema.Type;
 
 type Subscription = {
-  readonly streamId: string;
-  readonly streamType: StreamType;
-  readonly unsubscribe: () => void;
+  /** Resolves when the replay is sent, or when there is none. */
+  readonly started: Promise<void>;
+  readonly stop: () => void;
 };
 
 type WsServerFrame =
@@ -66,7 +66,9 @@ type ConnectionContext = {
   readonly service: MessageLayerService;
   readonly bus: EventBus;
   readonly subscriptions: Map<string, Subscription>;
+  readonly turns: Map<string, Promise<void>>;
   readonly send: SendFrame;
+  readonly isOpen: () => boolean;
   readonly logger: (message: string) => void;
 };
 
@@ -109,68 +111,133 @@ const inferStreamType = async (
   return dbResult.rows.length > 0 ? "channel" : "thread";
 };
 
-type LiveSubscriptionTarget = {
-  readonly streamId: string;
-  readonly streamType: StreamType;
-  readonly state: { lastSeq: number };
-};
-
-const deliverLiveEvent = async (
+/** Why the principal may not read the stream anymore, or null when it may. */
+const findDenial = async (
   ctx: ConnectionContext,
-  target: LiveSubscriptionTarget,
-  event: DomainEvent,
-): Promise<void> => {
-  if (!isWebSocketEventDeliverable(event)) {
-    return;
-  }
-
-  if (event.streamSeq !== null && event.streamSeq <= target.state.lastSeq) {
-    return;
-  }
-
+  streamId: string,
+  streamType: StreamType,
+): Promise<string | null> => {
   try {
-    await ctx.service.assertCanReadStream(ctx.principal, target.streamId, target.streamType);
+    await ctx.service.assertCanReadStream(ctx.principal, streamId, streamType);
+
+    return null;
   } catch (error) {
-    const existing = ctx.subscriptions.get(target.streamId);
-
-    existing?.unsubscribe();
-    ctx.subscriptions.delete(target.streamId);
-
-    const message = error instanceof PermissionError ? error.message : "subscription revoked";
-
-    ctx.send({
-      type: "error",
-      error: message,
-      code: "PERMISSION_DENIED",
-      streamId: target.streamId,
-    });
-    ctx.send({ type: "unsubscribed", streamId: target.streamId });
-
-    return;
+    return error instanceof PermissionError ? error.message : "subscription revoked";
   }
-
-  if (event.streamSeq !== null) {
-    target.state.lastSeq = event.streamSeq;
-  }
-
-  ctx.send({ type: "event", event });
 };
 
-const replayEvents = (
-  send: SendFrame,
-  replay: readonly DomainEvent[],
-  fromSeq: number,
-): number => {
+/**
+ * Replays the stream, then forwards its live events in the order they were published.
+ *
+ * It listens before it reads the replay, since an event published while the replay is on its way
+ * would be in neither. Every live event has its access check at once, so that it answers for the
+ * moment of the event, and then waits for the replay and the events before it.
+ */
+const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscription => {
+  const { streamId, fromSeq = 0 } = msg;
+  const live = { streamType: msg.streamType ?? "channel", active: true };
+  /** The client has every event up to here, since a replay never ends within a position. */
   let lastSeq = fromSeq;
+  let stopListening: (() => void) | null = null;
 
-  for (const event of replay) {
-    if (isWebSocketEventDeliverable(event)) {
-      send({ type: "event", event });
-      lastSeq = Math.max(lastSeq, Number(event.streamSeq));
+  /** Once, since the bus is the caller's and may count its listeners. */
+  const detach = (): void => {
+    stopListening?.();
+    stopListening = null;
+  };
+
+  const stop = (): void => {
+    live.active = false;
+    detach();
+    ctx.subscriptions.delete(streamId);
+  };
+
+  /** A denial ends the subscription, so nothing after it is worth keeping while it waits its turn. */
+  const check = async (): Promise<string | null> => {
+    const denial = await findDenial(ctx, streamId, live.streamType);
+
+    if (denial !== null) {
+      detach();
     }
-  }
 
-  return lastSeq;
+    return denial;
+  };
+
+  const forward = async (event: DomainEvent, checked: Promise<string | null>): Promise<void> => {
+    const denial = await checked;
+
+    if (!live.active) {
+      return;
+    }
+
+    if (denial !== null) {
+      stop();
+      ctx.send({ type: "error", error: denial, code: "PERMISSION_DENIED", streamId });
+      ctx.send({ type: "unsubscribed", streamId });
+    } else if (event.streamSeq === null || event.streamSeq > lastSeq) {
+      ctx.send({ type: "event", event });
+    }
+  };
+
+  const listen = (): (() => void) =>
+    ctx.bus.subscribe(
+      (event) => {
+        if (isWebSocketEventDeliverable(event)) {
+          const checked = check();
+
+          queue = queue.then(async () => forward(event, checked));
+        }
+      },
+      { orgId: ctx.principal.orgId, streamId },
+    );
+
+  const start = async (): Promise<void> => {
+    try {
+      live.streamType = msg.streamType ?? (await inferStreamType(ctx.service, streamId));
+      await ctx.service.assertCanReadStream(ctx.principal, streamId, live.streamType);
+
+      if (!live.active) {
+        return;
+      }
+
+      stopListening = listen();
+
+      const events = await ctx.service.subscribe(ctx.principal, streamId, {
+        streamType: live.streamType,
+        fromSeq,
+      });
+
+      if (!live.active) {
+        return;
+      }
+
+      const replay = events.filter((event) => isWebSocketEventDeliverable(event));
+
+      lastSeq = replay.at(-1)?.streamSeq ?? fromSeq;
+
+      for (const event of replay) {
+        ctx.send({ type: "event", event });
+      }
+
+      ctx.send({ type: "subscribed", streamId, lastSeq });
+    } catch (error) {
+      stop();
+
+      if (error instanceof PermissionError) {
+        ctx.send({ type: "error", error: error.message, code: "PERMISSION_DENIED" });
+      } else if (error instanceof NotFoundError) {
+        ctx.send({ type: "error", error: error.message, code: "NOT_FOUND" });
+      } else {
+        ctx.logger(`[ws] subscribe failed: ${String(error)}`);
+        ctx.send({ type: "error", error: "internal error" });
+      }
+    }
+  };
+
+  const started = start();
+  let queue = started;
+
+  return { started, stop };
 };
 
 const handleSubscribe = async (ctx: ConnectionContext, msg: SubscribeMessage): Promise<void> => {
@@ -180,48 +247,30 @@ const handleSubscribe = async (ctx: ConnectionContext, msg: SubscribeMessage): P
     return;
   }
 
-  const fromSeq = msg.fromSeq ?? 0;
+  if (ctx.isOpen()) {
+    const subscription = openSubscription(ctx, msg);
 
-  try {
-    const resolvedStreamType =
-      msg.streamType ?? (await inferStreamType(ctx.service, msg.streamId));
-
-    const replay = await ctx.service.subscribe(ctx.principal, msg.streamId, {
-      streamType: resolvedStreamType,
-      fromSeq,
-    });
-
-    const state = { lastSeq: replayEvents(ctx.send, replay, fromSeq) };
-
-    const target: LiveSubscriptionTarget = {
-      streamId: msg.streamId,
-      streamType: resolvedStreamType,
-      state,
-    };
-
-    const unsubscribe = ctx.bus.subscribe(
-      (event) => {
-        void deliverLiveEvent(ctx, target, event);
-      },
-      { orgId: ctx.principal.orgId, streamId: msg.streamId },
-    );
-
-    ctx.subscriptions.set(msg.streamId, {
-      streamId: msg.streamId,
-      streamType: resolvedStreamType,
-      unsubscribe,
-    });
-    ctx.send({ type: "subscribed", streamId: msg.streamId, lastSeq: state.lastSeq });
-  } catch (error) {
-    if (error instanceof PermissionError) {
-      ctx.send({ type: "error", error: error.message, code: "PERMISSION_DENIED" });
-    } else if (error instanceof NotFoundError) {
-      ctx.send({ type: "error", error: error.message, code: "NOT_FOUND" });
-    } else {
-      ctx.logger(`[ws] subscribe failed: ${String(error)}`);
-      ctx.send({ type: "error", error: "internal error" });
-    }
+    ctx.subscriptions.set(msg.streamId, subscription);
+    await subscription.started;
   }
+};
+
+/** A client can send its next frame about a stream before the last one has been handled. */
+const inTurn = (ctx: ConnectionContext, streamId: string, handle: () => Promise<void> | void): void => {
+  const previous = ctx.turns.get(streamId);
+
+  const takeTurn = async (): Promise<void> => {
+    await previous;
+    await handle();
+
+    if (ctx.turns.get(streamId) === turn) {
+      ctx.turns.delete(streamId);
+    }
+  };
+
+  const turn = takeTurn();
+
+  ctx.turns.set(streamId, turn);
 };
 
 const parseClientFrame = (
@@ -246,7 +295,7 @@ const parseClientFrame = (
   return { ok: true, msg: decoded.success };
 };
 
-const handleIncomingMessage = async (ctx: ConnectionContext, raw: RawData): Promise<void> => {
+const handleIncomingMessage = (ctx: ConnectionContext, raw: RawData): void => {
   const frame = parseClientFrame(raw);
 
   if (!frame.ok) {
@@ -264,19 +313,15 @@ const handleIncomingMessage = async (ctx: ConnectionContext, raw: RawData): Prom
   }
 
   if (msg.type === "unsubscribe") {
-    const existing = ctx.subscriptions.get(msg.streamId);
-
-    if (existing !== undefined) {
-      existing.unsubscribe();
-      ctx.subscriptions.delete(msg.streamId);
-    }
-
-    ctx.send({ type: "unsubscribed", streamId: msg.streamId });
+    inTurn(ctx, msg.streamId, () => {
+      ctx.subscriptions.get(msg.streamId)?.stop();
+      ctx.send({ type: "unsubscribed", streamId: msg.streamId });
+    });
 
     return;
   }
 
-  await handleSubscribe(ctx, msg);
+  inTurn(ctx, msg.streamId, async () => handleSubscribe(ctx, msg));
 };
 
 export const sendFrameSafe = (
@@ -310,20 +355,27 @@ const handleConnection = (params: ConnectionParams): void => {
 
   const cleanup = () => {
     for (const sub of subscriptions.values()) {
-      sub.unsubscribe();
+      sub.stop();
     }
-
-    subscriptions.clear();
   };
 
   const send: SendFrame = (frame) => {
     sendFrameSafe(ws, frame, cleanup);
   };
 
-  const ctx: ConnectionContext = { principal, service, bus, subscriptions, send, logger };
+  const ctx: ConnectionContext = {
+    principal,
+    service,
+    bus,
+    subscriptions,
+    turns: new Map(),
+    send,
+    isOpen: () => ws.readyState === ws.OPEN,
+    logger,
+  };
 
   ws.on("message", (raw) => {
-    void handleIncomingMessage(ctx, raw);
+    handleIncomingMessage(ctx, raw);
   });
 
   ws.on("close", cleanup);

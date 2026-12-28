@@ -341,7 +341,7 @@ See [events.md](./events.md) for event types and ordering.
 **Query**
 | Param   | Type   | Default | Description |
 |---------|--------|---------|-------------|
-| fromSeq | number | `0`     | Return events whose `streamSeq` is `> fromSeq`. Events without a `streamSeq` are replayed once when `fromSeq == 0`. |
+| fromSeq | number | `0`     | Return events whose `streamSeq` is `> fromSeq`. Events without a `streamSeq` are not replayed. |
 
 **Response** `200`
 ```json

@@ -104,32 +104,37 @@ export const subscribeOp = (deps: MessageDeps) =>
       readonly limit?: number;
     } = {},
   ) {
-    yield* deps.privacy.assertOrgActor(principal);
-
-    const streamType =
-      options.streamType === undefined
-        ? yield* deps.privacy.inferStreamType(streamId)
-        : yield* decodeStreamType(options.streamType);
-
-    yield* deps.privacy.assertStreamReadable(principal, streamId, streamType);
-
     const fromSeq = options.fromSeq ?? 0;
     const limit = Math.min(Math.max(options.limit ?? 200, 1), MAX_LIST_LIMIT * 2);
 
-    // Events of one write share a position, so a page that ended between them would lose the rest.
-    const rows = yield* deps.db.queryRows(
-      `SELECT event_type,payload_json,stream_seq,created_at FROM events
-       WHERE org_id=? AND stream_id=? AND stream_seq>?
-         AND stream_seq <= (
-           SELECT MAX(page.stream_seq) FROM (
-             SELECT stream_seq FROM events
-              WHERE org_id=? AND stream_id=? AND stream_seq>?
-              ORDER BY stream_seq LIMIT ?
-           ) page
-         )
-       ORDER BY stream_seq ASC, created_at ASC`,
-      [principal.orgId, streamId, fromSeq, principal.orgId, streamId, fromSeq, limit],
-      SubscribedEventRowSchema,
+    // One snapshot, or the events could be newer than the access check.
+    const rows = yield* deps.db.snapshot((tx) =>
+      Effect.gen(function* () {
+        yield* deps.privacy.assertOrgActor(principal, tx);
+
+        const streamType =
+          options.streamType === undefined
+            ? yield* deps.privacy.inferStreamType(streamId, tx)
+            : yield* decodeStreamType(options.streamType);
+
+        yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+
+        // Events of one write share a position, so a page that ended between them would lose the rest.
+        return yield* tx.queryRows(
+          `SELECT event_type,payload_json,stream_seq,created_at FROM events
+           WHERE org_id=? AND stream_id=? AND stream_seq>?
+             AND stream_seq <= (
+               SELECT MAX(page.stream_seq) FROM (
+                 SELECT stream_seq FROM events
+                  WHERE org_id=? AND stream_id=? AND stream_seq>?
+                  ORDER BY stream_seq LIMIT ?
+               ) page
+             )
+           ORDER BY stream_seq ASC, created_at ASC`,
+          [principal.orgId, streamId, fromSeq, principal.orgId, streamId, fromSeq, limit],
+          SubscribedEventRowSchema,
+        );
+      }),
     );
 
     return rows.map((row): DomainEvent => ({

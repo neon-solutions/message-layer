@@ -12,6 +12,7 @@ import { ClientService } from "./clients.js";
 import { CommandService } from "./commands.js";
 import { toBoundaryError } from "./errors.js";
 import type { MessageLayerDomainError } from "./errors.js";
+import type { GrantLookupInput } from "./grants-ops.js";
 import { GrantService } from "./grants.js";
 import { buildMessageLayerLive } from "./layer.js";
 import type { MessageLayerServices } from "./layer.js";
@@ -199,11 +200,7 @@ export class MessageLayer {
     options?: WriteOptions,
   ): Promise<AppendMessageSuccess>;
   public async appendMessage(principal: Principal, input: AppendMessageInput, options?: WriteOptions): Promise<AppendMessageResult>;
-  public async appendMessage(
-    principal: Principal,
-    input: AppendMessageInput,
-    options?: WriteOptions,
-  ): Promise<AppendMessageResult> {
+  public async appendMessage(principal: Principal, input: AppendMessageInput, options?: WriteOptions): Promise<AppendMessageResult> {
     return this.runEffect(
       Effect.flatMap(MessageService, (svc) => svc.appendMessage(principal, input, options)),
     );
@@ -337,6 +334,12 @@ export class MessageLayer {
     );
   }
 
+  /** Whether the principal's scopes or a grant for the resource allow the capability. */
+  public async hasGrant(input: GrantLookupInput) {
+    return this.runEffect(Effect.flatMap(GrantService, (svc) => svc.hasGrant(input)));
+  }
+
+  /** Whether the actor has a grant with the capability, for whatever resource. */
   public async checkGrant(orgId: string, actorId: string, capability: string) {
     return this.runEffect(
       Effect.flatMap(GrantService, (svc) => svc.checkGrant(orgId, actorId, capability)),
