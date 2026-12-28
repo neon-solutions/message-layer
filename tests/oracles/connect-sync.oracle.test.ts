@@ -21,8 +21,9 @@
  * parent and its place among the other copies of the stream are those of the original.
  *
  * The link loses requests, answers 503 for the peer, or loses the answers to requests that the peer
- * handled. `meanwhile` runs one more operation at an exact point of a flush, so a history always
- * runs the same way. Each side runs two hosts on one database.
+ * handled. `meanwhile` runs one more write, or a flush by the side's other host or by the peer, at an
+ * exact point of a flush, so a history always runs the same way. Each side runs two hosts on one
+ * database.
  *
  * Not here: attachments, mentions and signatures (`tests/e2e/connect.test.ts`).
  */
@@ -55,23 +56,20 @@ type Write =
   /** Redacts a message that came from the peer. */
   | { readonly do: "moderate"; readonly on: SideName; readonly which: number };
 
-type Send = {
-  readonly do: "flush";
-  readonly on: SideName;
-  /** Which of the side's two hosts sends. */
-  readonly host: 0 | 1;
-};
-
 /**
  * A point of a flush: when a request arrives, after the peer handled it, or before that many more
  * statements of the hosts.
  */
 type Moment = "request" | "answer" | number;
 
-type Flush = Send & {
+type Flush = {
+  readonly do: "flush";
+  readonly on: SideName;
+  /** Which of the side's two hosts sends. */
+  readonly host: 0 | 1;
   /** What happens to the flush's requests, in order. The rest arrive. */
   readonly link: readonly Fate[];
-  readonly meanwhile: { readonly at: Moment; readonly op: Write | Send } | null;
+  readonly meanwhile: { readonly at: Moment; readonly op: Write | "other host" | "peer" } | null;
 };
 
 type Op = Write | Flush;
@@ -95,19 +93,15 @@ const writeArb: Arbitrary<Write> = oneof(
   { weight: 1, arbitrary: record({ do: constant("moderate" as const), on: onArb, which: whichArb }) },
 );
 
-const send = {
+const flushArb: Arbitrary<Flush> = record({
   do: constant("flush" as const),
   on: onArb,
   host: constantFrom<(0 | 1)[]>(0, 1),
-};
-
-const flushArb: Arbitrary<Flush> = record({
-  ...send,
   link: array(constantFrom<Fate[]>("ok", "ok", "busy", "request lost", "answer lost"), { maxLength: 3 }),
   meanwhile: option(
     record({
       at: oneof(constantFrom<Moment[]>("request", "answer"), nat(40)),
-      op: oneof({ weight: 3, arbitrary: writeArb }, { weight: 1, arbitrary: record(send) }),
+      op: oneof({ weight: 3, arbitrary: writeArb }, { weight: 1, arbitrary: constantFrom<("other host" | "peer")[]>("other host", "peer") }),
     }),
   ),
 });
@@ -588,28 +582,35 @@ const runHistory = async (
     return side.service.redactMessage(side.principals.admin, target.id);
   };
 
-  const flush = async (op: Send): Promise<void> => {
-    await current.hosts[op.on][op.host].flush();
+  const flush = async (on: SideName, host: 0 | 1): Promise<void> => {
+    await current.hosts[on][host].flush();
 
     if (current.errors.length > 0) {
       throw new AggregateError(current.errors, "a request failed");
     }
   };
 
-  const runInside = async (op: Write | Send, outer: Send): Promise<void> => {
-    if (op.do !== "flush") {
-      return write(op);
+  const runInside = async (
+    op: Write | "other host" | "peer",
+    { on, host }: Flush,
+  ): Promise<void> => {
+    if (op === "peer") {
+      if (current.inFlight !== null) {
+        current.reach(STATES.crossed);
+      }
+
+      return flush(peerOf(on), 0);
     }
 
-    if (current.inFlight !== null && op.on !== outer.on) {
-      current.reach(STATES.crossed);
+    if (op === "other host") {
+      if (current.inFlight !== null) {
+        current.reach(STATES.twoHosts);
+      }
+
+      return flush(on, host === 0 ? 1 : 0);
     }
 
-    if (current.inFlight !== null && op.on === outer.on && op.host !== outer.host) {
-      current.reach(STATES.twoHosts);
-    }
-
-    return flush(op);
+    return write(op);
   };
 
   for (const op of ops) {
@@ -622,7 +623,7 @@ const runHistory = async (
         meanwhile === null
           ? null
           : { at: meanwhile.at, start: async () => runInside(meanwhile.op, op) };
-      await flush(op);
+      await flush(op.on, op.host);
       current.meanwhile = null;
       fates.splice(0);
     } else {
@@ -631,8 +632,8 @@ const runHistory = async (
   }
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    await flush({ do: "flush", on: "acme", host: 0 });
-    await flush({ do: "flush", on: "globex", host: 0 });
+    await flush("acme", 0);
+    await flush("globex", 0);
   }
 };
 
@@ -840,13 +841,16 @@ const post = (on: SideName, under: number | null = null): Write => ({ do: "post"
 const edit = (on: SideName, which = 0): Write => ({ do: "edit", on, which });
 const redact = (on: SideName, which = 0): Write => ({ do: "redact", on, which });
 const moderate = (on: SideName, which = 0): Write => ({ do: "moderate", on, which });
-const flushOf = (on: SideName, host: 0 | 1 = 0): Send => ({ do: "flush", on, host });
+const flush = (on: SideName, ...link: Fate[]): Flush => ({
+  do: "flush",
+  on,
+  host: 0,
+  link,
+  meanwhile: null,
+});
 
-const flush = (on: SideName, ...link: Fate[]): Flush => ({ ...flushOf(on), link, meanwhile: null });
-
-const during = (on: SideName, moment: Moment, op: Write | Send): Flush => ({
-  ...flushOf(on),
-  link: [],
+const during = (on: SideName, moment: Moment, op: Write | "other host" | "peer"): Flush => ({
+  ...flush(on),
   meanwhile: { at: moment, op },
 });
 
@@ -881,11 +885,11 @@ const constructed = [
   },
   {
     enters: STATES.twoHosts,
-    ops: [post("acme"), post("acme"), during("acme", "request", flushOf("acme", 1)), edit("acme")],
+    ops: [post("acme"), post("acme"), during("acme", "request", "other host"), edit("acme")],
   },
   {
     enters: STATES.crossed,
-    ops: [post("acme"), post("globex"), during("acme", "request", flushOf("globex"))],
+    ops: [post("acme"), post("globex"), during("acme", "request", "peer")],
   },
   {
     enters: STATES.bothReply,
