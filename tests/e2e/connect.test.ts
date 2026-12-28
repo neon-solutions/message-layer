@@ -305,7 +305,7 @@ describe("two servers sharing a channel", () => {
       content: image,
     });
     await post(acmeServer, acme.admin, acme.channelId, [
-      { type: "mention", payload: { actorId: hello!.actorId } },
+      { type: "mention", payload: { actorId: ` ${hello!.actorId} ` } },
       { type: "mention", payload: { actorId: acme.admin.actorId, label: "boss" } },
       { type: "mention", payload: { actorId: acme.admin.actorId } },
       { type: "artifact", payload: { artifactId: artifact.id } },
@@ -859,7 +859,7 @@ describe("overlapping work", () => {
     let later = Promise.resolve();
     await serve(initech, async () => {
       arrived = true;
-      return Response.json({});
+      return Response.json({ messageId: "stored" });
     });
     await serve(globex, async () => {
       deliveries += 1;
@@ -868,7 +868,7 @@ describe("overlapping work", () => {
         later = connect.flush();
       }
       if (!arrived && deliveries < 100) await say(acme, `busy ${deliveries}`);
-      return Response.json({});
+      return Response.json({ messageId: "stored" });
     });
     await say(acme, "busy");
     await connect.flush();
@@ -877,27 +877,57 @@ describe("overlapping work", () => {
     expect(deliveries).toBeLessThan(100);
   });
 
-  test("an author removed while their attachment is stored doesn't get the message in", async () => {
+  test("memberships that change while an attachment is stored count", async () => {
     const { acme, globex } = await createPair("public");
     const storage = new InMemoryStorageAdapter();
-    const service = new MessageLayer(acme.db, { storage });
-    const connect = await embed({ ...acme, service }, globex);
+    const connect = await embed({ ...acme, service: new MessageLayer(acme.db, { storage }) }, globex);
     await connect.fetch(signed(globex, acme, deliveryOf("r1", "hello")));
-    const [{ actorId }] = (await read(acme)) as [MessageRecord];
+    const [{ actorId: dana }] = (await read(acme)) as [MessageRecord];
+    const sam = await principalFor(acme.service, acme.orgId, "sam");
+    await acme.service.addChannelMember(acme.admin, acme.channelId, sam.actorId);
+    const app = [...(await actorNames(acme))].find(([, name]) => name === "globex (connect)")![0];
     const put = storage.put.bind(storage);
-    storage.put = async (...args) => {
-      await acme.service.removeChannelMember(acme.admin, acme.channelId, actorId);
-      return put(...args);
+    const deliverWhileRemoving = async (id: string, actorId: string): Promise<number> => {
+      storage.put = async (...args) => {
+        await acme.service.removeChannelMember(acme.admin, acme.channelId, actorId);
+        return put(...args);
+      };
+      const body = JSON.stringify({
+        message: {
+          id,
+          author: { id: "remote-1", name: "Dana", type: "agent" },
+          parts: [
+            { type: "mention", actorId: sam.actorId, label: "sam" },
+            { type: "artifact", filename: "a.txt", contentType: "text/plain", content: "aGk=" },
+          ],
+        },
+      });
+      return (await connect.fetch(signed(globex, acme, body))).status;
     };
-    const body = JSON.stringify({
-      message: {
-        id: "r2",
-        author: { id: "remote-1", name: "Dana", type: "agent" },
-        parts: [{ type: "artifact", filename: "a.txt", contentType: "text/plain", content: "aGk=" }],
-      },
-    });
-    expect((await connect.fetch(signed(globex, acme, body))).status).toBe(422);
-    expect(texts(await read(acme))).toEqual(["hello"]);
+    expect(await deliverWhileRemoving("r2", sam.actorId)).toBe(200);
+    expect(texts(await read(acme))).toEqual(["hello", "@sam|artifact"]);
+    expect(await deliverWhileRemoving("r3", app)).toBe(403);
+    await acme.service.addChannelMember(acme.admin, acme.channelId, app);
+    expect(await deliverWhileRemoving("r4", dana)).toBe(422);
+    expect(await read(acme)).toHaveLength(2);
+  });
+
+  test("a 200 that isn't from Connect doesn't count as delivered", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const globexConnect = await embed(globex, acme);
+    let isDown = true;
+    await serve(globex, async (request) =>
+      isDown ? new Response("<h1>Back soon</h1>") : globexConnect.fetch(request),
+    );
+    await say(acme, "one");
+    await connect.flush();
+    const [status] = await connect.status();
+    expect(status).toMatchObject({ pendingStreams: 1, rejectedMessages: 0 });
+    expect(status!.lastError).toContain("Back soon");
+    isDown = false;
+    await connect.flush();
+    expect(texts(await read(globex))).toEqual(["one"]);
   });
 
   test("a retry after a failed append reuses the attachment", async () => {
@@ -1009,6 +1039,10 @@ describe("configuration", () => {
     await expect(create([good], "nope")).rejects.toThrow("privateKey is not a key");
     await expect(create([good], globex.keys.publicKey)).rejects.toThrow("privateKey is not a key");
     await expect(create([good, good])).rejects.toThrow("id acme-globex is used by more than one");
+    await expect(create([good, { ...good, id: "acme\u2013globex" }])).rejects.toThrow(
+      "can only contain letters",
+    );
+    expect((await acme.db.query("SELECT id FROM connect_connections")).rows).toEqual([]);
     await expect(create([{ ...good, channelId: "missing" }])).rejects.toThrow("not found");
     await expect(create([good, { ...good, id: "two" }])).rejects.toThrow("already shares channel");
     await expect(

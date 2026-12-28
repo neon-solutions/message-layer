@@ -89,6 +89,9 @@ export const DeliverySchema = Schema.Struct({
 
 export type Delivery = typeof DeliverySchema.Type;
 
+/** The answer to an accepted delivery. */
+export const ReceiptSchema = Schema.Struct({ messageId: Schema.NonEmptyString });
+
 export const ConnectionRowSchema = Schema.Struct({
   id: Schema.String,
   org_id: Schema.String,

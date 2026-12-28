@@ -14,7 +14,7 @@ import { generateConnectKeyPair } from "message-layer/plugins/connect";
 const { privateKey, publicKey } = generateConnectKeyPair();
 ```
 
-A connection names a local channel and the peer. Both sides use the same `id`.
+A connection names a local channel and the peer. Both sides use the same `id`, made of letters, digits and `. _ : -`.
 
 ```ts
 {
@@ -32,6 +32,7 @@ A connection names a local channel and the peer. Both sides use the same `id`.
 - `peer.url` must be HTTPS. HTTP is accepted for loopback hosts only.
 - At least one connection is required.
 - A channel and a connection `id` belong together for good. Startup refuses a second connection on a channel and a different channel for an `id`. To share with another peer, create a new channel.
+- `peer.url` and `peer.publicKey` can change when the peer moves or replaces its key. Undelivered messages then go to the new address.
 
 ### Server plugin
 
@@ -132,7 +133,7 @@ The signature covers `message-layer-connect:v1`, the connection id, the recipien
 
 | Status | Meaning | Sender |
 |---|---|---|
-| `200` | Stored, or stored earlier | moves on |
+| `200` with `{ "messageId": "…" }` | Stored, or stored earlier | moves on |
 | `401` | Unknown connection, bad signature or stale timestamp | retries |
 | `403` | The recipient paused sharing | retries |
 | `413` | Body over the recipient's limit | resends without attachments, then counts it as rejected |

@@ -42,6 +42,13 @@ export type Connect = {
   readonly status: () => Promise<readonly ConnectStatus[]>;
 };
 
+/** The id travels in a header and is recorded for good, so a bad one has to fail first. */
+const assertId = ({ id }: ConnectConnection): void => {
+  if (!/^[\w.:-]+$/u.test(id)) {
+    throw new Error(`connect: id "${id}" can only contain letters, digits and . _ : -`);
+  }
+};
+
 const assertPeerUrl = ({ id, peer }: ConnectConnection): void => {
   const url = new URL(peer.url);
 
@@ -69,13 +76,18 @@ const openLinks = async (
 
   assertUniqueIds(connections);
 
-  const links = await mapInOrder(connections, async (connection) => {
+  const checked = connections.map((connection) => {
+    assertId(connection);
     assertPeerUrl(connection);
 
     const label = `peer.publicKey of "${connection.id}"`;
 
-    return openLink(deps, connection, readPublicKey(connection.peer.publicKey, label));
+    return { connection, peerKey: readPublicKey(connection.peer.publicKey, label) };
   });
+
+  const links = await mapInOrder(checked, async ({ connection, peerKey }) =>
+    openLink(deps, connection, peerKey),
+  );
 
   return new Map(links.map((link) => [link.id, link]));
 };

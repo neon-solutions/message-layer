@@ -41,6 +41,14 @@ class RejectedError extends Error {
   }
 }
 
+/** The peer should try again once this instance's operator adds the connection's actor back. */
+class PausedError extends Error {
+  constructor() {
+    super("sharing is paused");
+    this.name = "PausedError";
+  }
+}
+
 const failure = (status: number, code: string, message: string): Response =>
   Response.json({ error: message, code }, { status });
 
@@ -68,6 +76,12 @@ const localName = (link: Link, name: string): string => {
     .slice(0, MAX_NAME_LENGTH);
 
   return `${clean.length > 0 ? clean : "unnamed"} (${link.peer.name})`;
+};
+
+const assertNotPaused = async (deps: ConnectDeps, link: Link): Promise<void> => {
+  if (!(await isMember(deps, link, link.principal.actorId))) {
+    throw new PausedError();
+  }
 };
 
 const assertNotRemoved = async (deps: ConnectDeps, link: Link, actorId: string): Promise<void> => {
@@ -198,31 +212,22 @@ const storeAttachment = async (
 const toLocalPart = async (
   deps: ConnectDeps,
   link: Link,
-  input: {
-    readonly actorId: string;
-    readonly target: Target;
-    readonly part: WirePart;
-    readonly remoteId: string;
-    readonly remoteActors: ReadonlyMap<string, string>;
-  },
+  part: Exclude<WirePart, { readonly type: "artifact" }>,
+  remoteActors: ReadonlyMap<string, string>,
 ): Promise<MessagePart> => {
-  const { part } = input;
-
   if (part.type === "text") {
     return { type: "text", payload: { text: part.text } };
   }
 
-  if (part.type === "artifact") {
-    return storeAttachment(deps, link, { ...input, part });
-  }
-
   const isLocalMember =
-    !input.remoteActors.has(part.actorId) && (await isMember(deps, link, part.actorId));
+    !remoteActors.has(part.actorId) && (await isMember(deps, link, part.actorId));
 
   return isLocalMember
     ? { type: "mention", payload: { actorId: part.actorId, label: part.label } }
     : { type: "text", payload: { text: `@${part.label}` } };
 };
+
+type PartReader = (remoteActors: ReadonlyMap<string, string>) => Promise<MessagePart>;
 
 const acceptDelivery = async (
   deps: ConnectDeps,
@@ -230,6 +235,9 @@ const acceptDelivery = async (
   delivery: Delivery,
 ): Promise<string> => {
   const { message } = delivery;
+
+  await assertNotPaused(deps, link);
+
   const actorId = await resolveAuthor(deps, link, message.author);
   const target = await resolveTarget(deps, link, actorId, delivery.thread);
 
@@ -243,6 +251,24 @@ const acceptDelivery = async (
     return delivered;
   }
 
+  const readers = await mapInOrder(
+    message.parts,
+    async (part, index): Promise<PartReader> => {
+      if (part.type !== "artifact") {
+        return async (remoteActors) => toLocalPart(deps, link, part, remoteActors);
+      }
+
+      const remoteId = `${message.id}:${index}`;
+      const stored = await storeAttachment(deps, link, { actorId, target, part, remoteId });
+
+      return async () => stored;
+    },
+  );
+
+  // Storing attachments takes a while, so everyone's membership is read after it.
+  await assertNotPaused(deps, link);
+  await assertNotRemoved(deps, link, actorId);
+
   const remoteActors = await remoteIdsByActor(deps, link);
 
   const origin: JsonObject = {
@@ -251,15 +277,11 @@ const acceptDelivery = async (
     author: { name: message.author.name, type: message.author.type },
   };
 
-  const parts = await mapInOrder(message.parts, async (part, index): Promise<MessagePart> => {
-    const remoteId = `${message.id}:${index}`;
-    const local = await toLocalPart(deps, link, { actorId, target, part, remoteId, remoteActors });
+  const parts = await mapInOrder(readers, async (readPart): Promise<MessagePart> => {
+    const { type, payload } = await readPart(remoteActors);
 
-    return { type: local.type, payload: { ...local.payload, connect: origin } };
+    return { type, payload: { ...payload, connect: origin } };
   });
-
-  // Storing attachments takes a while, and a public channel accepts posts from non-members.
-  await assertNotRemoved(deps, link, actorId);
 
   const appended = await deps.service.appendMessage(remotePrincipal(link, actorId), {
     ...target,
@@ -353,13 +375,13 @@ export const receiveDelivery = async (
     return delivery;
   }
 
-  if (!(await isMember(deps, sender.link, sender.link.principal.actorId))) {
-    return failure(403, "PAUSED", "sharing is paused");
-  }
-
   try {
     return Response.json({ messageId: await acceptDelivery(deps, sender.link, delivery) });
   } catch (error) {
+    if (error instanceof PausedError) {
+      return failure(403, "PAUSED", error.message);
+    }
+
     if (
       error instanceof RejectedError ||
       error instanceof PermissionError ||

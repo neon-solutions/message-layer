@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import type { KeyObject } from "node:crypto";
-import { Predicate } from "effect";
+import { Option, Predicate, Schema } from "effect";
 import type { JsonObject } from "../../core/schemas.js";
 import { NotFoundError, PermissionError } from "../../types.js";
 import type { MessageRecord } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { ActorRowSchema } from "./schemas.js";
+import { ActorRowSchema, ReceiptSchema } from "./schemas.js";
 import type { Delivery, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, signDelivery } from "./signing.js";
@@ -74,7 +74,8 @@ const mentionPart = async (
   message: OutgoingMessage,
   payload: JsonObject,
 ): Promise<WirePart> => {
-  const actorId = textOf(payload, "actorId");
+  // Core trims the id too, but stores it as it was posted.
+  const actorId = textOf(payload, "actorId").trim();
   const remoteId = message.remoteActors.get(actorId) ?? "";
   const actors = await loadActors(deps, link.orgId, [actorId]);
   const label = textOf(payload, "label") || textOf({ ...actors.get(actorId) }, "name");
@@ -170,7 +171,13 @@ const buildDelivery = async (
   };
 };
 
-type DeliveryResult = { readonly status: number; readonly reason: string };
+type DeliveryResult = {
+  readonly status: number;
+  readonly isAccepted: boolean;
+  readonly reason: string;
+};
+
+const decodeReceipt = Schema.decodeUnknownOption(Schema.fromJsonString(ReceiptSchema));
 
 const postDelivery = async (
   link: Link,
@@ -207,7 +214,12 @@ const postDelivery = async (
 
   const reply = await response.text();
 
-  return { status: response.status, reason: `peer answered ${response.status}: ${reply.slice(0, 300)}` };
+  return {
+    status: response.status,
+    // A proxy's maintenance page can answer 200 too, and moving on would lose the message.
+    isAccepted: response.status === 200 && Option.isSome(decodeReceipt(reply)),
+    reason: `peer answered ${response.status}: ${reply.slice(0, 300)}`,
+  };
 };
 
 const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promise<void> => {
@@ -249,7 +261,7 @@ const sendMessage = async (
       ? await attemptDelivery(deps, link, message, { ...options, maxArtifactBytes: 0 })
       : full;
 
-  if (result === null || result.status === 200) {
+  if (result === null || result.isAccepted) {
     await advanceCursor(deps.db, link.id, streamId, seq);
   } else if (result.status === 413 || result.status === 422) {
     await rejectMessage(deps, link.id, { streamId, seq }, result.reason);
