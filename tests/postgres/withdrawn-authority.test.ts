@@ -368,11 +368,12 @@ const stampsBetween = async (orgId: string, from: string, to: string): Promise<s
 
 test("a write that waited for its org is dated after the wait", async () => {
   const { admin, deputy, member, channel, message, artifact, grant, request } = await createWorld();
+  const outsider = await service.createActor(admin.orgId, "agent", "outsider");
 
   const writes: Record<string, () => Promise<unknown>> = {
     createActor: async () => service.createActor(admin.orgId, "agent", "late"),
     createChannel: async () => service.createChannel(admin, "late"),
-    addChannelMember: async () => service.addChannelMember(admin, channel, admin.actorId),
+    addChannelMember: async () => service.addChannelMember(admin, channel, outsider),
     createThread: async () =>
       service.createThread({ ...admin, scopes: ["thread:create"] }, channel, message),
     append: async () => append(admin, channel, "late", text),
