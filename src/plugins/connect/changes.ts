@@ -76,36 +76,56 @@ export const listChanges = async (
   const { streamId, afterSeq, lastSeq } = stream;
 
   const { rows } = await deps.db.query(
-    `SELECT stream_seq AS seq, 'post' AS kind, id, actor_id, stream_seq,
-            COALESCE(changed_seq, 0) AS revision
-       FROM messages
-      WHERE stream_id = ? AND stream_seq > ? AND stream_seq <= ? AND redacted = 0
+    // The limit in each half lets its index stop early. Without it, a page reads all that waits.
+    `(SELECT stream_seq AS seq, 'post' AS kind, id, actor_id, stream_seq,
+             COALESCE(changed_seq, 0) AS revision
+        FROM messages
+       WHERE stream_id = ? AND stream_seq > ? AND stream_seq <= ? AND redacted = 0
+       ORDER BY stream_seq LIMIT ?)
      UNION ALL
-     SELECT m.changed_seq, CASE WHEN m.redacted = 1 THEN 'redaction' ELSE 'edit' END, m.id,
-            m.actor_id, m.stream_seq, m.changed_seq
-       FROM messages m JOIN connect_connections k ON k.id = ?
-      WHERE m.stream_id = ? AND m.changed_seq > ? AND m.changed_seq <= ?
-        AND (m.stream_id <> k.channel_id OR m.stream_seq > k.shared_after_seq)
+     (SELECT m.changed_seq, CASE WHEN m.redacted = 1 THEN 'redaction' ELSE 'edit' END, m.id,
+             m.actor_id, m.stream_seq, m.changed_seq
+        FROM messages m JOIN connect_connections k ON k.id = ?
+       WHERE m.stream_id = ? AND m.changed_seq > ? AND m.changed_seq <= ?
+         AND (m.stream_id <> k.channel_id OR m.stream_seq > k.shared_after_seq)
+       ORDER BY m.changed_seq LIMIT ?)
      ORDER BY seq LIMIT ?`,
-    [streamId, afterSeq, lastSeq, link.id, streamId, afterSeq, lastSeq, limit],
+    [streamId, afterSeq, lastSeq, limit, link.id, streamId, afterSeq, lastSeq, limit, limit],
   );
 
   return decodeSqlRows(ChangeRowSchema, rows, "connect changes");
 };
 
-/** True if the message is redacted or, for a post in a thread, the thread's parent. */
+/**
+ * True if the message is redacted, for a post in a thread if the thread's parent is, and for an
+ * edit if the post was withheld for that reason. Another edit under a redacted parent goes out,
+ * because the peer has the old version.
+ */
 export const isWithdrawn = async (
   deps: ConnectDeps,
+  link: Pick<Link, "id">,
   streamId: string,
   { id, kind }: Pick<Change, "id" | "kind">,
 ): Promise<boolean> => {
   const { rows } = await deps.db.query(
     `SELECT id FROM messages
       WHERE redacted = 1
-        AND (id = ? OR id = (SELECT parent_message_id FROM threads WHERE id = ?))`,
-    // An edit under a redacted parent still goes out: the peer already has the old version.
-    [id, kind === "post" ? streamId : ""],
+        AND (id = ? OR id = (SELECT parent_message_id FROM threads WHERE id = ?))
+     UNION ALL
+     SELECT message_id FROM connect_withheld WHERE connection_id = ? AND message_id = ?`,
+    [id, kind === "post" ? streamId : "", link.id, id],
   );
 
   return rows.length > 0;
+};
+
+export const recordWithheld = async (
+  deps: ConnectDeps,
+  link: Pick<Link, "id">,
+  messageId: string,
+): Promise<void> => {
+  await deps.db.query(
+    "INSERT INTO connect_withheld(connection_id,message_id) VALUES (?,?) ON CONFLICT DO NOTHING",
+    [link.id, messageId],
+  );
 };

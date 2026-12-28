@@ -61,6 +61,14 @@ export const MemoryRowSchema = Schema.Struct({
 
 export type MemoryRow = typeof MemoryRowSchema.Type;
 
+export const ChangedMessageRowSchema = Schema.Struct({
+  id: Schema.String,
+  org_id: Schema.String,
+  stream_id: Schema.String,
+  actor_id: Schema.String,
+  created_at: Schema.String,
+});
+
 export const SourceMessageRowSchema = Schema.Struct({
   memory_id: Schema.String,
   message_id: Schema.String,

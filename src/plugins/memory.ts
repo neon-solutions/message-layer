@@ -1,8 +1,10 @@
 import type { JsonValue } from "../core/schemas.js";
 import type { ServerPlugin } from "../plugins.js";
 import {
+  applyMessageEdit,
   applyMessageRedaction,
   applyPromotion,
+  catchUpWithChanges,
   ingestMessageAppended,
 } from "./memory/indexer.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
@@ -35,6 +37,8 @@ export const memoryPlugin = (_options?: Record<string, JsonValue>): ServerPlugin
     schemaSql: { name: "memory", sql: MEMORY_SCHEMA },
 
     async setup(ctx) {
+      await catchUpWithChanges(ctx);
+
       unsubscribe = ctx.bus.subscribe(async (event) => {
         const handleEvent = async (): Promise<void> => {
           if (event.type === "message.appended") {
@@ -44,8 +48,7 @@ export const memoryPlugin = (_options?: Record<string, JsonValue>): ServerPlugin
           }
 
           if (event.type === "message.edited") {
-            await applyMessageRedaction(ctx, event);
-            await ingestMessageAppended(ctx, event);
+            await applyMessageEdit(ctx, event);
 
             return;
           }

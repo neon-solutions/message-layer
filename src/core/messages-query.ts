@@ -5,11 +5,11 @@ import {
   validateQueryMessagesOptions,
   validateUnreadSummaryOptions,
 } from "./messages-query-validation.js";
+import { PartsJsonSchema, toRecordParts } from "./messages-parts-read.js";
 import type { MessageDeps } from "./messages-read.js";
-import { MessagePartTypeSchema, StreamTypeSchema } from "./schemas.js";
+import { StreamTypeSchema } from "./schemas.js";
 import type { Principal } from "./schemas.js";
 import type {
-  MessageRecordPart,
   QueriedMessageRecord,
   QueryMessagesOptions,
   QueryMessagesResult,
@@ -17,7 +17,6 @@ import type {
   UnreadSummaryOptions,
   UnreadSummaryResult,
 } from "./types.js";
-import { parseJsonRecord } from "./utils.js";
 
 const QueriedMessageRowSchema = Schema.Struct({
   id: Schema.String,
@@ -30,13 +29,7 @@ const QueriedMessageRowSchema = Schema.Struct({
   redacted: Schema.Finite,
   redacted_at: Schema.NullOr(Schema.String),
   edited_at: Schema.NullOr(Schema.String),
-});
-
-const BatchedPartRowSchema = Schema.Struct({
-  message_id: Schema.String,
-  part_index: Schema.Finite,
-  part_type: MessagePartTypeSchema,
-  payload_json: Schema.String,
+  parts_json: PartsJsonSchema,
 });
 
 const UnreadSummaryRowSchema = Schema.Struct({
@@ -50,37 +43,6 @@ const UnreadSummaryRowSchema = Schema.Struct({
   total_unread: Schema.Finite,
   total_streams: Schema.Finite,
 });
-
-const loadPartsForMessages = (deps: MessageDeps, messageIds: readonly string[]) =>
-  Effect.gen(function* () {
-    if (messageIds.length === 0) {
-      return new Map<string, MessageRecordPart[]>();
-    }
-
-    const placeholders = messageIds.map(() => "?").join(",");
-
-    const partRows = yield* deps.db.queryRows(
-      `SELECT message_id, part_index, part_type, payload_json
-       FROM message_parts
-       WHERE message_id IN (${placeholders})
-       ORDER BY message_id ASC, part_index ASC`,
-      [...messageIds],
-      BatchedPartRowSchema,
-    );
-
-    const grouped = Map.groupBy(partRows, (part) => part.message_id);
-
-    return new Map<string, MessageRecordPart[]>(
-      [...grouped.entries()].map(([messageId, rows]) => [
-        messageId,
-        rows.map((part) => ({
-          index: part.part_index,
-          type: part.part_type,
-          payload: parseJsonRecord(part.payload_json),
-        })),
-      ]),
-    );
-  });
 
 export const queryMessagesOp = (deps: MessageDeps) =>
   Effect.fn("messages.query")(function* (
@@ -100,8 +62,6 @@ export const queryMessagesOp = (deps: MessageDeps) =>
 
     const hasMore = rows.length > validated.limit;
     const pageRows = hasMore ? rows.slice(0, validated.limit) : rows;
-    const activeIds = pageRows.filter((row) => row.redacted !== 1).map((row) => row.id);
-    const partsByMessage = yield* loadPartsForMessages(deps, activeIds);
 
     const messages: QueriedMessageRecord[] = pageRows.map((row) => ({
       id: row.id,
@@ -114,7 +74,7 @@ export const queryMessagesOp = (deps: MessageDeps) =>
       redacted: row.redacted === 1,
       redactedAt: row.redacted_at,
       editedAt: row.edited_at,
-      parts: partsByMessage.get(row.id) ?? [],
+      parts: toRecordParts(row.parts_json),
     }));
 
     const tail = hasMore ? pageRows.at(-1) : undefined;

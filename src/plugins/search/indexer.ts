@@ -242,6 +242,9 @@ export const indexMessage = async (
   const text = await firstTextOfMessage(ctx, messageId);
 
   if (text === null || text.length === 0) {
+    // An earlier version may have had text.
+    await deleteDocument(ctx, event.orgId, "message", messageId);
+
     return;
   }
 
@@ -277,6 +280,24 @@ export const indexMessage = async (
   });
 };
 
+/** A thread's title quotes the message it hangs on. */
+const indexThreadsOf = async (
+  ctx: PluginRuntimeContext,
+  orgId: string,
+  messageId: string,
+): Promise<void> => {
+  const { rows } = await ctx.service.db.query(
+    "SELECT id, org_id FROM threads WHERE org_id=? AND parent_message_id=?",
+    [orgId, messageId],
+  );
+
+  await Promise.all(
+    decodeSqlRows(OrgEntityRefRowSchema, rows, "threads").map(async (thread) =>
+      indexThreadById(ctx, orgId, thread.id),
+    ),
+  );
+};
+
 export const handleSearchBusEvent = async (
   ctx: PluginRuntimeContext,
   event: DomainEvent,
@@ -310,19 +331,35 @@ export const handleSearchBusEvent = async (
   }
 
   if (event.type === "message.edited" && Predicate.isString(event.payload.messageId)) {
-    // The new version may have no text to index.
-    await deleteDocument(ctx, event.orgId, "message", event.payload.messageId);
     await indexMessage(ctx, event);
+    await indexThreadsOf(ctx, event.orgId, event.payload.messageId);
 
     return;
   }
 
   if (event.type === "message.redacted" && Predicate.isString(event.payload.messageId)) {
     await deleteDocument(ctx, event.orgId, "message", event.payload.messageId);
+    await indexThreadsOf(ctx, event.orgId, event.payload.messageId);
+  }
+};
+
+/** Memory deletes a unit when its last source message changes, which can happen while search is off. */
+const deleteOrphanedMemories = async (ctx: PluginRuntimeContext): Promise<void> => {
+  const { rows } = await ctx.service.db.query(
+    "SELECT 1 WHERE to_regclass('memory_units') IS NOT NULL",
+  );
+
+  if (rows.length > 0) {
+    await ctx.service.db.query(
+      `DELETE FROM search_documents d WHERE d.entity_type='memory'
+         AND NOT EXISTS (SELECT 1 FROM memory_units u WHERE u.id = d.entity_id)`,
+    );
   }
 };
 
 export const backfillExisting = async (ctx: PluginRuntimeContext): Promise<void> => {
+  await deleteOrphanedMemories(ctx);
+
   const actorRes = await ctx.service.db.query("SELECT id, org_id FROM actors");
   const actors = decodeSqlRows(OrgEntityRefRowSchema, actorRes.rows, "actors");
 
@@ -348,16 +385,12 @@ export const backfillExisting = async (ctx: PluginRuntimeContext): Promise<void>
   }
 
   const msgRes = await ctx.service.db.query(
-    "SELECT id, org_id, stream_id, stream_type, actor_id, stream_seq, created_at, redacted FROM messages",
+    "SELECT id, org_id, stream_id, stream_type, actor_id, stream_seq, created_at FROM messages",
   );
 
   const messages = decodeSqlRows(BackfillMessageRowSchema, msgRes.rows, "messages");
 
   for (const m of messages) {
-    if (m.redacted === 1) {
-      continue;
-    }
-
     // oxlint-disable-next-line no-await-in-loop -- bound startup backfill DB fan-out on large databases
     await indexMessage(ctx, {
       type: "message.appended",

@@ -12,6 +12,8 @@ import {
   buildParts,
 } from "./inbound-parts.js";
 import type { Target } from "./inbound-parts.js";
+import { BusyError, withClaim } from "./claims.js";
+import type { Claim } from "./claims.js";
 import { droppedArtifacts, findDelivered, findReceived, unlinkArtifact } from "./received.js";
 import type { Received } from "./received.js";
 import { DeliverySchema, IdRowSchema, OriginSchema } from "./schemas.js";
@@ -125,10 +127,13 @@ const acceptPost = async (
   deps: ConnectDeps,
   link: Link,
   delivery: PostDelivery,
-): Promise<string> => {
+  claim: Claim,
+): Promise<string | null> => {
   const { message } = delivery;
 
-  await assertNotPaused(deps, link);
+  if (claim.isRedacted) {
+    return null;
+  }
 
   // Before the author, so a refused reply doesn't add anyone to the channel.
   const parentId = await resolveParent(deps, link, delivery.thread);
@@ -147,6 +152,8 @@ const acceptPost = async (
 
   const parts = await buildParts(deps, link, message, { actorId, target });
 
+  await claim.renew();
+
   const appended = await deps.service.appendMessage(remotePrincipal(link, actorId), {
     ...target,
     parts,
@@ -157,13 +164,20 @@ const acceptPost = async (
   return appended.messageId;
 };
 
+type ReceivedChange = {
+  readonly received: Received;
+  readonly remoteId: string;
+  readonly claim: Claim;
+};
+
 /** Runs again when a retry finds the change already applied, since the host may have stopped here. */
 const deleteDroppedAttachments = async (
   deps: ConnectDeps,
   link: Link,
-  received: Received,
-  remoteId: string,
+  { received, remoteId, claim }: ReceivedChange,
 ): Promise<void> => {
+  await claim.renew();
+
   const dropped = await droppedArtifacts(deps, link, { id: received.id, remoteId });
 
   await mapInOrder(dropped, async (artifact) => {
@@ -180,33 +194,44 @@ const decodeOrigin = Schema.decodeUnknownOption(Schema.fromJsonString(OriginSche
 const revisionOf = (received: Received): number =>
   Option.getOrUndefined(decodeOrigin(received.payload_json))?.connect.revision ?? 0;
 
+const applyEdit = async (
+  deps: ConnectDeps,
+  link: Link,
+  { received, edit, claim }: Omit<ReceivedChange, "remoteId"> & { readonly edit: WireMessage },
+): Promise<void> => {
+  const { actor_id: actorId, stream_id: streamId, stream_type: streamType } = received;
+
+  await assertNotRemoved(deps, link, actorId);
+
+  const target: Target = { streamId, streamType };
+  const parts = await buildParts(deps, link, edit, { actorId, target });
+
+  await claim.renew();
+  await deps.service.editMessage(remotePrincipal(link, actorId), received.id, parts);
+};
+
 /** Null when this instance doesn't have the message, for example because it refused it. */
 const acceptEdit = async (
   deps: ConnectDeps,
   link: Link,
   edit: WireMessage,
+  claim: Claim,
 ): Promise<string | null> => {
-  await assertNotPaused(deps, link);
-
   const received = await findReceived(deps, link, edit.id);
 
   if (received === null) {
     return null;
   }
 
-  // A retry can arrive after a newer version, and a moderator here may have redacted the message.
-  if (received.redacted === 0 && edit.revision > revisionOf(received)) {
-    const { actor_id: actorId, stream_id: streamId, stream_type: streamType } = received;
-
-    await assertNotRemoved(deps, link, actorId);
-
-    const target: Target = { streamId, streamType };
-    const parts = await buildParts(deps, link, edit, { actorId, target });
-
-    await deps.service.editMessage(remotePrincipal(link, actorId), received.id, parts);
+  try {
+    // A retry can arrive after a newer version, and a moderator here may have redacted the message.
+    if (received.redacted === 0 && edit.revision > revisionOf(received)) {
+      await applyEdit(deps, link, { received, edit, claim });
+    }
+  } finally {
+    // Also after a refused edit, whose own attachments are then in no version.
+    await deleteDroppedAttachments(deps, link, { received, remoteId: edit.id, claim });
   }
-
-  await deleteDroppedAttachments(deps, link, received, edit.id);
 
   return received.id;
 };
@@ -216,17 +241,18 @@ const acceptRedaction = async (
   deps: ConnectDeps,
   link: Link,
   remoteId: string,
+  claim: Claim,
 ): Promise<string | null> => {
-  await assertNotPaused(deps, link);
-
   const received = await findReceived(deps, link, remoteId);
 
   if (received === null) {
+    await claim.markRedacted();
+
     return null;
   }
 
   await deps.service.redactMessage(remotePrincipal(link, received.actor_id), received.id);
-  await deleteDroppedAttachments(deps, link, received, remoteId);
+  await deleteDroppedAttachments(deps, link, { received, remoteId, claim });
 
   return received.id;
 };
@@ -236,13 +262,23 @@ const acceptDelivery = async (
   link: Link,
   delivery: Delivery,
 ): Promise<string | null> => {
+  await assertNotPaused(deps, link);
+
   if ("message" in delivery) {
-    return acceptPost(deps, link, delivery);
+    return withClaim(deps, link, delivery.message.id, async (claim) =>
+      acceptPost(deps, link, delivery, claim),
+    );
   }
 
-  return "edit" in delivery
-    ? acceptEdit(deps, link, delivery.edit)
-    : acceptRedaction(deps, link, delivery.redaction.id);
+  if ("edit" in delivery) {
+    return withClaim(deps, link, delivery.edit.id, async (claim) =>
+      acceptEdit(deps, link, delivery.edit, claim),
+    );
+  }
+
+  return withClaim(deps, link, delivery.redaction.id, async (claim) =>
+    acceptRedaction(deps, link, delivery.redaction.id, claim),
+  );
 };
 
 const contentOf = (delivery: Delivery): readonly WirePart[] => {
@@ -352,6 +388,10 @@ export const receiveDelivery = async (
   } catch (error) {
     if (error instanceof PausedError) {
       return failure(403, "PAUSED", error.message);
+    }
+
+    if (error instanceof BusyError) {
+      return failure(503, "BUSY", error.message);
     }
 
     if (

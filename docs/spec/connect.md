@@ -165,9 +165,10 @@ An edit has the same fields under `edit` and no `thread`. `revision` grows with 
 
 | Status | Meaning | Sender |
 |---|---|---|
-| `200` with `{ "messageId": "…" }` | Applied, or applied earlier. `null` when an edit or redaction is for a message the recipient doesn't have | moves on |
+| `200` with `{ "messageId": "…" }` | Applied, or applied earlier. `null` when an edit or redaction is for a message the recipient doesn't have, or a post arrives after its redaction | moves on |
 | `401` | Unknown connection, bad signature or stale timestamp | retries |
 | `403` | The recipient paused sharing | retries |
 | `413` | Body over the recipient's limit | resends without attachments, then counts it as rejected |
 | `422` | This message can't be accepted | counts it as rejected and moves on |
+| `503` | The recipient is still working on an earlier delivery of this message | retries |
 | other | Temporary failure | retries |

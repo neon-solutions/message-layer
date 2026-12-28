@@ -429,6 +429,28 @@ describe("service.editMessage", () => {
     expect(await harness.service.subscribe(admin, channelId, { streamType: "channel", fromSeq: 0 })).toHaveLength(1);
   });
 
+  test("a page of the stream never ends between two events of one write", async () => {
+    const world = await bootstrapChannel("private");
+    const { orgId, admin, channelId } = world;
+    const ana = await principalFor(harness.service, orgId, "ana");
+    await harness.service.addChannelMember(admin, channelId, ana.actorId);
+    for (const idempotencyKey of ["a", "b"]) {
+      await harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "mention", payload: { actorId: ana.actorId } }],
+        idempotencyKey,
+      });
+    }
+    const page = async (fromSeq: number) =>
+      (await harness.service.subscribe(admin, channelId, { fromSeq, limit: 1 })).map(
+        ({ type, streamSeq }) => [type, streamSeq],
+      );
+    expect(await page(0)).toEqual([["message.appended", 1], ["mention.recorded", 1]]);
+    expect(await page(1)).toEqual([["message.appended", 2], ["mention.recorded", 2]]);
+    expect(await page(2)).toEqual([]);
+  });
+
   test("an edit tells only the actors it newly mentions, and refuses invalid parts", async () => {
     const world = await bootstrapChannel("private");
     const { orgId, admin, channelId } = world;

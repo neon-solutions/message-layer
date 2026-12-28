@@ -20,8 +20,8 @@ type SearchHarness = {
   close: () => Promise<void>;
 };
 
-async function makeHarness(plugins: PluginSpec[]): Promise<SearchHarness> {
-  const db = await connect(`memory://search-${Math.random().toString(16).slice(2)}`);
+async function makeHarness(plugins: PluginSpec[], existing?: SqlDatabase): Promise<SearchHarness> {
+  const db = existing ?? (await connect(`memory://search-${Math.random().toString(16).slice(2)}`));
   const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus });
   const app = createApp(service);
@@ -329,6 +329,56 @@ describe("search plugin (standalone)", () => {
 
     await h.service.editMessage(admin, messageId, [{ type: "ui", payload: { chart: 1 } }]);
     await eventually(async () => find("courgette"), (r) => r.body.hits.length === 0);
+  });
+
+  test("nothing keeps the old text of a changed message, even one changed while the plugins were off", async () => {
+    const plugins: PluginSpec[] = ["memory", "search"];
+    const running = await makeHarness(plugins);
+    const { db, service } = running;
+    const orgId = await service.createOrg("Changed");
+    const actorId = await service.createActor(orgId, "human", "editor");
+    const admin: Principal = {
+      actorId,
+      orgId,
+      scopes: ["channel:create", "thread:create", "message:append"],
+      provider: "test",
+    };
+    const ch = await service.createChannel(admin, "changed-ch", "public");
+    const say = async (text: string) => {
+      const { messageId } = await service.appendMessage(admin, {
+        streamId: ch,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text } }],
+        idempotencyKey: text,
+      });
+      await service.createThread(admin, ch, messageId, "public");
+      return messageId;
+    };
+    const stored = async () => {
+      const { rows } = await db.query(
+        `SELECT entity_type || ' ' || title AS line FROM search_documents
+          WHERE entity_type IN ('memory','message','thread')
+         UNION ALL SELECT 'unit ' || canonical_text FROM memory_units ORDER BY line`,
+      );
+      return rows.map((row) => String(row.line).replace(/^thread thread .*/, "thread untitled"));
+    };
+    const about = (text: string) => [`memory ${text}`, `message ${text}`, `thread re: ${text}`, `unit ${text}`];
+    const expectStored = async (lines: string[]) =>
+      expect.poll(stored, { timeout: 5000 }).toEqual(lines.toSorted());
+
+    const edited = await say("aubergines are purple");
+    const redacted = await say("beetroots are purple");
+    await expectStored([...about("aubergines are purple"), ...about("beetroots are purple")]);
+
+    await service.editMessage(admin, edited, [{ type: "text", payload: { text: "courgettes are green" } }]);
+    await service.redactMessage(admin, redacted);
+    await expectStored([...about("courgettes are green"), "thread untitled"]);
+
+    await running.dispose();
+    await service.editMessage(admin, edited, [{ type: "ui", payload: { chart: 1 } }]);
+    const restarted = await makeHarness(plugins, db);
+    await expectStored(["thread untitled", "thread untitled"]);
+    await restarted.close();
   });
 
   test("autosuggest returns actor / channel / thread labels only", async () => {

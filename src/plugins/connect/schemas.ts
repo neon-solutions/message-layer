@@ -35,6 +35,25 @@ export const CONNECT_SCHEMA_SQL: readonly string[] = [
     FOREIGN KEY (connection_id) REFERENCES connect_connections(id)
       ON UPDATE CASCADE ON DELETE CASCADE
   )`,
+  // Replies the peer never got, because their parent was redacted before they were sent.
+  `CREATE TABLE IF NOT EXISTS connect_withheld (
+    connection_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    PRIMARY KEY (connection_id, message_id),
+    FOREIGN KEY (connection_id) REFERENCES connect_connections(id)
+      ON UPDATE CASCADE ON DELETE CASCADE
+  )`,
+  // The peer's messages that a request is working on, and those redacted before they arrived.
+  `CREATE TABLE IF NOT EXISTS connect_receiving (
+    connection_id TEXT NOT NULL,
+    remote_id TEXT NOT NULL,
+    claimed_by TEXT,
+    claimed_until TEXT,
+    redacted INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (connection_id, remote_id),
+    FOREIGN KEY (connection_id) REFERENCES connect_connections(id)
+      ON UPDATE CASCADE ON DELETE CASCADE
+  )`,
 ];
 
 export const ConnectConnectionSchema = Schema.Struct({
@@ -116,7 +135,7 @@ export const DeliverySchema = Schema.Union([
 
 export type Delivery = typeof DeliverySchema.Type;
 
-/** Null when an edit or a redaction is for a message this instance doesn't have. */
+/** Null when this instance doesn't have the message that an edit or a redaction is for, or got its redaction first. */
 export const ReceiptSchema = Schema.Struct({ messageId: Schema.NullOr(Schema.NonEmptyString) });
 
 export const ChangeRowSchema = Schema.Struct({
@@ -136,6 +155,8 @@ export const ReceivedRowSchema = Schema.Struct({
   redacted: Schema.Finite,
   payload_json: Schema.NullOr(Schema.String),
 });
+
+export const ClaimRowSchema = Schema.Struct({ redacted: Schema.Finite });
 
 export const OriginSchema = Schema.Struct({
   connect: Schema.Struct({ revision: Schema.optional(Schema.Finite) }),

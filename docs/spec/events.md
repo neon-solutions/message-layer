@@ -78,8 +78,9 @@ driving external runtimes.
 ```
 
 The outer `streamSeq` is the position of the edit. `payload.streamSeq` is the
-position of the message. Events don't contain message content, so read the latest
-version with
+position of the message. Events don't contain message content, except the `label`
+of a mention, which stays in `mention.recorded` after an edit or a redaction. Read
+the latest version with
 `GET /v1/streams/:streamId/messages?afterSeq=<payload.streamSeq - 1>&limit=1`.
 For `message.redacted`, drop the content of `payload.messageId`.
 
@@ -121,6 +122,7 @@ error frame (WebSocket).
   after the call.
 - Gaps: the `streamSeq` values of a stream's events are gap-free. If a client
   that follows events sees a gap, it MUST treat that as a bug and resynchronize.
+  A replay page never ends between two events of the same position.
   Message lists have gaps where a message was edited or redacted. Redactions made
   before version 0.4.0 took no position and are not replayed.
 - At-least-once vs exactly-once: replay is exactly-once from the server side

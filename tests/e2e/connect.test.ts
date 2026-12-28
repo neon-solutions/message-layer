@@ -592,6 +592,101 @@ describe("edits and redactions", () => {
     expect(await send({ redaction: { id: "r1" } })).toMatchObject({ status: 403 });
   });
 
+  test("a message redacted before it arrives is refused when it still does", async () => {
+    const { acme, globex } = await createPair();
+    const connect = await embed(acme, globex);
+    const send = async (body: string) => (await connect.fetch(signed(globex, acme, body))).json();
+    expect(await send(JSON.stringify({ redaction: { id: "r1" } }))).toEqual({ messageId: null });
+    expect(await send(deliveryOf("r1", "secret"))).toEqual({ messageId: null });
+    expect(await read(acme)).toEqual([]);
+    await send(deliveryOf("r2", "fine"));
+    expect(texts(await read(acme))).toEqual(["fine"]);
+    const { rows } = await acme.db.query("SELECT remote_id, claimed_by FROM connect_receiving");
+    expect(rows).toEqual([{ remote_id: "r1", claimed_by: null }]);
+  });
+
+  test("requests for the same message don't overlap, and leave no attachment behind", async () => {
+    const { acme, globex } = await createPair();
+    let gate = Promise.withResolvers<void>();
+    let isStoring = Promise.withResolvers<void>();
+    class SlowStorage extends InMemoryStorageAdapter {
+      public override async put(...args: Parameters<InMemoryStorageAdapter["put"]>): Promise<void> {
+        isStoring.resolve();
+        await gate.promise;
+        await super.put(...args);
+      }
+    }
+    const service = new MessageLayer(acme.db, { storage: new SlowStorage() });
+    const connect = await embed({ ...acme, service }, globex);
+    const author = { id: "remote-1", name: "Dana", type: "agent" };
+    const version = (revision: number) => ({
+      id: "r1",
+      author,
+      parts: [
+        {
+          type: "artifact",
+          filename: `v${revision}`,
+          contentType: "text/plain",
+          content: Buffer.from(`v${revision}`).toString("base64"),
+        },
+      ],
+      revision,
+    });
+    const send = async (body: unknown) =>
+      (await connect.fetch(signed(globex, acme, JSON.stringify(body)))).status;
+    const files = async () => {
+      const { rows } = await acme.db.query("SELECT filename FROM artifacts WHERE deleted=0 ORDER BY filename");
+      return rows.map((row) => row.filename);
+    };
+    const whileStoring = async (body: unknown, meanwhile: () => Promise<void>) => {
+      gate = Promise.withResolvers();
+      isStoring = Promise.withResolvers();
+      const slow = send(body);
+      await isStoring.promise;
+      await meanwhile();
+      gate.resolve();
+      return slow;
+    };
+
+    const first = await whileStoring({ message: version(0) }, async () => {
+      expect(await send({ redaction: { id: "r1" } })).toBe(503);
+    });
+    expect([first, await files()]).toEqual([200, ["v0"]]);
+
+    const second = await whileStoring({ edit: version(2) }, async () => {
+      expect(await send({ edit: version(3) })).toBe(503);
+    });
+    expect([second, await files()]).toEqual([200, ["v2"]]);
+
+    // A host that was too slow finds its claim taken and changes nothing.
+    const late = await whileStoring({ edit: version(3) }, async () => {
+      await acme.db.query("UPDATE connect_receiving SET claimed_until='2000'");
+      const parts = [{ type: "text", text: "four" }];
+      expect(await send({ edit: { ...version(4), parts } })).toBe(200);
+    });
+    expect(late).toBe(503);
+    expect(texts(await read(acme))).toEqual(["four"]);
+
+    let taken: Promise<number> | null = null;
+    const overtaken = await whileStoring({ edit: version(5) }, async () => {
+      await acme.db.query("UPDATE connect_receiving SET claimed_until='2000'");
+      isStoring = Promise.withResolvers();
+      taken = send({ edit: version(5) });
+      await isStoring.promise;
+    });
+    expect([overtaken, await taken, await files()]).toEqual([503, 200, ["v5"]]);
+
+    const refused = await whileStoring({ edit: version(6) }, async () => {
+      const [message] = await read(acme);
+      await acme.service.redactMessage(
+        { ...acme.admin, scopes: [...acme.admin.scopes, "message:redact"] },
+        message!.id,
+      );
+    });
+    expect([refused, await files()]).toEqual([422, []]);
+    expect(await send({ redaction: { id: "r1" } })).toBe(200);
+  });
+
   test("a peer that doesn't know edits counts as a rejection and doesn't hold back later messages", async () => {
     const { acme, globex } = await createPair();
     const connect = await embed(acme, globex);
@@ -654,13 +749,18 @@ describe("embedded host", () => {
     });
 
     const body = deliveryOf("r1", "answer", { parentMessageId: question.messageId });
-    const responses = await Promise.all(hosts.map(async (host) => host.fetch(signed(acme, globex, body))));
-    const retry = await hosts[0]!.fetch(signed(acme, globex, body));
-    expect(retry.status).toBe(200);
+    const other = deliveryOf("r2", "and more", { parentMessageId: question.messageId });
+    const responses = await Promise.all([
+      ...hosts.map(async (host) => host.fetch(signed(acme, globex, body))),
+      hosts[1]!.fetch(signed(acme, globex, other)),
+    ]);
+    for (const delivery of [body, other]) {
+      expect((await hosts[0]!.fetch(signed(acme, globex, delivery))).status).toBe(200);
+    }
     expect(responses.some((response) => response.status === 200)).toBe(true);
 
     const { rows } = await globex.db.query("SELECT stream_id FROM messages WHERE idempotency_key LIKE 'connect:%'");
-    expect(rows).toHaveLength(1);
+    expect(rows).toHaveLength(2);
     const members = await globex.service.listChannelMembers(globex.admin, globex.channelId);
     const names = await actorNames(globex);
     expect(members.map((member) => names.get(member.actorId)).sort()).toEqual([
@@ -992,7 +1092,7 @@ describe("overlapping work", () => {
     const globexConnect = await embed(globex, acme);
     const { messageId: topic } = await say(acme, "topic");
     const thread = await acme.service.createThread(acme.admin, acme.channelId, topic);
-    await acme.service.appendMessage(acme.admin, {
+    const reply = await acme.service.appendMessage(acme.admin, {
       streamId: thread,
       streamType: "thread",
       parts: [{ type: "text", payload: { text: "reply" } }],
@@ -1010,6 +1110,14 @@ describe("overlapping work", () => {
     await connect.flush();
     expect(bodies).toHaveLength(2);
     expect(bodies[1]).toBe(JSON.stringify({ redaction: { id: topic } }));
+    expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
+
+    // The peer never got the reply, so its new version stays here too.
+    await acme.service.editMessage(acme.admin, reply.messageId, [
+      { type: "text", payload: { text: "reply, corrected" } },
+    ]);
+    await connect.flush();
+    expect(bodies).toHaveLength(2);
     expect(await connect.status()).toMatchObject([{ pendingStreams: 0, rejectedMessages: 0 }]);
   });
 

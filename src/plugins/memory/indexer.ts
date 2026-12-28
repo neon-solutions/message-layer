@@ -4,6 +4,7 @@ import type { PluginRuntimeContext } from "../../plugins.js";
 import type { DomainEvent } from "../../types.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 import {
+  ChangedMessageRowSchema,
   CountRowSchema,
   MemoryIdRowSchema,
   MemoryRowSchema,
@@ -270,4 +271,36 @@ export const applyMessageRedaction = async (
   await Promise.all(
     linked.map(async (row) => reconcileUnitAfterRedaction(ctx, event.orgId, row.memory_id)),
   );
+};
+
+export const applyMessageEdit = async (
+  ctx: PluginRuntimeContext,
+  event: DomainEvent,
+): Promise<void> => {
+  await applyMessageRedaction(ctx, event);
+  await ingestMessageAppended(ctx, event);
+};
+
+/** Drops what was derived from an older version of a message that changed while memory was off. */
+export const catchUpWithChanges = async (ctx: PluginRuntimeContext): Promise<void> => {
+  const { rows } = await ctx.service.db.query(
+    `SELECT m.id, m.org_id, m.stream_id, m.actor_id, m.created_at FROM messages m
+      WHERE m.changed_seq IS NOT NULL
+        AND EXISTS (
+          SELECT 1 FROM memory_source_messages s
+           WHERE s.message_id = m.id AND s.created_at <= COALESCE(m.redacted_at, m.edited_at))
+      ORDER BY m.id`,
+  );
+
+  for (const message of decodeSqlRows(ChangedMessageRowSchema, rows, "messages")) {
+    // oxlint-disable-next-line no-await-in-loop -- messages can share a unit and must be applied sequentially
+    await applyMessageEdit(ctx, {
+      type: "message.edited",
+      orgId: message.org_id,
+      streamId: message.stream_id,
+      streamSeq: null,
+      createdAt: message.created_at,
+      payload: { messageId: message.id, actorId: message.actor_id },
+    });
+  }
 };

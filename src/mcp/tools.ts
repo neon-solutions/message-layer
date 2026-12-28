@@ -180,7 +180,7 @@ export const PostMessageTool = Tool.make("post_message", {
 
 export const EditMessageTool = Tool.make("edit_message", {
   description:
-    "Replace the whole content of one of the caller's own messages with new text. Readers see the latest version, marked with editedAt. Redacted messages and messages with a command can't be edited.",
+    "Replace the whole content of one of the caller's own messages with new text, attachments and mentions included. Readers see the latest version, marked with editedAt. Redacted messages and messages with a command can't be edited.",
   parameters: Schema.Struct({
     messageId: Schema.NonEmptyString,
     text: Schema.NonEmptyString,

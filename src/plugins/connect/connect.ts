@@ -120,7 +120,7 @@ const openLinks = async (
 
 const assertMigrated = async (db: DbClient): Promise<void> => {
   const { rows } = await db.query(
-    "SELECT 1 WHERE to_regclass('connect_connections') IS NOT NULL",
+    "SELECT 1 WHERE to_regclass('connect_receiving') IS NOT NULL",
   );
 
   if (rows.length === 0) {

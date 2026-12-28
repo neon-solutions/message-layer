@@ -5,7 +5,7 @@ import type { JsonObject } from "../../core/schemas.js";
 import { NotFoundError, PermissionError } from "../../types.js";
 import type { MessageRecord } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { isWithdrawn, listChanges, pendingStreams } from "./changes.js";
+import { isWithdrawn, listChanges, pendingStreams, recordWithheld } from "./changes.js";
 import type { Change, PendingStream } from "./changes.js";
 import { ActorRowSchema, ReceiptSchema } from "./schemas.js";
 import type { Delivery, WireMessage, WirePart } from "./schemas.js";
@@ -291,7 +291,7 @@ const attemptDelivery = async (
 
   await assertMaySend(deps, link, options.lease);
 
-  return (await isWithdrawn(deps, message.stream.streamId, message.change))
+  return (await isWithdrawn(deps, link, message.stream.streamId, message.change))
     ? null
     : postDelivery(link, delivery, options);
 };
@@ -362,6 +362,10 @@ const deliverChange = async (
   const { streamId } = outgoing.stream;
   const { id, kind, seq } = outgoing.change;
   const result = await sendChange(deps, link, outgoing, options);
+
+  if (result === null && kind === "post") {
+    await recordWithheld(deps, link, id);
+  }
 
   if (result === null || result.isAccepted) {
     await advanceCursor(deps.db, link.id, streamId, seq);

@@ -125,7 +125,6 @@ export const BackfillMessageRowSchema = Schema.Struct({
   actor_id: Schema.String,
   stream_seq: Schema.Finite,
   created_at: Schema.String,
-  redacted: Schema.Finite,
 });
 
 export type SearchHit = {
