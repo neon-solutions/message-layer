@@ -368,6 +368,34 @@ describe("command invocation — short/long form resolution", () => {
     expect(invoked?.payload.ownerActorId).toBe(app1.actorId);
   });
 
+  test("long-form finds the command whichever of two actors with one display name owns it", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel("public");
+    const twins = [
+      await principalFor(harness.service, orgId, "bot", "app"),
+      await principalFor(harness.service, orgId, "bot", "app"),
+    ];
+    const names = ["first", "second"];
+    for (const [index, twin] of twins.entries()) {
+      const { requestId } = await harness.service.registerCommand(twin, { name: names[index]! });
+      await harness.service.resolvePermissionRequest(admin, requestId, true);
+    }
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const owners: unknown[] = [];
+    harness.bus.subscribe((e) => {
+      if (e.type === "command.invoked") owners.push(e.payload.ownerActorId);
+    });
+
+    await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: names.map((name) => ({ type: "command" as const, payload: { command: `bot:${name}` } })),
+      idempotencyKey: "shared-display-name",
+    });
+
+    expect(owners).toEqual(twins.map((twin) => twin.actorId));
+  });
+
   test("every command of one message is resolved on its own", async () => {
     const { orgId, admin, channelId } = await bootstrapChannel("public");
     const bot1 = await principalFor(harness.service, orgId, "bot1", "app");

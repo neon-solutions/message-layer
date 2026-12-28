@@ -93,11 +93,10 @@ type ActiveCommandRow = typeof ActiveCommandRowSchema.Type;
 
 /** The rows a command's name can mean, the ones of the channel before the ones of the org. */
 const commandCandidates = (
-  rows: readonly ActiveCommandRow[],
+  named: readonly ActiveCommandRow[],
   channelId: string,
-  { ownerName, commandName }: RequestedCommand,
+  ownerName: string | null,
 ): readonly ActiveCommandRow[] => {
-  const named = rows.filter((row) => row.name === commandName);
   const ofChannel = named.filter((row) => row.channel_id === channelId);
 
   if (ownerName !== null) {
@@ -108,12 +107,12 @@ const commandCandidates = (
 };
 
 const resolveCommand = (
-  rows: readonly ActiveCommandRow[],
+  named: readonly ActiveCommandRow[],
   channelId: string,
   requested: RequestedCommand,
 ) => {
-  const candidates = commandCandidates(rows, channelId, requested);
-  const { commandName } = requested;
+  const { commandName, ownerName } = requested;
+  const candidates = commandCandidates(named, channelId, ownerName);
 
   if (candidates.length > 1) {
     const names = candidates.map((row) => `${row.display_name}:${commandName}`).join(", ");
@@ -289,9 +288,12 @@ export const resolveCommands = (
       ActiveCommandRowSchema,
     );
 
+    const byName = Map.groupBy(rows, (row) => row.name);
+
     return yield* Effect.forEach(
       commands,
-      (requested) => resolveCommand(rows, channelId, requested),
+      (requested) =>
+        resolveCommand(byName.get(requested.commandName) ?? [], channelId, requested),
       { concurrency: 1 },
     );
   });
