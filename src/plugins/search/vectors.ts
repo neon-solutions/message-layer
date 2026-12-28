@@ -1,10 +1,11 @@
 import { Schema } from "effect";
 import type { SqlDatabase } from "../../db.js";
 import type { PluginLogger } from "../../plugins.js";
+import { abortable } from "../abortable.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
-import { currentDocuments } from "./documents.js";
 import { EmbeddingRejectedError } from "./embeddings.js";
 import type { Embedder, EmbeddingInput } from "./embeddings.js";
+import type { SearchTable } from "./search-index.js";
 
 const CONCURRENT_BATCHES = 4;
 const TIMEOUT_MS = 30_000;
@@ -22,9 +23,9 @@ type PendingRow = typeof PendingRowSchema.Type;
 /** None if the provider refuses the text. */
 type Vector = readonly number[] | null;
 
-/** Documents whose current text has no vector yet. Names and thread titles are found by keyword. */
-const PENDING =
-  "entity_type IN ('message','memory') AND embedded_hash IS DISTINCT FROM body_hash";
+/** Rows whose current text has no vector yet. */
+const pending = (table: SearchTable): string =>
+  `${table.embedded} AND embedded_hash IS DISTINCT FROM body_hash`;
 
 /** What the stored vectors are from, as in `search_index_state`. */
 export const vectorsFrom = (embedder: Embedder): string => `${embedder.id} (${embedder.dimensions})`;
@@ -33,11 +34,12 @@ export const vectorsFrom = (embedder: Embedder): string => `${embedder.id} (${em
  * Whether the parameter, a `vectorsFrom`, is still what the stored vectors are from. While servers
  * are replaced, one with the embedder from before may run next to one with a new embedder.
  */
-export const SAME_VECTORS =
-  "EXISTS (SELECT 1 FROM search_index_state WHERE key = 'embedder' AND value = ?)";
+export const sameVectors = (table: SearchTable): string =>
+  `EXISTS (SELECT 1 FROM search_index_state WHERE key = 'embedder of ${table.name}' AND value = ?)`;
 
 export const setUpVectors = async (
   db: SqlDatabase,
+  table: SearchTable,
   extension: string,
   embedder: Embedder,
 ): Promise<void> => {
@@ -52,30 +54,33 @@ export const setUpVectors = async (
 
   await db.tx(async (tx) => {
     // Another server may start with another model at the same time.
-    await tx.query("LOCK TABLE search_documents IN ACCESS EXCLUSIVE MODE");
+    await tx.query(`LOCK TABLE ${table.name} IN ACCESS EXCLUSIVE MODE`);
 
-    const { rows } = await tx.query("SELECT value FROM search_index_state WHERE key = 'embedder'");
+    const { rows } = await tx.query("SELECT value FROM search_index_state WHERE key = ?", [
+      `embedder of ${table.name}`,
+    ]);
+
     const previous = decodeFirstSqlRow(StateRowSchema, rows, "search_index_state");
 
     // The vectors of another model can't be compared with this one's.
     if (previous?.value !== vectorsFrom(embedder)) {
       await tx.query(
-        `ALTER TABLE search_documents DROP COLUMN IF EXISTS embedding,
+        `ALTER TABLE ${table.name} DROP COLUMN IF EXISTS embedding,
                                       DROP COLUMN IF EXISTS embedded_hash`,
       );
     }
 
     await tx.query(
-      `ALTER TABLE search_documents ADD COLUMN IF NOT EXISTS embedding vector(${embedder.dimensions}),
+      `ALTER TABLE ${table.name} ADD COLUMN IF NOT EXISTS embedding vector(${embedder.dimensions}),
                                     ADD COLUMN IF NOT EXISTS embedded_hash TEXT`,
     );
     await tx.query(
-      `INSERT INTO search_index_state(key, value) VALUES ('embedder', ?)
+      `INSERT INTO search_index_state(key, value) VALUES (?, ?)
        ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
-      [vectorsFrom(embedder)],
+      [`embedder of ${table.name}`, vectorsFrom(embedder)],
     );
     await tx.query(
-      `CREATE INDEX IF NOT EXISTS idx_search_documents_pending ON search_documents(id) WHERE ${PENDING}`,
+      `CREATE INDEX IF NOT EXISTS idx_${table.name}_pending ON ${table.name}(id) WHERE ${pending(table)}`,
     );
   });
 };
@@ -86,19 +91,7 @@ export const embedTexts = async (
   input: EmbeddingInput,
   signal: AbortSignal,
 ): Promise<readonly (readonly number[])[]> => {
-  signal.throwIfAborted();
-
-  // An embedder may throw at once, and may not heed the signal.
-  const embed = async () => embedder.embed(texts, input, signal);
-  const aborted = Promise.withResolvers<never>();
-
-  const abort = (): void => {
-    aborted.reject(signal.reason);
-  };
-
-  signal.addEventListener("abort", abort, { once: true });
-
-  const vectors = await Promise.race([embed(), aborted.promise]);
+  const vectors = await abortable(signal, async () => embedder.embed(texts, input, signal));
   const wrong = vectors.find((vector) => vector.length !== embedder.dimensions);
 
   if (vectors.length !== texts.length) {
@@ -116,9 +109,15 @@ export const embedTexts = async (
   return vectors;
 };
 
+type Embedding = {
+  readonly db: SqlDatabase;
+  readonly embedder: Embedder;
+  readonly logger: PluginLogger;
+  readonly table: SearchTable;
+};
+
 const storeVectors = async (
-  db: SqlDatabase,
-  embedder: Embedder,
+  { db, embedder, table }: Omit<Embedding, "logger">,
   documents: readonly PendingRow[],
   vectors: readonly Vector[],
 ): Promise<void> => {
@@ -129,19 +128,17 @@ const storeVectors = async (
   }));
 
   await db.query(
-    `UPDATE search_documents d
+    `UPDATE ${table.name} d
         SET embedding = CAST(NULLIF(v.embedding, 'null') AS vector), embedded_hash = v.body_hash
        FROM jsonb_to_recordset(CAST(? AS JSONB)) AS v(id TEXT, body_hash TEXT, embedding TEXT)
-      WHERE d.id = v.id AND d.body_hash = v.body_hash AND ${SAME_VECTORS}`,
+      WHERE d.id = v.id AND d.body_hash = v.body_hash AND ${sameVectors(table)}`,
     [JSON.stringify(rows), vectorsFrom(embedder)],
   );
 };
 
 /** Gives every document without a vector one, unless it is out of date. Rejects once `signal` aborts. */
 export const embedPending = async (
-  db: SqlDatabase,
-  embedder: Embedder,
-  logger: PluginLogger,
+  { db, embedder, logger, table }: Embedding,
   signal: AbortSignal,
 ): Promise<void> => {
   const embed = async (documents: readonly PendingRow[]): Promise<readonly Vector[]> => {
@@ -173,26 +170,24 @@ export const embedPending = async (
     }
   };
 
-  const current = await currentDocuments(db);
-
   const embedNext = async (): Promise<void> => {
     const { rows } = await db.query(
-      `SELECT d.id, d.body, d.body_hash FROM search_documents d
-        WHERE ${PENDING} AND ${current} AND ${SAME_VECTORS} ORDER BY d.id LIMIT ?`,
+      `SELECT d.id, d.${table.body} AS body, d.body_hash FROM ${table.name} d
+        WHERE ${pending(table)} AND ${table.current} AND ${sameVectors(table)} ORDER BY d.id LIMIT ?`,
       [vectorsFrom(embedder), embedder.batchSize * CONCURRENT_BATCHES],
     );
 
     signal.throwIfAborted();
 
-    const pending = decodeSqlRows(PendingRowSchema, rows, "search_documents");
+    const documents = decodeSqlRows(PendingRowSchema, rows, table.name);
 
     const batches = Array.from(
-      { length: Math.ceil(pending.length / embedder.batchSize) },
-      (_, n) => pending.slice(n * embedder.batchSize, (n + 1) * embedder.batchSize),
+      { length: Math.ceil(documents.length / embedder.batchSize) },
+      (_, n) => documents.slice(n * embedder.batchSize, (n + 1) * embedder.batchSize),
     );
 
     const stored = await Promise.allSettled(
-      batches.map(async (batch) => storeVectors(db, embedder, batch, await embed(batch))),
+      batches.map(async (batch) => storeVectors({ db, embedder, table }, batch, await embed(batch))),
     );
 
     const failure = stored.find((result) => result.status === "rejected");
@@ -203,7 +198,7 @@ export const embedPending = async (
       throw failure.reason;
     }
 
-    if (pending.length > 0) {
+    if (documents.length > 0) {
       await embedNext();
     }
   };

@@ -3,10 +3,10 @@ import { formatSchemaError } from "../../core/schemas.js";
 import type { HttpRouteContext } from "../../http/app.js";
 import { parsePrincipalHeader } from "../../http/helpers.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
-import { NotFoundError, PermissionError } from "../../types.js";
 import type { Principal } from "../../types.js";
+import { createStreamReader } from "../readable-streams.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { ANY_WORD, currentDocuments, readableBy } from "./documents.js";
+import { readableBy } from "./documents.js";
 import {
   SearchDocumentRowSchema,
   SearchQuerySchema,
@@ -18,6 +18,7 @@ import {
 } from "./schemas.js";
 import type { SearchDocumentRow, SearchHit, SearchSuggestion } from "./schemas.js";
 import type { RankedDocument, SearchIndex } from "./search-index.js";
+import { ANY_WORD, highlights } from "./text.js";
 
 const assertActorInOrg = async (
   ctx: PluginRuntimeContext,
@@ -31,25 +32,6 @@ const assertActorInOrg = async (
   return row.rows.length > 0;
 };
 
-const canReadStream = async (
-  ctx: PluginRuntimeContext,
-  principal: Principal,
-  streamId: string,
-  streamType: "channel" | "thread",
-): Promise<boolean> => {
-  try {
-    await ctx.service.assertCanReadStream(principal, streamId, streamType);
-
-    return true;
-  } catch (error) {
-    if (error instanceof PermissionError || error instanceof NotFoundError) {
-      return false;
-    }
-
-    throw error;
-  }
-};
-
 /** Postgres takes no text with a NUL. */
 const queryText = (c: HttpRouteContext): string =>
   (c.req.query("q") ?? "").replaceAll("\0", " ");
@@ -59,18 +41,10 @@ const parseActorTypeParam = (
 ): "human" | "agent" | "app" | undefined =>
   raw === "human" || raw === "agent" || raw === "app" ? raw : undefined;
 
-/** The text around the words of the query, up to three pieces. Empty if it has none of them. */
-const HIGHLIGHTS = `CASE WHEN d.search_text @@ q.terms THEN
-  to_json(string_to_array(
-    ts_headline('english', left(d.body, 200000), q.terms,
-      'StartSel="", StopSel="", MaxFragments=3, MaxWords=16, MinWords=6, FragmentDelimiter=' || chr(30)),
-    chr(30)))
-  ELSE '[]' END`;
-
 type Ranked = {
   readonly query: string;
   readonly ranked: readonly RankedDocument[];
-  /** The condition of `currentDocuments`. */
+  /** The condition of the table. */
   readonly current: string;
 };
 
@@ -84,7 +58,7 @@ const loadHits = async (
     `SELECT d.id, d.entity_type, d.entity_id, d.source_stream_id, d.source_stream_type,
             d.source_visibility, d.promoted, d.title, d.actor_type, d.metadata_json, d.updated_at,
             CASE WHEN length(d.body) > 160 THEN left(d.body, 157) || '…' ELSE d.body END AS snippet,
-            CAST(${HIGHLIGHTS} AS TEXT) AS highlights
+            ${highlights("body")} AS highlights
        FROM search_documents d, (SELECT ${ANY_WORD} AS terms) q
       WHERE d.org_id = ? AND d.id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))
         AND ${current}`,
@@ -95,22 +69,12 @@ const loadHits = async (
     decodeSqlRows(SearchDocumentRowSchema, rows, "search_documents").map((row) => [row.id, row]),
   );
 
-  const streams = new Map<string, Promise<boolean>>();
+  const readable = createStreamReader(ctx, principal);
 
-  /** Asks once per stream. */
-  const canRead = async (row: SearchDocumentRow): Promise<boolean> => {
-    if (row.source_stream_id === null || row.source_stream_type === null || row.promoted === 1) {
-      return true;
-    }
-
-    const answer =
-      streams.get(row.source_stream_id) ??
-      canReadStream(ctx, principal, row.source_stream_id, row.source_stream_type);
-
-    streams.set(row.source_stream_id, answer);
-
-    return answer;
-  };
+  const canRead = async (row: SearchDocumentRow): Promise<boolean> =>
+    row.source_stream_id === null || row.source_stream_type === null || row.promoted === 1
+      ? true
+      : readable(row.source_stream_id, row.source_stream_type);
 
   const hits = await Promise.all(
     ranked.map(async ({ documentId, score }) => {
@@ -221,12 +185,11 @@ const handleSuggestRoute = async (
   return c.json({ query: q, suggestions });
 };
 
-export const registerSearchRoutes = async (
+export const registerSearchRoutes = (
   ctx: PluginRuntimeContext,
   index: SearchIndex,
-): Promise<void> => {
-  const current = await currentDocuments(ctx.db);
-
+  current: string,
+): void => {
   ctx.app.get("/v1/search", async (c) => handleSearchRoute(c, ctx, index, current));
   ctx.app.get("/v1/search/suggest", async (c) => handleSuggestRoute(c, ctx, current));
 };

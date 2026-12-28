@@ -22,6 +22,7 @@ import { durableStreamsPlugin } from "../../src/plugins/durable-streams.js";
 import { eventLoggerPlugin } from "../../src/plugins/event-logger.js";
 import { healthMetaPlugin } from "../../src/plugins/health-meta.js";
 import { memoryPlugin } from "../../src/plugins/memory.js";
+import { mastraMemory } from "../../src/plugins/memory/mastra.js";
 import { requestLoggingPlugin } from "../../src/plugins/request-logging.js";
 import { searchPlugin } from "../../src/plugins/search.js";
 import { telegramBridgePlugin } from "../../src/plugins/telegram-bridge.js";
@@ -46,6 +47,7 @@ describe("plugin factory names", () => {
     expect(eventLoggerPlugin().name).toBe("event-logger");
     expect(healthMetaPlugin().name).toBe("health-meta");
     expect(memoryPlugin().name).toBe("memory");
+    expect(memoryPlugin({ engine: mastraMemory({ model: "openai/gpt-5-mini" }) }).name).toBe("memory");
     expect(requestLoggingPlugin().name).toBe("request-logging");
     expect(searchPlugin().name).toBe("search");
     expect(

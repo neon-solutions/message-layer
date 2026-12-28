@@ -38,7 +38,7 @@ All five methods require the `memory` plugin on the server.
 | --- | --- | --- |
 | `listMemory` | `(streamId: string) => Promise<MemoryUnit[]>` | List derived memory units bound to a readable stream |
 | `listPromotedMemory` | `() => Promise<MemoryUnit[]>` | List org-wide promoted memory units |
-| `searchMemory` | `(query: string, options?: { streamId?: string; limit?: number }) => Promise<{ query: string; hits: MemoryHit[] }>` | Lexical search across readable and promoted memory |
+| `searchMemory` | `(query: string, options?: { streamId?: string; limit?: number }) => Promise<{ query: string; hits: MemoryHit[]; degraded: boolean }>` | Search readable and promoted memory |
 | `getMemory` | `(memoryId: string) => Promise<MemoryUnit>` | Fetch one memory unit with provenance and keywords |
 | `promoteMemory` | `(memoryId: string, summary?: string) => Promise<MemoryUnit>` | Promote a memory unit org-wide (requires `memory:promote`) |
 

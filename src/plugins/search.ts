@@ -1,12 +1,18 @@
 import type { ServerPlugin } from "../plugins.js";
 import { registerMemoryIndexProvider } from "./memory.js";
-import { createRetry } from "./retry.js";
-import type { Retry } from "./retry.js";
-import { SEARCH_SCHEMA, indexEverything, indexMemories } from "./search/documents.js";
+import {
+  searchDocuments,
+  SEARCH_SCHEMA,
+  deleteMemories,
+  indexEverything,
+  indexMemories,
+} from "./search/documents.js";
 import { indexEvent } from "./search/indexer.js";
 import { postgresSearch } from "./search/postgres.js";
 import { registerSearchRoutes } from "./search/routes.js";
 import type { SearchIndex, SearchIndexFactory } from "./search/search-index.js";
+import { createWriteQueue } from "./write-queue.js";
+import type { WriteQueue } from "./write-queue.js";
 
 export { EmbeddingRejectedError, openAiEmbedder } from "./search/embeddings.js";
 
@@ -24,6 +30,7 @@ export type {
   SearchIndex,
   SearchIndexFactory,
   SearchRequest,
+  SearchTable,
 } from "./search/search-index.js";
 
 export type SearchPluginOptions = {
@@ -34,76 +41,65 @@ export type SearchPluginOptions = {
 export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin => {
   const createIndex = options.index ?? postgresSearch();
   const stopListening: (() => void)[] = [];
-  const retries = new Set<Retry>();
-  let stopped = false;
-  let queue: Promise<void> = Promise.resolve();
+  let writes: WriteQueue | undefined = undefined;
   let index: SearchIndex | undefined = undefined;
+
+  const stop = async (): Promise<void> => {
+    for (const stopListener of stopListening.splice(0)) {
+      stopListener();
+    }
+
+    await writes?.stop();
+    await index?.dispose();
+  };
 
   return {
     name: "search",
     schemaSql: { name: "search", sql: SEARCH_SCHEMA },
 
     async setup(ctx) {
-      await indexEverything(ctx.db);
+      const queue = createWriteQueue("search", ctx.logger);
+      const scan = indexEverything(ctx.db);
 
-      const ready = await createIndex({ db: ctx.db, logger: ctx.logger });
+      writes = queue;
 
-      index = ready;
-      await registerSearchRoutes(ctx, ready);
-      ready.documentsChanged();
+      // Memory may already make memories, which the scan can miss.
+      void queue.enqueue(async () => {
+        await Promise.allSettled([scan]);
+      });
 
-      /**
-       * A write takes its source as it is by then, so one that failed can run again later without
-       * undoing what came after it.
-       */
-      const run = async (write: () => Promise<void>, retry: Retry): Promise<void> => {
-        try {
+      const enqueue = async (write: () => Promise<void>): Promise<void> =>
+        queue.enqueue(async () => {
           await write();
-          retries.delete(retry);
-          ready.documentsChanged();
-        } catch (error) {
-          if (stopped) {
-            return;
-          }
-
-          retries.add(retry);
-
-          const seconds = retry.later(() => void enqueue(write, retry));
-
-          ctx.logger(`[search] update failed, trying again in ${seconds} s: ${String(error)}`);
-        }
-      };
-
-      /** One at a time, in the order of the events. */
-      const enqueue = async (write: () => Promise<void>, retry = createRetry()): Promise<void> => {
-        queue = queue.then(async () => run(write, retry));
-        await queue;
-      };
+          index?.documentsChanged();
+        });
 
       stopListening.push(
         ctx.bus.subscribe(async (event) => enqueue(async () => indexEvent(ctx.db, event))),
-        registerMemoryIndexProvider(async (event) => {
-          await enqueue(async () =>
-            indexMemories(ctx.db, { id: event.kind === "delete" ? event.memoryId : event.unit.id }),
-          );
-        }),
+        registerMemoryIndexProvider(async (event) =>
+          enqueue(async () =>
+            event.kind === "delete"
+              ? deleteMemories(ctx.db, event.memoryIds)
+              : indexMemories(ctx.db, { id: event.unit.id }),
+          ),
+        ),
       );
+
+      try {
+        await scan;
+
+        const table = await searchDocuments(ctx.db);
+
+        index = await createIndex({ db: ctx.db, logger: ctx.logger, table });
+        registerSearchRoutes(ctx, index, table.current);
+        index.documentsChanged();
+      } catch (error) {
+        await stop();
+
+        throw error;
+      }
     },
 
-    async dispose() {
-      stopped = true;
-
-      for (const stop of stopListening) {
-        stop();
-      }
-
-      for (const retry of retries) {
-        retry.stop();
-      }
-
-      await queue;
-
-      await index?.dispose();
-    },
+    dispose: stop,
   };
 };

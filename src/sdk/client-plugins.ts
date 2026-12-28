@@ -28,6 +28,7 @@ const MemoryUnitResponseSchema = Schema.Struct({
 const MemorySearchResponseSchema = Schema.Struct({
   query: Schema.String,
   hits: Schema.Array(MemoryHitSchema),
+  degraded: Schema.Boolean,
 });
 
 const SearchResponseSchema = Schema.Struct({
@@ -74,7 +75,7 @@ export const searchMemoryUnits = async (
   transport: SdkTransport,
   query: string,
   options?: { readonly streamId?: string; readonly limit?: number },
-): Promise<{ query: string; hits: MemoryHit[] }> => {
+): Promise<{ query: string; hits: MemoryHit[]; degraded: boolean }> => {
   const params = new URLSearchParams({ q: query });
 
   if (options?.streamId !== undefined && options.streamId.length > 0) {
@@ -90,7 +91,7 @@ export const searchMemoryUnits = async (
     MemorySearchResponseSchema,
   );
 
-  return { query: result.query, hits: [...result.hits] };
+  return { query: result.query, hits: [...result.hits], degraded: result.degraded };
 };
 
 export const getMemoryUnit = async (

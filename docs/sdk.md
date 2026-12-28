@@ -600,10 +600,10 @@ List derived memory units bound to a stream the principal can read.
 
 List org-wide promoted memory units.
 
-#### `searchMemory(query: string, options?: { streamId?: string; limit?: number }): Promise<{ query: string; hits: MemoryHit[] }>`
+#### `searchMemory(query: string, options?: { streamId?: string; limit?: number }): Promise<{ query: string; hits: MemoryHit[]; degraded: boolean }>`
 
-Lexical search across memory units the principal can see (their visible
-streams + org-wide promoted units).
+Search the memory units the principal can see (their visible streams +
+org-wide promoted units). `degraded` is the same as for `search`.
 
 #### `getMemory(memoryId: string): Promise<MemoryUnit>`
 

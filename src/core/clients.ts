@@ -20,6 +20,11 @@ export type RecordMemoryPromotionInput = {
   readonly memoryId: string;
   readonly sourceStreamId: string;
   readonly sourceStreamType: StreamType;
+  /**
+   * The messages that the memory was made from when it was approved, with their `changedSeq`. The
+   * promotion doesn't hold for others that it gets before the promotion is applied. Default: it does.
+   */
+  readonly sources?: readonly { readonly messageId: string; readonly changedSeq: number | null }[];
   readonly summary?: string;
 };
 
@@ -115,6 +120,7 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
             promotedByActorId: principal.actorId,
             summary: input.summary ?? null,
             promotedAt,
+            sources: input.sources === undefined ? null : [...input.sources],
           },
         });
 

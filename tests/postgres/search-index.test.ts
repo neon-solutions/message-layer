@@ -4,21 +4,15 @@ import { createPostgresDatabase } from "../../src/db.js";
 import type { SqlDatabase } from "../../src/db.js";
 import { openAiEmbedder, postgresSearch, searchPlugin } from "../../src/plugins/search.js";
 import type { SearchIndexFactory } from "../../src/plugins/search.js";
-import { indexMessages } from "../../src/plugins/search/documents.js";
+import { indexMessages, searchDocuments } from "../../src/plugins/search/documents.js";
 import { setUpVectors } from "../../src/plugins/search/vectors.js";
 import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
 import { startServer } from "../../src/server-runtime.js";
 import type { Principal } from "../../src/types.js";
+import { lockWaiters } from "../helpers/lock-waiters.js";
 import { rebuiltDialect } from "../helpers/rebuilt-dialect.js";
 
 const url = process.env.POSTGRES_TEST_URL;
-
-const lockWaiters = async (db: SqlDatabase): Promise<number> => {
-  const { rows } = await db.query(
-    "SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()",
-  );
-  return rows.length;
-};
 
 const withServer = async (
   createIndex: SearchIndexFactory,
@@ -141,14 +135,15 @@ test("two servers that start at once with other models agree on the vectors", as
   await withServer(postgresSearch(), async ({ db }) => {
     const model = (dimensions: number) =>
       openAiEmbedder({ baseUrl: "http://127.0.0.1:1", apiKey: "unused", model: "test-model", dimensions });
-    await setUpVectors(db, "vector", model(4));
+    const table = await searchDocuments(db);
+    await setUpVectors(db, table, "vector", model(4));
 
     let starting: Promise<unknown> | undefined;
     await db.tx(async (tx) => {
       await tx.query("LOCK TABLE search_documents IN ROW EXCLUSIVE MODE");
-      const first = setUpVectors(db, "vector", model(2));
+      const first = setUpVectors(db, table, "vector", model(2));
       await expect.poll(async () => lockWaiters(db), { timeout: 5000 }).toBe(1);
-      const second = setUpVectors(db, "vector", model(4));
+      const second = setUpVectors(db, table, "vector", model(4));
       await expect.poll(async () => lockWaiters(db), { timeout: 5000 }).toBe(2);
       starting = Promise.all([first, second]);
     });
@@ -157,7 +152,7 @@ test("two servers that start at once with other models agree on the vectors", as
     const { rows } = await db.query(
       `SELECT format_type(a.atttypid, a.atttypmod) AS type, s.value AS state
          FROM pg_attribute a, search_index_state s
-        WHERE a.attrelid = to_regclass('search_documents') AND a.attname = 'embedding' AND s.key = 'embedder'`,
+        WHERE a.attrelid = to_regclass('search_documents') AND a.attname = 'embedding' AND s.key = 'embedder of search_documents'`,
     );
     expect(rows).toEqual([{ type: "vector(4)", state: "test-model/4/6000 (4)" }]);
   });
@@ -166,10 +161,11 @@ test("two servers that start at once with other models agree on the vectors", as
 test("two servers that start at once create the indexes once", async () => {
   await withServer(postgresSearch(), async ({ db, logs }) => {
     const index = "idx_search_documents_text";
+    const table = await searchDocuments(db);
     for (const _ of Array.from({ length: 5 })) {
       await db.query(`DROP INDEX ${index}`);
       const [one, two] = await Promise.all(
-        [1, 2].map(async () => postgresSearch()({ db, logger: (line) => logs.push(line) })),
+        [1, 2].map(async () => postgresSearch()({ db, logger: (line) => logs.push(line), table })),
       );
       await Promise.all([one?.dispose(), two?.dispose()]);
       const { rows } = await db.query("SELECT 1 WHERE to_regclass(?) IS NOT NULL", [index]);

@@ -549,10 +549,12 @@ endpoint.
 ## Memory (provided by the `memory` plugin)
 
 The `memory` plugin ships in `src/plugins/memory.ts` and enables five
-routes when added to `config.plugins`. **Memory units** are deduplicated,
-keyword-tagged projections of text parts from `message.appended` events
-— not verbatim copies. Identical text in the same stream collapses to a
-single unit with multiple provenance edges.
+routes when added to `config.plugins`. **Memory units** are short texts
+that an engine made from messages, each with the ids of those messages.
+Identical text in the same stream is a single unit with the messages of
+both, unless the unit is promoted already. A unit is left out of every response once one of its messages was
+edited, redacted or deleted, and comes back if the engine made the same text
+from other messages alone.
 
 The source `streamId`, `streamType`, and `visibility` are snapshotted at
 insertion time. Reads delegate to the core `assertCanReadStream`; promotion
@@ -574,8 +576,9 @@ stream (privacy delegated to the core service).
 
 ### `GET /v1/memory/search?q=...`
 
-Lexical search across every memory unit the principal can read (their
-visible streams + org-wide promoted units). Returns ranked hits with
+Search every memory unit the principal can read (their visible streams +
+org-wide promoted units) by keyword, and by meaning if the plugin's index
+has an embedder. Returns ranked hits with
 short snippet highlights.
 
 **Query**
@@ -585,7 +588,9 @@ short snippet highlights.
 | streamId  | string  | —       | When provided, restricts search to that stream (still privacy-checked). |
 | limit     | number  | `20`    | Max hits, capped at 100. |
 
-**Response** `200` — `{ "query": "...", "hits": MemoryHit[] }`
+**Response** `200` — `{ "query": "...", "hits": MemoryHit[], "degraded": false }`
+
+`degraded` is the same as for `GET /v1/search`.
 
 ### `GET /v1/memory/:memoryId`
 
@@ -597,7 +602,9 @@ source stream; promoted units are readable by any org member.
 Promote a unit org-wide. Requires `memory:promote` (scope or grant on
 the org). Calls `MessageLayer.recordMemoryPromotion`, which emits
 `memory.promoted` on the shared bus and into the audit log; the plugin
-listens and flips its local `promoted` bit in response.
+listens and flips its local `promoted` bit in response. The event names the
+unit's messages at that moment; one that joins before the bit is flipped gets
+a unit of its own.
 
 **Request**
 | Field    | Type   | Required | Description |
@@ -623,8 +630,10 @@ listens and flips its local `promoted` bit in response.
 
 `MemoryHit` shape:
 ```json
-{ "unit": MemoryUnit, "score": 8.2, "highlights": ["…snippet…"] }
+{ "unit": MemoryUnit, "score": 0.0164, "highlights": ["…snippet…"] }
 ```
+
+`score` orders the hits of one response only.
 
 ## Search (provided by the `search` plugin)
 

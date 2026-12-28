@@ -335,10 +335,10 @@ describe("memory plugin", () => {
         idempotencyKey: text,
       });
     }
-    // Units are written in the order of the messages.
     const { body } = await eventually(
       () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
       (r) => r.body.units.some((unit) => unit.canonicalText === "the rollout starts on monday"),
+      { timeoutMs: 5000 },
     );
     expect(body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on monday"]);
   });
@@ -346,8 +346,8 @@ describe("memory plugin", () => {
   test("a message that can't be indexed doesn't stop the ones after it", async () => {
     const { admin } = await adminFor(h.service, "Unindexable");
     const channelId = await h.service.createChannel(admin, "u", "public");
-    // Postgres text columns reject NUL; the message itself stores it escaped in JSON.
-    for (const [index, text] of ["a rollout\u0000note nobody can index", "the rollout starts on monday"].entries()) {
+    await h.db.query("ALTER TABLE memory_units ADD CONSTRAINT no_lynx CHECK (canonical_text <> 'lynx')");
+    for (const [index, text] of ["lynx", "the rollout starts on monday"].entries()) {
       await h.service.appendMessage(admin, {
         streamId: channelId,
         streamType: "channel",
@@ -359,6 +359,7 @@ describe("memory plugin", () => {
     const found = await eventually(
       () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
       (r) => r.body.units.length > 0,
+      { timeoutMs: 5000 },
     );
     expect(found.body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on monday"]);
   });

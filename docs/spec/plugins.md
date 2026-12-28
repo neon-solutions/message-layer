@@ -291,14 +291,28 @@ Requires `CONNECT_PRIVATE_KEY` or `privateKey`. See [connect.md](./connect.md) f
 
 ### `memory`
 
-Derives reusable **memory units** from text parts of `message.appended`
-events. Memory is not a verbatim copy of messages: each unit is normalized,
-chunked, deduplicated by content hash, and tagged with extracted keywords
-so the same insight posted twice collapses into one unit (with multiple
-provenance edges in `memory_source_messages`). The plugin handles
-`message.redacted` by removing tombstoned source links and deleting the
-unit when no live messages remain, and `message.edited` by doing the same
-and then deriving units from the new version.
+Turns the text of messages into **memory units** through a `MemoryEngine`:
+
+| Engine | Units |
+|---|---|
+| `sentenceMemory()` (default) | A short message, or each sentence of a longer one. No model. |
+| `mastraMemory({ model })` from `message-layer/plugins/memory/mastra` | Dated observations that a model writes about up to 50 messages of a stream. |
+
+`memoryPlugin({ engine, index })` takes any `MemoryEngine`, and any `SearchIndexFactory` of the
+`search` plugin for `/v1/memory/search`. The same text twice in a stream is one unit, with the
+messages of both in `memory_source_messages`. A promoted unit takes no more messages, since the
+whole org reads it: the same text later is a unit of its own. The event names the messages that the
+unit had when it was approved (`sources`), and the promotion holds for those.
+
+Messages wait in `memory_messages` until the engine's batch is full or old enough. A server claims
+a batch before it reads it, so several servers read each message once. Units are stored only if no
+message of the batch has changed meanwhile. A unit whose source was edited, redacted or deleted is
+left out of every response, then deleted, and the other messages of its batch wait to be read
+again. If the engine made the same text from other messages alone, the unit stays with those. At
+start the plugin makes up for what happened while it was off. The engine that started last is the
+one that reads: servers with another `engine.id` stop. A message that comes to one of those waits
+until the stream gets another message on a server that reads, or one starts. A new `engine.id` deletes
+the units that aren't promoted and reads all messages again.
 
 Source `streamId`, `streamType`, and `visibility` are snapshotted at
 insertion time, matching the AGENTS.md rule that derived data must never
@@ -312,7 +326,7 @@ event consumed by this plugin).
 |---|---|---|
 | `GET` | `/v1/memory?streamId=…` | List memory units bound to a stream. |
 | `GET` | `/v1/memory?promoted=true` | List org-wide promoted memory. |
-| `GET` | `/v1/memory/search?q=…` | Lexical search across visible memory. |
+| `GET` | `/v1/memory/search?q=…` | Search visible memory by keyword, and by meaning with an embedder. |
 | `GET` | `/v1/memory/:memoryId` | Fetch a single unit (with provenance). |
 | `POST` | `/v1/memory/:memoryId/promote` | Promote a unit org-wide (requires `memory:promote`). |
 
