@@ -248,6 +248,7 @@ const assertStreamReadableQuery = Effect.fn("privacy.assert_stream_readable")(fu
 export type PrivacyApi = {
   readonly assertOrgActor: (
     principal: Principal,
+    reader?: SqlReader,
   ) => Effect.Effect<Principal, PermissionDeniedError | ValidationFailedError | DatabaseError>;
   readonly loadChannel: (
     channelId: string,
@@ -304,7 +305,8 @@ export class PrivacyService extends Context.Service<PrivacyService, PrivacyApi>(
       streamType === undefined ? inferStreamTypeQuery(db, streamId) : decodeStreamType(streamType);
 
     return {
-      assertOrgActor: (principal: Principal) => assertOrgActorQuery(db, principal),
+      assertOrgActor: (principal: Principal, reader: SqlReader = db) =>
+        assertOrgActorQuery(reader, principal),
       loadChannel: (channelId: string, reader: SqlReader = db) =>
         loadChannelQuery(reader, channelId),
       loadThread: (threadId: string) => loadThreadQuery(db, threadId),

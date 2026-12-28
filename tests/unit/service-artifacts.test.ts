@@ -50,6 +50,34 @@ describe("service.registerArtifact", () => {
     expect(refusals.filter((error) => !(error instanceof NotFoundError))).toEqual([]);
   });
 
+  test("a registration that overlaps its org's deletion finds the org or is refused", async () => {
+    const { service, db } = harness;
+
+    const results = await atEveryDelay(db, async () => {
+      const { orgId, admin } = await bootstrapOrg(service);
+      const channelId = await service.createChannel(admin, "general", "public");
+
+      return {
+        write: async () =>
+          service.registerArtifact(admin, {
+            streamId: channelId,
+            streamType: "channel",
+            filename: "a.txt",
+            contentType: "text/plain",
+            content: Buffer.from("a"),
+          }),
+        other: async () => service.deleteOrg({ ...admin, scopes: ["org:admin"] }, orgId),
+      };
+    });
+
+    const refusals = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+
+    expect(refusals.length).toBeGreaterThan(0);
+    expect(refusals.filter((error) => !(error instanceof PermissionError))).toEqual([]);
+  });
+
   test("stores bytes, persists metadata, and emits artifact.registered", async () => {
     const { admin, channelId } = await bootstrapChannel();
     const content = Buffer.from("hello world", "utf8");

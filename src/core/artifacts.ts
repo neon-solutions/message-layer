@@ -45,6 +45,7 @@ const assertRegisterAllowed = (
 ) =>
   deps.db.snapshot((tx) =>
     Effect.gen(function* () {
+      yield* deps.privacy.assertOrgActor(principal, tx);
       yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
 
       const target = { principal, resourceType: streamType, resourceId: streamId };

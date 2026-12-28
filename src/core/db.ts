@@ -238,7 +238,7 @@ export type DatabaseApi = {
   readonly tx: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
   ) => Effect.Effect<A, E | DatabaseError>;
-  /** Runs `fn` on one state of the database. It can only read, and doesn't wait for writes. */
+  /** Runs `fn` on one state of the database. It can only read, and doesn't take an org. */
   readonly snapshot: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
   ) => Effect.Effect<A, E | DatabaseError>;
