@@ -10,6 +10,7 @@ import {
   forgetStreams,
   listWaitingStreams,
 } from "./memory/messages.js";
+import type { Forgotten } from "./memory/messages.js";
 import { applyPromotion } from "./memory/promotion.js";
 import { registerMemoryRoutes } from "./memory/routes.js";
 import { MEMORY_SCHEMA, MEMORY_UNITS, notifyProviders } from "./memory/schemas.js";
@@ -80,24 +81,26 @@ const start = async (
 
   const worker = createMemoryWorker({ db, engine, logger, onStored: tellChanged });
 
+  const forgot = async (streamId: string, forgotten: Forgotten): Promise<void> => {
+    await deleted(forgotten.deleted);
+    tellChanged(forgotten.kept);
+    worker.wake(streamId);
+  };
+
   const apply = async (event: DomainEvent): Promise<void> => {
     const { streamId, type } = event;
     const { messageId } = event.payload;
 
     if (type === "audit.logged") {
       await deleted(await forgetStreams(db, event.orgId, deletedStreams(event)));
-    } else if (type === "memory.promoted") {
-      tellChanged(await applyPromotion(db, event));
+    } else if (type === "memory.promoted" && streamId !== null) {
+      await forgot(streamId, await applyPromotion(db, event));
     } else if (streamId !== null && Predicate.isString(messageId)) {
       if (type === "message.appended") {
         await addMessage(db, messageId);
         worker.wake(streamId);
       } else if (type === "message.edited" || type === "message.redacted") {
-        const forgotten = await forgetMessage(db, event.orgId, streamId, messageId);
-
-        await deleted(forgotten.deleted);
-        tellChanged(forgotten.kept);
-        worker.wake(streamId);
+        await forgot(streamId, await forgetMessage(db, event.orgId, streamId, messageId));
       }
     }
   };

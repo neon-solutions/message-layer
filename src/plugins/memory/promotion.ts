@@ -1,9 +1,16 @@
-import { randomUUID } from "node:crypto";
 import { Schema } from "effect";
-import type { SqlDatabase } from "../../db.js";
+import type { DbClient, SqlDatabase } from "../../db.js";
 import type { DomainEvent } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { lockOrg, lockStreams } from "./messages.js";
+import { forgetMessages, lockOrg, lockStreams } from "./messages.js";
+import type { Forgotten } from "./messages.js";
+
+const MessageVersionSchema = Schema.Struct({
+  messageId: Schema.String,
+  changedSeq: Schema.NullOr(Schema.Finite),
+});
+
+type MessageVersion = typeof MessageVersionSchema.Type;
 
 const decodePromoted = Schema.decodeUnknownPromise(
   Schema.Struct({
@@ -12,22 +19,30 @@ const decodePromoted = Schema.decodeUnknownPromise(
     promotedByActorId: Schema.String,
     sourceStreamId: Schema.String,
     summary: Schema.NullOr(Schema.String),
-    sourceMessageIds: Schema.String.pipe(Schema.Array, Schema.NullOr),
+    sources: MessageVersionSchema.pipe(Schema.Array, Schema.NullOr),
   }),
 );
 
-const SourceRowSchema = Schema.Struct({ message_id: Schema.String, derivation: Schema.String });
+export const loadSources = async (
+  db: DbClient,
+  memoryId: string,
+): Promise<readonly MessageVersion[]> => {
+  const { rows } = await db.query(
+    `SELECT message_id AS "messageId", changed_seq AS "changedSeq"
+       FROM memory_source_messages WHERE memory_id = ?`,
+    [memoryId],
+  );
+
+  return decodeSqlRows(MessageVersionSchema, rows, "memory_source_messages");
+};
 
 /**
  * The first promotion of a memory counts, also when another one failed and is tried again. It holds
- * for the messages that the memory had when it was approved: what else said the same since then
- * becomes a memory of its own. Returns the ids of the memories that changed.
+ * for the messages that the memory had when it was approved. What else said the same since then is
+ * read again, and becomes a memory of its own.
  */
-export const applyPromotion = async (
-  db: SqlDatabase,
-  event: DomainEvent,
-): Promise<readonly string[]> => {
-  const { memoryId, promotedAt, promotedByActorId, sourceMessageIds, sourceStreamId, summary } =
+export const applyPromotion = async (db: SqlDatabase, event: DomainEvent): Promise<Forgotten> => {
+  const { memoryId, promotedAt, promotedByActorId, sources, sourceStreamId, summary } =
     await decodePromoted(event.payload);
 
   return db.tx(async (tx) => {
@@ -35,54 +50,30 @@ export const applyPromotion = async (
     await lockOrg(tx, event.orgId);
 
     const { rows } = await tx.query(
-      `SELECT s.message_id, COALESCE(s.derivation_id, s.message_id) AS derivation
-         FROM memory_source_messages s JOIN memory_units u ON u.id = s.memory_id
-        WHERE u.id = ? AND u.org_id = ? AND u.source_stream_id = ? AND u.promoted = 0`,
-      [memoryId, event.orgId, sourceStreamId],
-    );
-
-    const sources = decodeSqlRows(SourceRowSchema, rows, "memory_source_messages");
-
-    const later = new Set(
-      sources
-        .filter((row) => sourceMessageIds?.includes(row.message_id) === false)
-        .map((row) => row.derivation),
-    );
-
-    // Promoted already, or gone.
-    if (sources.every((row) => later.has(row.derivation))) {
-      return [];
-    }
-
-    await tx.query(
       `UPDATE memory_units
           SET promoted=1, promoted_at=?, promoted_by_actor_id=?, promotion_summary=?, updated_at=?
-        WHERE id=?`,
-      [promotedAt, promotedByActorId, summary, promotedAt, memoryId],
+        WHERE id=? AND org_id=? AND source_stream_id=? AND promoted=0 RETURNING id`,
+      [promotedAt, promotedByActorId, summary, promotedAt, memoryId, event.orgId, sourceStreamId],
     );
 
-    if (later.size === 0) {
-      return [memoryId];
+    if (rows.length === 0) {
+      return { deleted: [], kept: [] };
     }
 
-    const ownId = randomUUID().replaceAll("-", "");
+    const current = await loadSources(tx, memoryId);
 
-    await tx.query(
-      `INSERT INTO memory_units(
-         id, org_id, source_stream_id, source_stream_type, source_visibility, content_hash,
-         canonical_text, summary, keywords_json, created_by_actor_id, promoted, created_at, updated_at)
-       SELECT ?, org_id, source_stream_id, source_stream_type, source_visibility, content_hash,
-              canonical_text, summary, keywords_json, created_by_actor_id, 0, created_at, updated_at
-         FROM memory_units WHERE id = ?`,
-      [ownId, memoryId],
-    );
-    await tx.query(
-      `UPDATE memory_source_messages SET memory_id = ?
-        WHERE memory_id = ? AND COALESCE(derivation_id, message_id) IN (
-          SELECT jsonb_array_elements_text(CAST(? AS JSONB)))`,
-      [ownId, memoryId, JSON.stringify([...later])],
+    const later = current.filter(
+      ({ changedSeq, messageId }) =>
+        sources?.some((one) => one.messageId === messageId && one.changedSeq === changedSeq) ===
+        false,
     );
 
-    return [memoryId, ownId];
+    // Deletes the memory if no approved message is left.
+    const forgotten = await forgetMessages(
+      tx,
+      later.map(({ messageId }) => messageId),
+    );
+
+    return { deleted: forgotten.deleted, kept: [memoryId, ...forgotten.kept] };
   });
 };

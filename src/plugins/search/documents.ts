@@ -237,6 +237,10 @@ export const indexMemories = async (db: DbClient, scope: Scope): Promise<void> =
     return;
   }
 
+  if (scope === "all") {
+    await dropLaterSources(db);
+  }
+
   const { sql, params } = scoped("u.id", scope);
 
   await deleteStaleMemories(db, scope);
@@ -280,10 +284,7 @@ export const indexEverything = async (db: SqlDatabase): Promise<void> => {
   await indexMessages(db, "all");
   await indexThreadsOnMessages(db, "all");
 
-  if (await hasMemoryTables(db)) {
-    await dropLaterSources(db);
-    await indexMemories(db, "all");
-  }
+  await indexMemories(db, "all");
 };
 
 export type DocumentFilter = {

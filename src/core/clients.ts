@@ -21,10 +21,10 @@ export type RecordMemoryPromotionInput = {
   readonly sourceStreamId: string;
   readonly sourceStreamType: StreamType;
   /**
-   * The messages that the memory was made from when it was approved. The promotion doesn't hold for
-   * messages that it gets before the promotion is applied. Default: it does.
+   * The messages that the memory was made from when it was approved, with their `changedSeq`. The
+   * promotion doesn't hold for others that it gets before the promotion is applied. Default: it does.
    */
-  readonly sourceMessageIds?: readonly string[];
+  readonly sources?: readonly { readonly messageId: string; readonly changedSeq: number | null }[];
   readonly summary?: string;
 };
 
@@ -120,7 +120,7 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
             promotedByActorId: principal.actorId,
             summary: input.summary ?? null,
             promotedAt,
-            sourceMessageIds: input.sourceMessageIds === undefined ? null : [...input.sourceMessageIds],
+            sources: input.sources === undefined ? null : [...input.sources],
           },
         });
 

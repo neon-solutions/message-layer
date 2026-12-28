@@ -10,6 +10,7 @@ import type { Condition } from "../readable-streams.js";
 import type { RankedDocument, SearchIndex } from "../search/search-index.js";
 import { ANY_WORD, highlights } from "../search/text.js";
 import { decodeSqlRows } from "../sql-decode.js";
+import { loadSources } from "./promotion.js";
 import { MEMORY_UNITS, PromoteBodySchema, clampLimit } from "./schemas.js";
 import {
   assertActorInOrg,
@@ -254,7 +255,7 @@ const handlePromoteMemory = async (
       memoryId,
       sourceStreamId: unit.sourceStreamId,
       sourceStreamType: unit.sourceStreamType,
-      sourceMessageIds: unit.sourceMessageIds,
+      sources: await loadSources(ctx.db, memoryId),
       summary: decoded.success.summary,
     });
 

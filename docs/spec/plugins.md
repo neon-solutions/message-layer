@@ -302,7 +302,7 @@ Turns the text of messages into **memory units** through a `MemoryEngine`:
 `search` plugin for `/v1/memory/search`. The same text twice in a stream is one unit, with the
 messages of both in `memory_source_messages`. A promoted unit takes no more messages, since the
 whole org reads it: the same text later is a unit of its own. The event names the messages that the
-unit had when it was approved (`sourceMessageIds`), and the promotion holds for those.
+unit had when it was approved (`sources`), and the promotion holds for those.
 
 Messages wait in `memory_messages` until the engine's batch is full or old enough. A server claims
 a batch before it reads it, so several servers read each message once. Units are stored only if no

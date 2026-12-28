@@ -460,21 +460,53 @@ test("the first promotion of a memory counts", async () => {
   expect(await client.listPromotedMemory()).toMatchObject([{ promotionSummary: "first" }]);
 });
 
-test("a promotion that is applied late holds for the messages that were approved", async () => {
-  const { client, general, principal, say, server } = await start(await database(), {});
-  const [approved, later] = [await say("the lynx sleeps"), await say("the lynx sleeps")];
-  await expect.poll(async () => (await client.listMemory(general))[0]?.sourceMessageIds).toEqual([approved, later]);
-  const [unit] = await client.listMemory(general);
-  const promotion = { memoryId: unit?.id ?? "", sourceStreamId: general, sourceStreamType: "channel" as const };
+describe("a promotion that is applied late", () => {
+  const twice = async () => {
+    const setup = await start(await database(), {});
+    const { client, general, principal, say, server } = setup;
+    const bob = { ...principal, actorId: await server.service.createActor(principal.orgId, "human", "Bob") };
+    const approved = await say("the lynx sleeps");
+    const { messageId: later } = await server.service.appendMessage(bob, {
+      streamId: general,
+      streamType: "channel",
+      idempotencyKey: "bob",
+      parts: [{ type: "text", payload: { text: "the lynx sleeps" } }],
+    });
+    await expect.poll(async () => (await client.listMemory(general))[0]?.sourceMessageIds).toEqual([approved, later]);
+    const [unit] = await client.listMemory(general);
+    const promote = async (changedSeq: number | null) =>
+      server.service.recordMemoryPromotion(principal, {
+        memoryId: unit?.id ?? "",
+        sourceStreamId: general,
+        sourceStreamType: "channel",
+        sources: [{ messageId: approved, changedSeq }],
+      });
+    const units = async () =>
+      (await client.listMemory(general)).map((one) => [one.promoted, one.sourceMessageIds, one.createdByActorId]);
+    return { ...setup, approved, bob, later, promote, units };
+  };
 
-  // The approved message is gone.
-  await server.service.recordMemoryPromotion(principal, { ...promotion, sourceMessageIds: ["redacted"] });
-  await server.service.recordMemoryPromotion(principal, { ...promotion, sourceMessageIds: [approved] });
-  await expect
-    .poll(async () => (await client.listMemory(general)).map((one) => [one.promoted, one.sourceMessageIds]))
-    .toEqual(expect.arrayContaining([[true, [approved]], [false, [later]]]));
-  expect(await client.listMemory(general)).toHaveLength(2);
-  await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(2);
+  test("holds for the messages that were approved, and another one is remembered on its own", async () => {
+    const { approved, bob, client, later, principal, promote, units } = await twice();
+    await promote(null);
+    await expect.poll(async () => (await units()).length).toBe(2);
+    // It has the author of its own message.
+    expect(await units()).toEqual(
+      expect.arrayContaining([[true, [approved], principal.actorId], [false, [later], bob.actorId]]),
+    );
+    await expect.poll(async () => (await client.search("lynx", { entityTypes: ["memory"] })).hits).toHaveLength(2);
+  });
+
+  test("doesn't hold for another version of an approved message", async () => {
+    const { approved, client, general, later, promote } = await twice();
+    const [before] = await client.listMemory(general);
+    await promote(7);
+    // Made again from the messages.
+    await expect
+      .poll(async () => (await client.listMemory(general)).filter((one) => one.id !== before?.id))
+      .toMatchObject([{ promoted: false, sourceMessageIds: [approved, later] }]);
+    expect(await client.listPromotedMemory()).toEqual([]);
+  });
 });
 
 describe("while memory was off", () => {
