@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { NotFoundError, PermissionError } from "../../src/types.js";
+import { NotFoundError, PermissionError, ValidationError } from "../../src/types.js";
 import type { MessagePart } from "../../src/types.js";
 import { bootstrapOrg, createServiceHarness, principalFor } from "../helpers/harness.js";
 
@@ -64,6 +64,7 @@ describe("service.messageVersions", () => {
     expect(first!.parts[0]!.payload.text).toBe("first");
     const next = await harness.service.messageVersions(admin, messageId, { afterSeq: first!.replacedSeq });
     expect(next.map((version) => version.parts[0]!.payload.text)).toEqual(["second"]);
+    await expect(harness.service.messageVersions(admin, messageId, { limit: 1.5 })).rejects.toBeInstanceOf(ValidationError);
   });
 
   test("an edit that changes nothing adds no version", async () => {

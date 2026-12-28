@@ -50,7 +50,8 @@ export const messageVersionsOp = (deps: MessageDeps) =>
     }
 
     const afterSeq = yield* requireStorableInteger("afterSeq", options.afterSeq ?? 0);
-    const limit = Math.min(Math.max(options.limit ?? DEFAULT_LIST_LIMIT, 1), MAX_LIST_LIMIT);
+    const requested = yield* requireStorableInteger("limit", options.limit ?? DEFAULT_LIST_LIMIT);
+    const limit = Math.min(Math.max(requested, 1), MAX_LIST_LIMIT);
 
     // One snapshot, or the versions could be newer than the access check.
     const rows = yield* deps.db.snapshot((tx) =>
