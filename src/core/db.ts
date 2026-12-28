@@ -186,27 +186,23 @@ const runTransaction = <A, E>(
         : rollbackAndRelease(acquired),
   ).pipe(Effect.withSpan("db.tx"));
 
+// NO KEY UPDATE conflicts with itself but not with the KEY SHARE lock that a foreign key to the org
+// takes, so plugin tables that reference organizations don't wait for core writes.
+const lockOrg = (tx: SqlTransaction, orgId: string) =>
+  tx.queryOne("SELECT 1 FROM organizations WHERE id=? FOR NO KEY UPDATE", [orgId]).pipe(
+    Effect.flatMap((org) =>
+      org === null
+        ? PermissionDeniedError.make({ message: "actor is not in org" })
+        : Effect.void,
+    ),
+  );
+
 const runOrgTransaction = <A, E>(
   db: SqlDatabase,
   orgId: string,
   fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
 ): Effect.Effect<A, E | QueryError | PermissionDeniedError> =>
-  runTransaction(db, WRITE, (tx) =>
-    // NO KEY UPDATE conflicts with itself but not with the KEY SHARE lock that a foreign key to
-    // the org takes, so plugin tables that reference organizations don't wait for core writes.
-    Effect.gen(function* () {
-      const org = yield* tx.queryOne(
-        "SELECT 1 FROM organizations WHERE id=? FOR NO KEY UPDATE",
-        [orgId],
-      );
-
-      if (org === null) {
-        return yield* PermissionDeniedError.make({ message: "actor is not in org" });
-      }
-
-      return yield* fn(tx);
-    }),
-  );
+  runTransaction(db, WRITE, (tx) => lockOrg(tx, orgId).pipe(Effect.andThen(fn(tx))));
 
 /**
  * Lets one write per org past at a time. A write that waits for the org's row holds a connection,
@@ -273,6 +269,15 @@ export type DatabaseApi = {
     orgId: string,
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
   ) => Effect.Effect<A, E | QueryError | PermissionDeniedError>;
+  /**
+   * An `orgTx` that runs `prepare` before it takes the org's lock, so what `prepare` waits for
+   * doesn't stop the org's other writes.
+   */
+  readonly preparedOrgTx: <P, A, E1, E2>(
+    orgId: string,
+    prepare: (tx: SqlTransaction) => Effect.Effect<P, E1>,
+    fn: (tx: SqlTransaction, prepared: P) => Effect.Effect<A, E2>,
+  ) => Effect.Effect<A, E1 | E2 | QueryError | PermissionDeniedError>;
 };
 
 export class DatabaseService extends Context.Service<DatabaseService, DatabaseApi>()(
@@ -282,6 +287,7 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
     Effect.sync(() => {
       const base = wrapDbClient(db);
       const inOrgQueue = makeOrgQueue();
+      const inPreparedQueue = makeOrgQueue();
 
       return {
         raw: db,
@@ -295,6 +301,22 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
           runTransaction(db, READ_SNAPSHOT, fn),
         orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
           inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)).pipe(Effect.withSpan("db.org_tx")),
+        // These have a connection while they wait for the org, so in the queue of the other writes
+        // they could keep the first of those from getting one.
+        preparedOrgTx: <P, A, E1, E2>(
+          orgId: string,
+          prepare: (tx: SqlTransaction) => Effect.Effect<P, E1>,
+          fn: (tx: SqlTransaction, prepared: P) => Effect.Effect<A, E2>,
+        ) =>
+          inPreparedQueue(
+            orgId,
+            runTransaction(db, WRITE, (tx) =>
+              prepare(tx).pipe(
+                Effect.tap(() => lockOrg(tx, orgId)),
+                Effect.flatMap((prepared) => fn(tx, prepared)),
+              ),
+            ),
+          ).pipe(Effect.withSpan("db.prepared_org_tx")),
       };
     });
 

@@ -91,10 +91,10 @@ const appendMessageFromOp = (deps: MessageDeps) =>
   > {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const appended = yield* deps.db.orgTx(principal.orgId, (tx) =>
-      Effect.gen(function* () {
-        const input = yield* Effect.promise(async () => source.compose(tx.rawClient));
-
+    const appended = yield* deps.db.preparedOrgTx(
+      principal.orgId,
+      (tx) => Effect.promise(async () => source.compose(tx.rawClient)),
+      Effect.fnUntraced(function* (tx, input) {
         if (input === null) {
           return { message: null, events: [] };
         }

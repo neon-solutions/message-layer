@@ -180,15 +180,15 @@ export type AppendMessageInput = {
 
 /**
  * A message whose parts come from rows that must not change before it is stored, such as the chunks
- * of a stream. Both callbacks run in the transaction of the append, which holds the org's lock: do
- * slow work before it. If either rejects, nothing is stored.
+ * of a stream. Both callbacks run in the transaction of the append. If either rejects, nothing is
+ * stored.
  */
 export type MessageSource = {
-  /** Locks and reads the rows. `null` appends nothing. */
+  /** Locks and reads the rows, before the append locks the org. `null` appends nothing. */
   readonly compose: (
     tx: DbClient,
   ) => Promise<(AppendMessageInput & { readonly autoRequestOnDeny?: false | undefined }) | null>;
-  /** Records in the same rows that the message exists. */
+  /** Records in the same rows that the message exists, while the append holds the org. */
   readonly stored: (tx: DbClient, message: AppendMessageSuccess) => Promise<void>;
 };
 

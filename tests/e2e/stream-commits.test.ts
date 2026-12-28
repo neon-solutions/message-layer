@@ -109,21 +109,30 @@ test.each(["commit", "close"])("a commit whose backup fails is finished by a %s"
   expect(await posted()).toEqual([[{ text: "all of it" }]]);
 });
 
-test.each(["durable-streams", "durable-streams-storage"] as const)(
-  "a close that %s can't back up leaves the stream open",
-  async (plugin) => {
-    const { append, call, path, storage } = await openStream(plugin);
+test.each([
+  ["durable-streams", "/du/durable-stream-", ""],
+  ["durable-streams-storage", "/dss/", "/manifest.json"],
+] as const)("a close that %s can't back up is finished by the next close", async (plugin, before, after) => {
+  const { append, call, orgId, path, storage } = await openStream(plugin);
+  const key = `${orgId}${before}${path.slice(1)}${after}`;
 
-    storage.isDown = true;
-    expect((await call("POST", `${path}/close`)).status).toBe(500);
-    storage.isDown = false;
-    expect((await append("more")).status).toBe(200);
-    expect(await call("POST", `${path}/close`)).toMatchObject({
-      status: 200,
-      body: { status: "closed" },
-    });
-  },
-);
+  await append("a");
+  storage.isDown = true;
+  expect((await call("POST", `${path}/close`)).status).toBe(500);
+  expect((await append("too late")).status).toBe(400);
+  expect(await storage.get(key)).toBeNull();
+
+  storage.isDown = false;
+  const again = await call("POST", `${path}/close`);
+
+  expect(again).toMatchObject({ status: 200, body: { status: "closed" } });
+
+  const backup = await storage.get(key);
+
+  expect(backup).not.toBeNull();
+  expect(await call("POST", `${path}/close`)).toEqual(again);
+  expect(await storage.get(key)).toEqual(backup);
+});
 
 test("a close that the database refuses stores no manifest", async () => {
   const { append, call, db, orgId, path, storage } = await openStream("durable-streams-storage");

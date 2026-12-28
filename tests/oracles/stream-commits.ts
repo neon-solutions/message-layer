@@ -333,7 +333,7 @@ export const constructedHistories = stores.flatMap((store) =>
 // Driver
 // ---------------------------------------------------------------------------
 
-const MOUNTS: Record<Store, string> = { rows: "/v1/durable-streams", objects: "/v1/dss" };
+export const MOUNTS: Record<Store, string> = { rows: "/v1/durable-streams", objects: "/v1/dss" };
 
 type Reply = { readonly status: number; readonly body: Readonly<Record<string, unknown>> };
 
@@ -384,8 +384,10 @@ const openServer = async (db: SqlDatabase, storage: InMemoryStorageAdapter) => {
   return { service, call, close };
 };
 
-export const openServers = async (db: SqlDatabase): Promise<StreamServers> => {
-  const storage = new InMemoryStorageAdapter();
+export const openServers = async (
+  db: SqlDatabase,
+  storage = new InMemoryStorageAdapter(),
+): Promise<StreamServers> => {
   const first = await openServer(db, storage);
   const second = await openServer(db, storage);
 
@@ -404,7 +406,7 @@ const ChunksSchema = Schema.Struct({ chunks: Schema.Array(Schema.Struct({ text: 
 const ManifestSchema = Schema.Struct({ chunkCount: Schema.Finite });
 const TextPayloadSchema = Schema.Struct({ text: Schema.String });
 
-const requireString = (reply: Reply, field: string): string => {
+export const requireString = (reply: Reply, field: string): string => {
   const value = reply.body[field];
 
   if (typeof value !== "string") {
@@ -441,7 +443,7 @@ const readBackup = async (
     : Schema.decodeUnknownSync(ManifestSchema)(parsed).chunkCount;
 };
 
-const createWriters = async (service: MessageLayer) => {
+export const createWriters = async (service: MessageLayer) => {
   const orgId = await service.createOrg("Streams");
 
   const writer = async (name: Writer, scopes: string[]): Promise<Principal> => ({

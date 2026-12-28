@@ -22,6 +22,7 @@ import {
   assertDssWriteAccess,
   closeDssStreamTx,
   commitDssStream,
+  ensureDssManifest,
   loadDssStream,
   readDssChunkRange,
 } from "./store.js";
@@ -250,9 +251,13 @@ const handleClose = async (c: HttpRouteContext, deps: DssRouteDeps): Promise<Res
     await assertDssWriteAccess(row, principal, deps.ctx);
     decodeOptionalBody(CloseBodySchema, await c.req.text());
 
-    const closed = await closeDssStreamTx(deps.ctx, principal, streamId);
+    const closed = await closeDssStreamTx(deps.ctx, streamId);
 
     deps.waiters.notify(streamId);
+
+    if (closed.status === "closed") {
+      await ensureDssManifest(closed, principal, deps.ctx);
+    }
 
     return c.json({
       durableStreamId: streamId,

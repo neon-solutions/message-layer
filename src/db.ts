@@ -102,7 +102,8 @@ const commit = async <T>(
   fn: (tx: DbClient) => Promise<T>,
 ): Promise<T> => {
   try {
-    await acquired.client.query("BEGIN");
+    // Under a stricter server default, a transaction that waited for a row fails when it writes it.
+    await acquired.client.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     const output = await fn(acquired.client);
 
     await acquired.client.query("COMMIT");

@@ -206,10 +206,9 @@ export const appendDssChunksTx = async (
   });
 };
 
-/** Closes an open stream and stores its manifest. A stream that is closed already stays as it is. */
+/** Closes an open stream. One that is closed or committed already stays as it is. */
 export const closeDssStreamTx = async (
   ctx: PluginRuntimeContext,
-  principal: Principal,
   streamId: string,
 ): Promise<DssStreamRow> =>
   ctx.db.tx(async (tx) => {
@@ -221,34 +220,47 @@ export const closeDssStreamTx = async (
 
     const now = new Date().toISOString();
 
-    const manifest = {
-      streamId,
-      orgId: principal.orgId,
-      actorId: principal.actorId,
-      contentType: locked.content_type,
-      chunkCount: locked.chunk_count,
-      byteCount: locked.byte_count,
-      targetStreamId: locked.target_stream_id,
-      targetStreamType: locked.target_stream_type,
-      metadata: safeJsonObject(locked.metadata_json),
-      closedAt: now,
-    };
-
-    // The upload can't be rolled back, so it comes last.
     await tx.query("UPDATE dss_streams SET status='closed', updated_at=?, closed_at=? WHERE id=?", [
       now,
       now,
       streamId,
     ]);
 
-    await ctx.service.storage.put(
-      dssManifestKey(principal.orgId, streamId),
-      Buffer.from(JSON.stringify(manifest), "utf8"),
-      { contentType: "application/json" },
-    );
-
-    return { ...locked, status: "closed" };
+    return { ...locked, status: "closed", updated_at: now, closed_at: now };
   });
+
+/**
+ * Stores the manifest of a closed stream, unless it has one. The stream gets no more chunks, so the
+ * next close can still do it when the storage fails.
+ */
+export const ensureDssManifest = async (
+  row: DssStreamRow,
+  principal: Principal,
+  ctx: PluginRuntimeContext,
+): Promise<void> => {
+  const key = dssManifestKey(row.org_id, row.id);
+
+  if ((await ctx.service.storage.get(key)) !== null) {
+    return;
+  }
+
+  const manifest = {
+    streamId: row.id,
+    orgId: row.org_id,
+    actorId: principal.actorId,
+    contentType: row.content_type,
+    chunkCount: row.chunk_count,
+    byteCount: row.byte_count,
+    targetStreamId: row.target_stream_id,
+    targetStreamType: row.target_stream_type,
+    metadata: safeJsonObject(row.metadata_json),
+    closedAt: row.closed_at,
+  };
+
+  await ctx.service.storage.put(key, Buffer.from(JSON.stringify(manifest), "utf8"), {
+    contentType: "application/json",
+  });
+};
 
 /**
  * Posts all chunks as one message and marks the stream committed, in one transaction. Answers
@@ -272,7 +284,7 @@ export const commitDssStream = async (
   const readChunks = async (startOffset: number, endOffset: number) =>
     readDssChunkRange(ctx.service.storage, { orgId, streamId, startOffset, endOffset });
 
-  // The append's transaction holds the org's lock, so it only reads the chunks that came since.
+  // The transaction holds the stream's lock and a connection, so it only reads what came since.
   const loaded = await readChunks(1, loadedCount);
 
   return appendMessageFrom(ctx, principal, {
