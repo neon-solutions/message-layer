@@ -704,6 +704,8 @@ export const reachedStates = (
 
 type World = {
   readonly service: MessageLayer;
+  /** Two servers on one database. Calls of a round alternate between them. */
+  readonly servers: readonly [MessageLayer, MessageLayer];
   readonly admin: Principal;
   readonly bot: Principal;
   readonly channels: readonly [string, string, string];
@@ -723,9 +725,10 @@ const messageIdOf = (result: Awaited<ReturnType<MessageLayer["appendMessage"]>>)
 };
 
 const createWorld = async (
-  service: MessageLayer,
+  servers: World["servers"],
   published: readonly DomainEvent[],
 ): Promise<World> => {
+  const [service] = servers;
   const orgId = await service.createOrg("Serial");
   const adminId = await service.createActor(orgId, "human", "admin");
   const botId = await service.createActor(orgId, "agent", "bot");
@@ -767,6 +770,7 @@ const createWorld = async (
 
   return {
     service,
+    servers,
     admin,
     bot,
     channels: [
@@ -915,7 +919,9 @@ const runRound = async (
   const raw = await Promise.all(
     ops.map(async (op, position) => {
       try {
-        return await run(world, op, opLabel(round, position));
+        const service = world.servers[position % 2 === 0 ? 0 : 1];
+
+        return await run({ ...world, service }, op, opLabel(round, position));
       } catch (error) {
         return refusal(error);
       }
@@ -1066,7 +1072,8 @@ export const driveSerialWrites =
   ): Promise<void> => {
     const bus = new InProcessEventBus();
     const published: DomainEvent[] = [];
-    const service = new MessageLayer(await openDatabase(), { bus });
+    const db = await openDatabase();
+    const servers = [new MessageLayer(db, { bus }), new MessageLayer(db, { bus })] as const;
     let world: World;
 
     bus.subscribe((event) => {
@@ -1074,7 +1081,7 @@ export const driveSerialWrites =
     });
 
     try {
-      world = await createWorld(service, published);
+      world = await createWorld(servers, published);
       observe(SETUP, "ready");
     } catch (error) {
       observe(SETUP, refusal(error));

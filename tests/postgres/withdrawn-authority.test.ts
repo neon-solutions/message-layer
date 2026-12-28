@@ -1,4 +1,5 @@
 import { setTimeout } from "node:timers/promises";
+import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { createPostgresDatabase } from "../../src/db.js";
 import type { SqlDatabase } from "../../src/db.js";
@@ -18,6 +19,8 @@ import type { MessagePart, Principal } from "../../src/types.js";
 
 let db: SqlDatabase;
 let service: MessageLayer;
+/** Another server on the same database. One server sends one write per org at a time. */
+let elsewhere: MessageLayer;
 
 beforeAll(async () => {
   const url = process.env.POSTGRES_TEST_URL;
@@ -28,6 +31,7 @@ beforeAll(async () => {
 
   db = await createPostgresDatabase(url);
   service = new MessageLayer(db, { bus: new InProcessEventBus() });
+  elsewhere = new MessageLayer(db, { bus: new InProcessEventBus() });
 });
 
 afterAll(async () => {
@@ -211,7 +215,7 @@ type Case = {
 };
 
 const revokeDeputy = async ({ admin, deputy }: World) =>
-  service.revokeAllGrantsForActor(admin, deputy.actorId);
+  elsewhere.revokeAllGrantsForActor(admin, deputy.actorId);
 
 const revoked = (
   name: string,
@@ -260,20 +264,20 @@ const cases: readonly Case[] = [
   {
     name: "mentioning an actor who left the private channel",
     withdraw: async ({ admin, member, channel }) =>
-      service.removeChannelMember(admin, channel, member.actorId),
+      elsewhere.removeChannelMember(admin, channel, member.actorId),
     write: async ({ admin, member, channel }) =>
       append(admin, channel, "k", { type: "mention", payload: { actorId: member.actorId } }),
     refusal: ValidationError,
   },
   {
     name: "resolving a request whose channel was deleted",
-    withdraw: async ({ admin, channel }) => service.deleteChannel(admin, channel),
+    withdraw: async ({ admin, channel }) => elsewhere.deleteChannel(admin, channel),
     write: async ({ admin, request }) => service.resolvePermissionRequest(admin, request, true),
     refusal: NotFoundError,
   },
   {
     name: "asking for approval in a channel that was deleted",
-    withdraw: async ({ admin, channel }) => service.deleteChannel(admin, channel),
+    withdraw: async ({ admin, channel }) => elsewhere.deleteChannel(admin, channel),
     write: async ({ member, channel }) =>
       service.appendMessage(member, {
         streamId: channel,
@@ -304,7 +308,7 @@ describe("a write queued behind the withdrawal of what it relied on", () => {
 
     const result = await inQueue(
       world.admin.orgId,
-      async () => service.deleteCommand(world.admin, world.command.commandId),
+      async () => elsewhere.deleteCommand(world.admin, world.command.commandId),
       async () =>
         append(world.admin, world.channel, "k", {
           type: "command",
@@ -329,7 +333,7 @@ describe("a write queued behind the withdrawal of what it relied on", () => {
     const deleted = await inQueue(
       world.admin.orgId,
       async () =>
-        service.appendMessage(world.member, {
+        elsewhere.appendMessage(world.member, {
           streamId: world.channel,
           streamType: "channel",
           parts: [text],
@@ -420,11 +424,10 @@ test("the audit chain stays valid when the server defaults to a snapshot per tra
     expect(rows).toEqual([{ default_transaction_isolation: "repeatable read" }]);
 
     const world = await createWorld();
-    const writer = new MessageLayer(snapshotDb, { bus: new InProcessEventBus() });
 
     const results = await Promise.all(
       Array.from({ length: 8 }, async (_, index) =>
-        writer.registerClient(world.admin, `https://client.example/${index}`),
+        new MessageLayer(snapshotDb, { bus: new InProcessEventBus() }).registerClient(world.admin, `https://client.example/${index}`),
       ),
     );
 
@@ -432,5 +435,35 @@ test("the audit chain stays valid when the server defaults to a snapshot per tra
     expect(await service.verifyAuditChain(world.admin.orgId)).toMatchObject({ valid: true });
   } finally {
     await snapshotDb.close?.();
+  }
+});
+
+test("writes that wait for one org leave connections for the other orgs", async () => {
+  const busy = await createWorld();
+  const quiet = await createWorld();
+  // More than the ten connections of a pool.
+  const calls = Array.from({ length: 12 }, (_, index) => async () =>
+    append(busy.admin, busy.channel, `busy-${index}`, text),
+  );
+
+  const holder = new Client({ connectionString: process.env.POSTGRES_TEST_URL });
+
+  await holder.connect();
+
+  try {
+    await holder.query("BEGIN");
+    await holder.query("SELECT 1 FROM organizations WHERE id=$1 FOR NO KEY UPDATE", [
+      busy.admin.orgId,
+    ]);
+
+    const pending = calls.map(async (call) => call());
+
+    await append(quiet.admin, quiet.channel, "quiet", text);
+    expect(await service.listMessages(quiet.admin, quiet.channel)).toHaveLength(2);
+
+    await holder.query("ROLLBACK");
+    expect(await Promise.all(pending)).toHaveLength(calls.length);
+  } finally {
+    await holder.end();
   }
 });

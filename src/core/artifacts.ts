@@ -9,7 +9,7 @@ import {
 import { RuntimeClockId } from "./clock-id.js";
 import type { RuntimeClockIdApi } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
-import type { DatabaseApi } from "./db.js";
+import type { DatabaseApi, SqlReader } from "./db.js";
 import type { DatabaseError, StorageError, ValidationFailedError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
@@ -42,16 +42,16 @@ const assertRegisterAllowed = (
   principal: Principal,
   streamId: string,
   streamType: StreamType,
-) =>
-  deps.db.orgTx(principal.orgId, (tx) =>
+) => {
+  const check = (reader: SqlReader) =>
     Effect.gen(function* () {
-      yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+      yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, reader);
 
       const target = { principal, resourceType: streamType, resourceId: streamId };
 
       const allowed =
-        (yield* deps.grants.hasGrant({ ...target, capability: "artifact:register" }, tx)) ||
-        (yield* deps.grants.hasGrant({ ...target, capability: "message:append" }, tx));
+        (yield* deps.grants.hasGrant({ ...target, capability: "artifact:register" }, reader)) ||
+        (yield* deps.grants.hasGrant({ ...target, capability: "message:append" }, reader));
 
       if (!allowed) {
         return yield* PermissionDeniedError.make({
@@ -61,8 +61,16 @@ const assertRegisterAllowed = (
           resourceId: streamId,
         });
       }
-    }),
+    });
+
+  // A deletion between two of the reads can turn "not found" into "denied", so a refusal is
+  // decided again while the org is still.
+  return check(deps.db).pipe(
+    Effect.catchTag(["PermissionDeniedError", "ResourceNotFoundError"], () =>
+      deps.db.orgTx(principal.orgId, (tx) => check(tx)),
+    ),
   );
+};
 
 const persistArtifactInTx = (
   deps: ArtifactDeps,

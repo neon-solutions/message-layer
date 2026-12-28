@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Predicate, Schema } from "effect";
+import { Context, Effect, Layer, Predicate, Schema, Semaphore } from "effect";
 import type { AcquiredTxClient, DbClient, QueryResultRow, SqlDatabase, SqlValue } from "../db.js";
 import { DatabaseError, PermissionDeniedError } from "./errors.js";
 
@@ -182,6 +182,35 @@ const runOrgTransaction = <A, E>(
     }),
   ).pipe(Effect.withSpan("db.org_tx"));
 
+/**
+ * Lets one write per org past at a time. A write that waits for the org's row holds a connection,
+ * so without this a few writes to one org could take the whole pool from every other org.
+ */
+const makeOrgQueue = () => {
+  const queues = new Map<string, { readonly semaphore: Semaphore.Semaphore; writes: number }>();
+
+  return <A, E>(orgId: string, write: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const queue = queues.get(orgId) ?? { semaphore: Semaphore.makeUnsafe(1), writes: 0 };
+
+        queue.writes += 1;
+        queues.set(orgId, queue);
+
+        return queue;
+      }),
+      (queue) => queue.semaphore.withPermit(write),
+      (queue) =>
+        Effect.sync(() => {
+          queue.writes -= 1;
+
+          if (queue.writes === 0) {
+            queues.delete(orgId);
+          }
+        }),
+    );
+};
+
 export type DatabaseApi = {
   readonly raw: SqlDatabase;
   readonly query: (
@@ -222,6 +251,7 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
   static readonly make = (db: SqlDatabase) =>
     Effect.sync(() => {
       const base = wrapDbClient(db);
+      const inOrgQueue = makeOrgQueue();
 
       return {
         raw: db,
@@ -231,7 +261,7 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
         queryRowOne: base.queryRowOne,
         tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) => runTransaction(db, fn),
         orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
-          runOrgTransaction(db, orgId, fn),
+          inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)),
       };
     });
 
