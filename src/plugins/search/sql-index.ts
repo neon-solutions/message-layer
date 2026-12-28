@@ -45,12 +45,16 @@ const decodeCount = Schema.decodeUnknownPromise(
 
 const RankedRowSchema = Schema.Struct({ id: Schema.String, score: Schema.Finite });
 
+type Growth = { readonly count: number; readonly signal: AbortSignal };
+
 const buildIndex = async (
   db: SqlDatabase,
   dialect: SearchDialect,
   { definition, name }: IndexDefinition,
-  count: number,
+  { count, signal }: Growth,
 ): Promise<void> => {
+  signal.throwIfAborted();
+
   const existing = await db.query("SELECT 1 WHERE to_regclass(?) IS NOT NULL", [name]);
 
   await db.query(`CREATE INDEX IF NOT EXISTS ${name} ON search_documents USING ${definition}`);
@@ -79,14 +83,15 @@ const buildIndexes = async (
   db: SqlDatabase,
   dialect: SearchDialect,
   withVectors: boolean,
+  signal: AbortSignal,
 ): Promise<number> => {
   const { rows } = await db.query("SELECT CAST(COUNT(*) AS INTEGER) AS count FROM search_documents");
   const [{ count }] = await decodeCount(rows);
   // One after the other: two concurrent rebuilds on one table wait for each other.
-  await buildIndex(db, dialect, dialect.keyword.index, count);
+  await buildIndex(db, dialect, dialect.keyword.index, { count, signal });
 
   if (withVectors) {
-    await buildIndex(db, dialect, dialect.vector.index, count);
+    await buildIndex(db, dialect, dialect.vector.index, { count, signal });
   }
 
   return count;
@@ -184,11 +189,11 @@ export const createSqlSearchIndex = async (
     await setUpVectors(db, dialect.vector.extension, embedder);
   }
 
-  let indexed = await buildIndexes(db, dialect, embedder !== undefined);
+  const stopped = new AbortController();
+  let indexed = await buildIndexes(db, dialect, embedder !== undefined, stopped.signal);
   let changes = 0;
   let running: Promise<void> | undefined = undefined;
   let changed = false;
-  const stopped = new AbortController();
   const retry = createRetry();
 
   const catchUp = async (): Promise<void> => {
@@ -198,16 +203,14 @@ export const createSqlSearchIndex = async (
       embedder === undefined ? undefined : embedPending(db, embedder, logger, stopped.signal),
     ]);
 
-    if (stopped.signal.aborted) {
-      return;
-    }
+    stopped.signal.throwIfAborted();
 
     // Also without vectors: keyword search is what is left while the provider is down.
     // Counting reads the whole table, so it waits until a tenth of it may be new.
     if (dialect.rebuildAsDataGrows && changes * 10 >= indexed) {
       const counted = changes;
 
-      indexed = await buildIndexes(db, dialect, embedder !== undefined);
+      indexed = await buildIndexes(db, dialect, embedder !== undefined, stopped.signal);
       changes -= counted;
     }
 
@@ -215,7 +218,7 @@ export const createSqlSearchIndex = async (
       throw embedding.reason;
     }
 
-    if (changed && !stopped.signal.aborted) {
+    if (changed) {
       await catchUp();
     }
   };
@@ -225,6 +228,10 @@ export const createSqlSearchIndex = async (
       await catchUp();
       retry.succeeded();
     } catch (error) {
+      if (stopped.signal.aborted) {
+        return;
+      }
+
       logger(`[search] indexing failed, trying again in ${retry.later(start)} s: ${String(error)}`);
     } finally {
       running = undefined;

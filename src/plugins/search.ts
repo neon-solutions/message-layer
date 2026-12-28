@@ -35,6 +35,7 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
   const createIndex = options.index ?? postgresSearch();
   const stopListening: (() => void)[] = [];
   const retries = new Set<Retry>();
+  let stopped = false;
   let queue: Promise<void> = Promise.resolve();
   let index: SearchIndex | undefined = undefined;
 
@@ -48,7 +49,7 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
       const ready = await createIndex({ db: ctx.db, logger: ctx.logger });
 
       index = ready;
-      registerSearchRoutes(ctx, ready);
+      await registerSearchRoutes(ctx, ready);
       ready.documentsChanged();
 
       /**
@@ -61,6 +62,10 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
           retries.delete(retry);
           ready.documentsChanged();
         } catch (error) {
+          if (stopped) {
+            return;
+          }
+
           retries.add(retry);
 
           const seconds = retry.later(() => void enqueue(write, retry));
@@ -86,15 +91,17 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
     },
 
     async dispose() {
+      stopped = true;
+
       for (const stop of stopListening) {
         stop();
       }
 
-      await queue;
-
       for (const retry of retries) {
         retry.stop();
       }
+
+      await queue;
 
       await index?.dispose();
     },

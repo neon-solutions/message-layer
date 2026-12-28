@@ -135,22 +135,23 @@ export const indexThreadsOnMessages = async (db: DbClient, scope: Scope): Promis
   );
 };
 
+const isCurrentMessage = `EXISTS (
+  SELECT 1 FROM messages m WHERE m.id = d.entity_id AND m.redacted = 0
+     AND m.changed_seq IS NOT DISTINCT FROM d.source_changed_seq)`;
+
 /** Message documents whose message is gone, redacted, or has another version by now. */
 const deleteStaleMessages = async (db: DbClient, scope: Scope): Promise<void> => {
   const { sql, params } = scoped("d.entity_id", scope);
 
   await db.query(
     `DELETE FROM search_documents d
-      WHERE d.entity_type = 'message' AND ${sql} AND NOT EXISTS (
-        SELECT 1 FROM messages m
-         WHERE m.id = d.entity_id AND m.redacted = 0
-           AND m.changed_seq IS NOT DISTINCT FROM d.source_changed_seq)`,
+      WHERE d.entity_type = 'message' AND ${sql} AND NOT ${isCurrentMessage}`,
     params,
   );
 };
 
 /** Replaces the documents of messages that changed, and adds the missing ones. */
-export const indexMessages = async (db: SqlDatabase, scope: Scope): Promise<void> => {
+const replaceMessages = async (db: DbClient, scope: Scope): Promise<void> => {
   const { sql, params } = scoped("m.id", scope);
 
   await deleteStaleMessages(db, scope);
@@ -166,7 +167,6 @@ export const indexMessages = async (db: SqlDatabase, scope: Scope): Promise<void
            SELECT m.*, ${MESSAGE_TEXT} AS body FROM messages m
             WHERE m.redacted = 0 AND ${sql} AND NOT EXISTS (
               SELECT 1 FROM search_documents x WHERE x.entity_type = 'message' AND x.entity_id = m.id)
-            ${scope === "all" ? "" : "FOR SHARE OF m"}
          ) m
          LEFT JOIN channels c ON m.stream_type = 'channel' AND c.id = m.stream_id
          LEFT JOIN threads t ON m.stream_type = 'thread' AND t.id = m.stream_id
@@ -174,6 +174,20 @@ export const indexMessages = async (db: SqlDatabase, scope: Scope): Promise<void
     ),
     params,
   );
+};
+
+export const indexMessages = async (db: SqlDatabase, scope: Scope): Promise<void> => {
+  if (scope === "all") {
+    await replaceMessages(db, scope);
+
+    return;
+  }
+
+  await db.tx(async (tx) => {
+    // On its own, so that the next statements see what an edit that held the row has written.
+    await tx.query("SELECT 1 FROM messages WHERE id = ? FOR SHARE", [scope.id]);
+    await replaceMessages(tx, scope);
+  });
 };
 
 const hasMemoryTables = async (db: DbClient): Promise<boolean> => {
@@ -187,6 +201,16 @@ const isCurrent = (memoryId: string): string =>
   `EXISTS (SELECT 1 FROM memory_source_messages s JOIN messages m ON m.id = s.message_id
             WHERE s.memory_id = ${memoryId})
    AND NOT EXISTS (SELECT 1 FROM ${STALE_SOURCES_SQL} WHERE s.memory_id = ${memoryId})`;
+
+/** Whether `d` is still what its source says. An update may be late, or have failed. */
+export const currentDocuments = async (db: DbClient): Promise<string> =>
+  `CASE d.entity_type
+     WHEN 'message' THEN ${isCurrentMessage}
+     WHEN 'thread' THEN EXISTS (
+       SELECT 1 FROM threads t LEFT JOIN messages m ON m.id = t.parent_message_id
+        WHERE t.id = d.entity_id AND m.changed_seq IS NOT DISTINCT FROM d.source_changed_seq)
+     WHEN 'memory' THEN ${(await hasMemoryTables(db)) ? isCurrent("d.entity_id") : "FALSE"}
+     ELSE TRUE END`;
 
 const deleteStaleMemories = async (db: DbClient, scope: Scope): Promise<void> => {
   const { sql, params } = scoped("d.entity_id", scope);

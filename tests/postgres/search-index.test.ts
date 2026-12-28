@@ -1,8 +1,10 @@
 import { Client } from "pg";
 import { expect, test } from "vitest";
 import { createPostgresDatabase } from "../../src/db.js";
+import type { SqlDatabase } from "../../src/db.js";
 import { postgresSearch, searchPlugin } from "../../src/plugins/search.js";
 import type { SearchIndexFactory } from "../../src/plugins/search.js";
+import { indexMessages } from "../../src/plugins/search/documents.js";
 import { createSqlSearchIndex } from "../../src/plugins/search/sql-index.js";
 import { startServer } from "../../src/server-runtime.js";
 import type { Principal } from "../../src/types.js";
@@ -17,6 +19,7 @@ const withServer = async (
     count: (q: string) => Promise<number>;
     file: () => Promise<unknown>;
     logs: string[];
+    db: SqlDatabase;
   }) => Promise<void>,
 ): Promise<void> => {
   if (url === undefined || url.length === 0) {
@@ -55,6 +58,7 @@ const withServer = async (
     const streamId = await server.service.createChannel(principal, "general", "public");
 
     await run({
+      db,
       logs,
       say: async (text) => {
         await server.service.appendMessage(principal, {
@@ -101,4 +105,28 @@ test("an index that keeps old statistics is rebuilt once the documents doubled",
       expect(logs.filter((line) => line.startsWith("[search]"))).toEqual([]);
     },
   );
+});
+
+test("a message that is edited while it is indexed gets a document of its new text", async () => {
+  await withServer(postgresSearch(), async ({ count, db, say }) => {
+    await say("lynx");
+    await expect.poll(async () => count("lynx")).toBe(1);
+    const { rows } = await db.query("SELECT entity_id FROM search_documents WHERE body = 'lynx'");
+    const id = String(rows[0]?.entity_id);
+    await db.query("DELETE FROM search_documents WHERE entity_id = ?", [id]);
+
+    let indexing: Promise<void> | undefined;
+    await db.tx(async (tx) => {
+      await tx.query("UPDATE messages SET changed_seq = 7 WHERE id = ?", [id]);
+      await tx.query(`UPDATE message_parts SET payload_json = '{"text":"ocelot"}' WHERE message_id = ?`, [id]);
+      indexing = indexMessages(db, { id });
+      await expect
+        .poll(async () => (await db.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()")).rows)
+        .toHaveLength(1);
+    });
+    await indexing;
+
+    const document = await db.query("SELECT body, source_changed_seq FROM search_documents WHERE entity_id = ?", [id]);
+    expect(document.rows).toEqual([{ body: "ocelot", source_changed_seq: 7 }]);
+  });
 });

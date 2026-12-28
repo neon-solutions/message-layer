@@ -455,6 +455,15 @@ describe("hybrid search", () => {
     expect((await other.search("car")).found).toHaveLength(1);
   });
 
+  test("an embedder that never answers holds up neither a search nor a stop", async () => {
+    const provider = await embeddings();
+    const silent: Embedder = { ...embedder(provider), embed: async () => Promise.withResolvers<never>().promise };
+    const { close, say, search } = await start(await database(), postgresSearch({ embedder: silent }));
+    const messageId = await say("an automobile");
+    await expect.poll(async () => await search("automobile"), { timeout: 8000 }).toEqual({ found: [messageId], degraded: true });
+    await close();
+  });
+
   test("stopping the server stops the embedding of a backlog", async () => {
     const provider = await embeddings();
     const db = await database();
@@ -537,16 +546,44 @@ describe("index maintenance", () => {
 
   test("tries again to remove a redacted message that couldn't be removed", async () => {
     const db = await database();
-    const { logs, principal, say, search, server } = await start(db, postgresSearch());
-    const messageId = await say("lynx");
+    const { channel, logs, principal, say, search, server } = await start(db, postgresSearch());
+    const zoo = await channel("zoo");
+    const messageId = await say("lynx", zoo);
+    await server.service.createThread(principal, zoo, messageId, "public");
+    const client = new MessageLayerClient({ baseUrl: server.address, principal });
+    const titles = async () => (await client.searchSuggest("lynx")).suggestions.map((suggestion) => suggestion.label);
     await expect.poll(async () => (await search("lynx")).found).toEqual([messageId]);
+    await expect.poll(titles).toEqual(["re: lynx"]);
 
-    await db.query("ALTER TABLE search_documents RENAME TO lost");
+    await db.query(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'no'; END $$`);
+    await db.query("CREATE TRIGGER refuse BEFORE DELETE ON search_documents FOR EACH ROW EXECUTE FUNCTION refuse()");
     await server.service.redactMessage(principal, messageId);
     await expect.poll(() => logs).toContainEqual(expect.stringContaining("[search] update failed, trying again in 1 s"));
-    await db.query("ALTER TABLE lost RENAME TO search_documents");
+    const rows = async () => (await db.query("SELECT 1 FROM search_documents WHERE body LIKE '%lynx%'")).rows;
+    expect(await rows()).toHaveLength(2);
+    expect((await search("lynx", principal, { entityTypes: "message,thread" })).found).toEqual([]);
+    expect(await titles()).toEqual([]);
 
-    await expect.poll(async () => (await search("lynx")).found, { timeout: 5000 }).toEqual([]);
+    await db.query("DROP TRIGGER refuse ON search_documents");
+    await expect.poll(rows, { timeout: 5000 }).toEqual([]);
+  });
+
+  test("a failed write is not tried again after the server stopped", async () => {
+    const db = await database();
+    const { close, logs, say } = await start(db, postgresSearch());
+    const failures = () => logs.filter((line) => line.includes("[search] update failed"));
+    await db.query(
+      `CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN PERFORM pg_sleep(0.1); RAISE EXCEPTION 'no'; END $$`,
+    );
+    await db.query("CREATE TRIGGER refuse BEFORE INSERT ON search_documents FOR EACH ROW EXECUTE FUNCTION refuse()");
+    await Promise.all(Array.from({ length: 5 }, async (_, i) => say(`lynx ${i}`)));
+    await expect.poll(failures).not.toEqual([]);
+    await close();
+    const before = failures().length;
+    expect(before).toBeLessThan(5);
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    expect(failures()).toHaveLength(before);
   });
 
   test("goes on with the next message after one couldn't be indexed", async () => {

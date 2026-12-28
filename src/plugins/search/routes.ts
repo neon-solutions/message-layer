@@ -6,7 +6,7 @@ import type { PluginRuntimeContext } from "../../plugins.js";
 import { NotFoundError, PermissionError } from "../../types.js";
 import type { Principal } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
-import { ANY_WORD, readableBy } from "./documents.js";
+import { ANY_WORD, currentDocuments, readableBy } from "./documents.js";
 import {
   SearchDocumentRowSchema,
   SearchQuerySchema,
@@ -67,12 +67,18 @@ const HIGHLIGHTS = `CASE WHEN d.search_text @@ q.terms THEN
     chr(30)))
   ELSE '[]' END`;
 
-/** Loads what an index ranked, without what is gone or may not be read. */
+type Ranked = {
+  readonly query: string;
+  readonly ranked: readonly RankedDocument[];
+  /** The condition of `currentDocuments`. */
+  readonly current: string;
+};
+
+/** Loads what an index ranked, without what is gone, out of date, or may not be read. */
 const loadHits = async (
   ctx: PluginRuntimeContext,
   principal: Principal,
-  query: string,
-  ranked: readonly RankedDocument[],
+  { query, ranked, current }: Ranked,
 ): Promise<SearchHit[]> => {
   const { rows } = await ctx.db.query(
     `SELECT d.id, d.entity_type, d.entity_id, d.source_stream_id, d.source_stream_type,
@@ -80,7 +86,8 @@ const loadHits = async (
             CASE WHEN length(d.body) > 160 THEN left(d.body, 157) || '…' ELSE d.body END AS snippet,
             CAST(${HIGHLIGHTS} AS TEXT) AS highlights
        FROM search_documents d, (SELECT ${ANY_WORD} AS terms) q
-      WHERE d.org_id = ? AND d.id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))`,
+      WHERE d.org_id = ? AND d.id IN (SELECT jsonb_array_elements_text(CAST(? AS JSONB)))
+        AND ${current}`,
     [query, principal.orgId, JSON.stringify(ranked.map((document) => document.documentId))],
   );
 
@@ -120,6 +127,7 @@ const handleSearchRoute = async (
   c: HttpRouteContext,
   ctx: PluginRuntimeContext,
   index: SearchIndex,
+  current: string,
 ): Promise<Response> => {
   const principal = parsePrincipalHeader(c.req.header("x-principal"));
 
@@ -154,7 +162,7 @@ const handleSearchRoute = async (
     limit: parsed.limit ?? 20,
   });
 
-  const hits = await loadHits(ctx, principal, parsed.q, documents);
+  const hits = await loadHits(ctx, principal, { query: parsed.q, ranked: documents, current });
 
   return c.json({ query: parsed.q, hits, degraded });
 };
@@ -162,6 +170,7 @@ const handleSearchRoute = async (
 const handleSuggestRoute = async (
   c: HttpRouteContext,
   ctx: PluginRuntimeContext,
+  current: string,
 ): Promise<Response> => {
   const principal = parsePrincipalHeader(c.req.header("x-principal"));
 
@@ -190,7 +199,7 @@ const handleSuggestRoute = async (
   const { rows } = await ctx.db.query(
     `SELECT d.entity_type, d.entity_id, d.title, d.actor_type
        FROM search_documents d, (SELECT lower(?) AS typed) q
-      WHERE strpos(lower(d.title), q.typed) > 0 AND ${sql}
+      WHERE strpos(lower(d.title), q.typed) > 0 AND ${sql} AND ${current}
       ORDER BY strpos(lower(d.title), q.typed) = 1 DESC, d.entity_type = 'thread', length(d.title), d.id
       LIMIT ?`,
     [q, ...params, limit ?? 8],
@@ -208,7 +217,12 @@ const handleSuggestRoute = async (
   return c.json({ query: q, suggestions });
 };
 
-export const registerSearchRoutes = (ctx: PluginRuntimeContext, index: SearchIndex): void => {
-  ctx.app.get("/v1/search", async (c) => handleSearchRoute(c, ctx, index));
-  ctx.app.get("/v1/search/suggest", async (c) => handleSuggestRoute(c, ctx));
+export const registerSearchRoutes = async (
+  ctx: PluginRuntimeContext,
+  index: SearchIndex,
+): Promise<void> => {
+  const current = await currentDocuments(ctx.db);
+
+  ctx.app.get("/v1/search", async (c) => handleSearchRoute(c, ctx, index, current));
+  ctx.app.get("/v1/search/suggest", async (c) => handleSuggestRoute(c, ctx, current));
 };
