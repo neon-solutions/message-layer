@@ -16,6 +16,9 @@ import type { Principal } from "../../src/types.js";
 /** `0` is the channel whose seed message the bot wrote; `1` is the one whose seed the admin wrote. */
 export type StreamIndex = 0 | 1;
 
+/** `2` starts without a message, so its first append also creates the stream's counter. */
+export type AppendStream = StreamIndex | 2;
+
 export type Author = "admin" | "bot";
 
 export type Attachment = "artifact" | "cursor" | "member" | "thread";
@@ -24,7 +27,7 @@ export type WriteOp =
   | {
       readonly kind: "append";
       readonly by: Author;
-      readonly stream: StreamIndex;
+      readonly stream: AppendStream;
       readonly key: "k0" | "k1";
       readonly autoRequest: boolean;
     }
@@ -52,7 +55,7 @@ const opArb: Arbitrary<WriteOp> = oneof(
     arbitrary: record({
       kind: constant("append" as const),
       by: constantFrom<Author[]>("bot", "bot", "bot", "admin"),
-      stream: streamArb,
+      stream: constantFrom<AppendStream[]>(0, 0, 1, 1, 2),
       key: constantFrom<("k0" | "k1")[]>("k0", "k1"),
       autoRequest: boolean(),
     }),
@@ -108,10 +111,13 @@ export const historyArb: Arbitrary<WriteHistory> = record({
 // Model: one write at a time.
 // ---------------------------------------------------------------------------
 
+/** `text` is the label of the append that wrote it, so a retry can't pass off its own. */
+type ModelMessage = { readonly author: Author; readonly key: string; readonly text: string };
+
 type ModelStream = {
   readonly alive: boolean;
-  /** Authors and keys in `streamSeq` order; the seed message is entry 0. */
-  readonly messages: readonly string[];
+  /** In `streamSeq` order; where there is a seed message, it is entry 0. */
+  readonly messages: readonly ModelMessage[];
   readonly appended: number;
   readonly redactions: number;
   readonly cursors: number;
@@ -120,7 +126,11 @@ type ModelStream = {
   readonly artifacts: number;
   readonly artifactDeletions: number;
   readonly deletions: number;
+  /** Each pending command has one open request. */
   readonly pendingCommands: number;
+  /** Open requests for `message:append`, and how many were ever opened. */
+  readonly appendRequests: number;
+  readonly appendRequestsOpened: number;
 };
 
 type ModelGrant = {
@@ -136,50 +146,58 @@ type ModelGrant = {
 };
 
 export type ModelState = {
-  readonly streams: readonly [ModelStream, ModelStream];
+  readonly streams: readonly [ModelStream, ModelStream, ModelStream];
   readonly grants: readonly ModelGrant[];
   readonly pendingOrgCommands: number;
 };
 
 type Step = { readonly outcome: string; readonly state: ModelState };
 
-const seededStream = (seedKey: string): ModelStream => ({
+const EMPTY_STREAM: ModelStream = {
   alive: true,
-  messages: [seedKey],
-  appended: 1,
+  messages: [],
+  appended: 0,
   redactions: 0,
   cursors: 0,
   members: 0,
   threads: 0,
-  artifacts: 1,
+  artifacts: 0,
   artifactDeletions: 0,
   deletions: 0,
   pendingCommands: 0,
+  appendRequests: 0,
+  appendRequestsOpened: 0,
+};
+
+const seededStream = (author: Author): ModelStream => ({
+  ...EMPTY_STREAM,
+  messages: [{ author, key: "seed", text: "seed" }],
+  appended: 1,
+  artifacts: 1,
 });
 
 export const initialState = (): ModelState => ({
-  streams: [seededStream("bot/seed"), seededStream("admin/seed")],
+  streams: [seededStream("bot"), seededStream("admin"), EMPTY_STREAM],
   grants: [],
   pendingOrgCommands: 0,
 });
 
 const withStream = (
   state: ModelState,
-  index: StreamIndex,
+  index: AppendStream,
   change: Partial<ModelStream>,
-): ModelState => ({
-  ...state,
-  streams:
-    index === 0
-      ? [{ ...state.streams[0], ...change }, state.streams[1]]
-      : [state.streams[0], { ...state.streams[1], ...change }],
-});
+): ModelState => {
+  const at = (position: AppendStream): ModelStream =>
+    position === index ? { ...state.streams[position], ...change } : state.streams[position];
+
+  return { ...state, streams: [at(0), at(1), at(2)] };
+};
 
 /**
  * Every way to spend one use. The contract does not say which of several
  * usable grants pays, so each of them is an allowed next state.
  */
-const spend = (state: ModelState, capability: string, stream: StreamIndex): ModelState[] =>
+const spend = (state: ModelState, capability: string, stream: AppendStream): ModelState[] =>
   state.grants.flatMap((grant, position) => {
     const usable =
       grant.present &&
@@ -205,29 +223,47 @@ const spend = (state: ModelState, capability: string, stream: StreamIndex): Mode
     return [{ ...state, grants: state.grants.with(position, spent) }];
   });
 
-const appendSteps = (state: ModelState, op: WriteOp & { readonly kind: "append" }): Step[] => {
+const appendSteps = (
+  state: ModelState,
+  op: WriteOp & { readonly kind: "append" },
+  label: string,
+): Step[] => {
   const stream = state.streams[op.stream];
-  const message = `${op.by}/${op.key}`;
-  const existing = stream.messages.indexOf(message);
+
+  const existing = stream.messages.findIndex(
+    ({ author, key }) => author === op.by && key === op.key,
+  );
 
   if (!stream.alive) {
     return [{ outcome: "missing", state }];
   }
 
   if (existing !== -1) {
-    return [{ outcome: `replayed ${existing + 1}`, state }];
+    return [
+      { outcome: `replayed ${existing + 1} ${stream.messages[existing]?.text}`, state },
+    ];
   }
 
   const paid = op.by === "admin" ? [state] : spend(state, "message:append", op.stream);
 
   if (paid.length === 0) {
-    return [{ outcome: op.autoRequest ? "requested" : "denied", state }];
+    return op.autoRequest
+      ? [
+          {
+            outcome: "requested",
+            state: withStream(state, op.stream, {
+              appendRequests: stream.appendRequests + 1,
+              appendRequestsOpened: stream.appendRequestsOpened + 1,
+            }),
+          },
+        ]
+      : [{ outcome: "denied", state }];
   }
 
   return paid.map((next) => ({
-    outcome: `appended ${stream.messages.length + 1}`,
+    outcome: `appended ${stream.messages.length + 1} ${label}`,
     state: withStream(next, op.stream, {
-      messages: [...stream.messages, message],
+      messages: [...stream.messages, { author: op.by, key: op.key, text: label }],
       appended: stream.appended + 1,
     }),
   }));
@@ -314,6 +350,7 @@ const deleteChannelStep = (state: ModelState, index: StreamIndex): Step => ({
       threads: 0,
       artifacts: 0,
       pendingCommands: 0,
+      appendRequests: 0,
       deletions: 1,
     },
   ),
@@ -321,7 +358,7 @@ const deleteChannelStep = (state: ModelState, index: StreamIndex): Step => ({
 
 const steps = (state: ModelState, op: WriteOp, label: string): Step[] => {
   if (op.kind === "append") {
-    return appendSteps(state, op);
+    return appendSteps(state, op, label);
   }
 
   if (op.kind === "revokeAll") {
@@ -432,6 +469,9 @@ const StreamViewSchema = Schema.Struct({
   threads: Schema.Finite,
   artifacts: Schema.Finite,
   pendingCommands: Schema.Finite,
+  commandRequests: Schema.Finite,
+  appendRequests: Schema.Finite,
+  auditedAppendRequests: Schema.Finite,
   auditedAppends: Schema.Array(Schema.Finite),
   auditedRedactions: Schema.Finite,
   auditedArtifactDeletions: Schema.Finite,
@@ -442,6 +482,7 @@ const SettledViewSchema = Schema.Struct({
   streams: Schema.Array(StreamViewSchema),
   grants: Schema.Array(Schema.String),
   pendingOrgCommands: Schema.Finite,
+  orgCommandRequests: Schema.Finite,
   auditChainValid: Schema.Boolean,
 });
 
@@ -450,14 +491,17 @@ export type SettledView = typeof SettledViewSchema.Type;
 const streamView = (stream: ModelStream): typeof StreamViewSchema.Type => ({
   exists: stream.alive,
   messages: stream.messages.map(
-    (message, index) =>
-      `${index + 1} ${message}${index === 0 && stream.redactions > 0 ? " redacted" : ""}`,
+    ({ author, key, text }, index) =>
+      `${index + 1} ${author}/${key} ${index === 0 && stream.redactions > 0 ? "redacted" : text}`,
   ),
   cursors: stream.cursors,
   members: stream.members,
   threads: stream.threads,
   artifacts: stream.artifacts,
   pendingCommands: stream.pendingCommands,
+  commandRequests: stream.pendingCommands,
+  appendRequests: stream.appendRequests,
+  auditedAppendRequests: stream.appendRequestsOpened,
   auditedAppends: Array.from({ length: stream.appended }, (_, index) => index + 1),
   auditedRedactions: stream.redactions,
   auditedArtifactDeletions: stream.artifactDeletions,
@@ -479,6 +523,7 @@ const settledView = (state: ModelState): SettledView => ({
   streams: state.streams.map(streamView),
   grants: state.grants.map(grantLine).toSorted(),
   pendingOrgCommands: state.pendingOrgCommands,
+  orgCommandRequests: state.pendingOrgCommands,
   auditChainValid: true,
 });
 
@@ -602,11 +647,23 @@ export const reachedStates = (
       reached.add("retry overlaps the original");
     }
 
+    const first = appends.some(
+      ({ op, outcome }) => op.stream === 2 && outcome.startsWith("appended 1 "),
+    );
+
+    if (first && appends.filter(({ op }) => op.stream === 2).length > 1) {
+      reached.add("first appends to a stream overlap");
+    }
+
     for (const stream of [0, 1] as const) {
       const deletes = countKind(ops, "deleteChannel", stream);
 
       if (deletes > 0 && ops.length > deletes) {
         reached.add("write overlaps the channel's deletion");
+      }
+
+      if (deletes > 0 && bot.some(({ op }) => op.stream === stream && op.autoRequest)) {
+        reached.add("request for approval overlaps the channel's deletion");
       }
 
       if (deletes > 1) {
@@ -644,10 +701,11 @@ type World = {
   readonly service: MessageLayer;
   readonly admin: Principal;
   readonly bot: Principal;
-  readonly channels: readonly [string, string];
-  readonly seeds: readonly [string, string];
-  readonly artifacts: readonly [string, string];
+  readonly channels: readonly [string, string, string];
+  readonly seeds: readonly string[];
+  readonly artifacts: readonly string[];
   readonly grantLabels: Map<string, string>;
+  readonly messageLabels: Map<string, string>;
 };
 
 const messageIdOf = (result: Awaited<ReturnType<MessageLayer["appendMessage"]>>): string => {
@@ -702,10 +760,15 @@ const createWorld = async (service: MessageLayer): Promise<World> => {
     service,
     admin,
     bot,
-    channels: [first.channelId, second.channelId],
+    channels: [
+      first.channelId,
+      second.channelId,
+      await service.createChannel(admin, "c2", "public"),
+    ],
     seeds: [first.seed, second.seed],
     artifacts: [first.artifactId, second.artifactId],
     grantLabels: new Map(),
+    messageLabels: new Map(),
   };
 };
 
@@ -733,7 +796,7 @@ const attach = async (world: World, what: Attachment, stream: StreamIndex): Prom
       break;
     }
     case "thread": {
-      await service.createThread(admin, channelId, world.seeds[stream], "public");
+      await service.createThread(admin, channelId, world.seeds[stream] ?? "", "public");
       break;
     }
   }
@@ -752,9 +815,15 @@ const run = async (world: World, op: WriteOp, label: string): Promise<string> =>
         autoRequestOnDeny: op.autoRequest,
       });
 
-      return "messageId" in result
-        ? `${result.idempotent ? "replayed" : "appended"} ${result.streamSeq}`
-        : "requested";
+      if (!("messageId" in result)) {
+        return "requested";
+      }
+
+      if (!result.idempotent) {
+        world.messageLabels.set(result.messageId, label);
+      }
+
+      return `${result.idempotent ? "replayed" : "appended"} ${result.streamSeq} ${result.messageId}`;
     }
 
     case "grant": {
@@ -782,7 +851,7 @@ const run = async (world: World, op: WriteOp, label: string): Promise<string> =>
     }
 
     case "redactSeed": {
-      await service.redactMessage(bot, world.seeds[op.stream]);
+      await service.redactMessage(bot, world.seeds[op.stream] ?? "");
 
       return "done";
     }
@@ -800,7 +869,7 @@ const run = async (world: World, op: WriteOp, label: string): Promise<string> =>
       return "done";
     }
     case "deleteArtifact": {
-      await service.deleteArtifact(admin, world.artifacts[op.stream]);
+      await service.deleteArtifact(admin, world.artifacts[op.stream] ?? "");
 
       return "done";
     }
@@ -843,14 +912,23 @@ const runRound = async (
     }),
   );
 
+  // A label is known once the call that made the row has returned, so ids are named afterwards.
   return raw.map((outcome) => {
-    const [verb, ...ids] = outcome.split(" ");
+    const [verb = "", ...words] = outcome.split(" ");
 
-    return verb === "revoked"
-      ? ["revoked", ...ids.map((id) => world.grantLabels.get(id) ?? id).toSorted()].join(" ")
+    if (verb === "revoked") {
+      return [verb, ...words.map((id) => world.grantLabels.get(id) ?? id).toSorted()].join(" ");
+    }
+
+    return verb === "appended" || verb === "replayed"
+      ? [verb, ...words.map((word) => world.messageLabels.get(word) ?? word)].join(" ")
       : outcome;
   });
 };
+
+const PayloadSchema = Schema.fromJsonString(Schema.Struct({ text: Schema.String }));
+const decodePayload = Schema.decodeUnknownSync(PayloadSchema);
+const textOf = (parts: unknown): string => decodePayload(parts).text;
 
 const readSettled = async (world: World): Promise<SettledView> => {
   const { db } = world.service;
@@ -863,15 +941,23 @@ const readSettled = async (world: World): Promise<SettledView> => {
 
   const audit = await world.service.auditRows(world.admin.orgId);
 
+  const openRequests = async (resourceId: string, action: string): Promise<number> =>
+    count("FROM permission_requests WHERE resource_id=? AND action=? AND status='open'", [
+      resourceId,
+      action,
+    ]);
+
   const audited = (eventType: string, field: string, id: string): number =>
     audit.filter((row) => row.eventType === eventType && row.payload[field] === id).length;
 
   const streams = await Promise.all(
-    ([0, 1] as const).map(async (index) => {
+    ([0, 1, 2] as const).map(async (index) => {
       const channelId = world.channels[index];
 
       const { rows } = await db.query(
-        "SELECT stream_seq, actor_id, idempotency_key, redacted FROM messages WHERE stream_id=? ORDER BY stream_seq",
+        `SELECT stream_seq, actor_id, idempotency_key, redacted,
+                (SELECT string_agg(payload_json, ' ' ORDER BY part_index) FROM message_parts WHERE message_id=messages.id) AS parts
+           FROM messages WHERE stream_id=? ORDER BY stream_seq`,
         [channelId],
       );
 
@@ -879,7 +965,7 @@ const readSettled = async (world: World): Promise<SettledView> => {
         exists: (await count("FROM channels WHERE id=?", [channelId])) === 1,
         messages: rows.map(
           (row) =>
-            `${row.stream_seq} ${row.actor_id === world.bot.actorId ? "bot" : "admin"}/${row.idempotency_key}${row.redacted === 1 ? " redacted" : ""}`,
+            `${row.stream_seq} ${row.actor_id === world.bot.actorId ? "bot" : "admin"}/${row.idempotency_key} ${row.redacted === 1 ? "redacted" : textOf(row.parts)}`,
         ),
         cursors: await count("FROM cursors WHERE stream_id=?", [channelId]),
         members: await count("FROM memberships WHERE channel_id=? AND actor_id=?", [
@@ -892,16 +978,19 @@ const readSettled = async (world: World): Promise<SettledView> => {
           "FROM registered_commands WHERE channel_id=? AND status='pending'",
           [channelId],
         ),
+        commandRequests: await openRequests(channelId, "command:register"),
+        appendRequests: await openRequests(channelId, "message:append"),
+        auditedAppendRequests: audited("permission_request.created", "resourceId", channelId),
         auditedAppends: audit.flatMap((row) =>
           row.eventType === "message.appended" && row.payload.streamId === channelId
             ? [Number(row.payload.streamSeq)]
             : [],
         ),
-        auditedRedactions: audited("message.redacted", "messageId", world.seeds[index]),
+        auditedRedactions: audited("message.redacted", "messageId", world.seeds[index] ?? ""),
         auditedArtifactDeletions: audited(
           "artifact.deleted",
           "artifactId",
-          world.artifacts[index],
+          world.artifacts[index] ?? "",
         ),
         auditedDeletions: audited("audit.logged", "channelId", channelId),
       };
@@ -931,6 +1020,7 @@ const readSettled = async (world: World): Promise<SettledView> => {
       "FROM registered_commands WHERE org_id=? AND channel_id IS NULL AND status='pending'",
       [world.admin.orgId],
     ),
+    orgCommandRequests: await openRequests(world.admin.orgId, "command:register"),
     auditChainValid: (await world.service.verifyAuditChain(world.admin.orgId)).valid,
   };
 };
@@ -971,7 +1061,7 @@ export const driveSerialWrites =
 
 const append = (
   by: Author,
-  stream: StreamIndex,
+  stream: AppendStream,
   key: "k0" | "k1",
   autoRequest = false,
 ): WriteOp => ({ kind: "append", by, stream, key, autoRequest });
@@ -1031,6 +1121,35 @@ export const constructedHistories = [
           { kind: "attach", what: "artifact", stream: 1 },
           { kind: "attach", what: "member", stream: 1 },
           { kind: "redactSeed", stream: 1 },
+        ],
+      ],
+    }),
+  },
+  {
+    name: "refused appends ask for approval while their channel is deleted",
+    enters: ["request for approval overlaps the channel's deletion"],
+    build: (): WriteHistory => ({
+      rounds: [
+        [append("bot", 1, "k0", true)],
+        [
+          append("bot", 1, "k0", true),
+          { kind: "deleteChannel", stream: 1 },
+          append("bot", 1, "k1", true),
+        ],
+      ],
+    }),
+  },
+  {
+    name: "four first appends to an empty stream",
+    enters: ["first appends to a stream overlap"],
+    build: (): WriteHistory => ({
+      rounds: [
+        [grant(null)],
+        [
+          append("bot", 2, "k0"),
+          append("admin", 2, "k0"),
+          append("bot", 2, "k0"),
+          append("bot", 2, "k1"),
         ],
       ],
     }),

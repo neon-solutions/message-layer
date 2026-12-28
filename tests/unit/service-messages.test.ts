@@ -47,6 +47,22 @@ describe("service.appendMessage", () => {
     expect(c.messageId).toBe(a.messageId);
   });
 
+  test("rejects a malformed mention or command even under a key that was used before", async () => {
+    const { admin, channelId } = await bootstrapChannel();
+    const append = async (part: { type: "command" | "mention" | "text"; payload: { text?: string } }) =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [part],
+        idempotencyKey: "k",
+      });
+
+    await append({ type: "text", payload: { text: "hi" } });
+
+    await expect(append({ type: "mention", payload: {} })).rejects.toBeInstanceOf(ValidationError);
+    await expect(append({ type: "command", payload: {} })).rejects.toBeInstanceOf(ValidationError);
+  });
+
   test("rejects unknown part type", async () => {
     const { admin, channelId } = await bootstrapChannel();
     await expect(

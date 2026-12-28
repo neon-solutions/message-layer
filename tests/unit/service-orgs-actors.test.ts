@@ -30,13 +30,17 @@ describe("service.deleteOrg", () => {
   test("a write that overlaps the deletion leaves nothing behind", async () => {
     const { orgId, admin } = await bootstrapOrg(harness.service);
 
+    // Either may win. A registration that comes second finds no org to register in.
     const [deleted, registered] = await Promise.allSettled([
       harness.service.deleteOrg({ ...admin, scopes: ["org:admin"] }, orgId),
       harness.service.registerClient(admin, "https://client.example"),
     ]);
 
     expect(deleted.status).toBe("fulfilled");
-    expect(registered).toMatchObject({ status: "rejected", reason: expect.any(PermissionError) });
+
+    if (registered.status === "rejected") {
+      expect(registered.reason).toBeInstanceOf(PermissionError);
+    }
 
     for (const table of ["clients", "events", "audit_events"]) {
       const { rows } = await harness.db.query(`SELECT 1 FROM ${table} WHERE org_id=?`, [orgId]);

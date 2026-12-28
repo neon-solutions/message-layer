@@ -297,6 +297,26 @@ describe("memory plugin", () => {
     expect(after.body.units.length).toBe(0);
   });
 
+  test("a message that can't be indexed doesn't stop the ones after it", async () => {
+    const { admin } = await adminFor(h.service, "Unindexable");
+    const channelId = await h.service.createChannel(admin, "u", "public");
+    // Postgres text columns reject NUL; the message itself stores it escaped in JSON.
+    for (const [index, text] of ["a rollout\u0000note nobody can index", "the rollout starts on monday"].entries()) {
+      await h.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text } }],
+        idempotencyKey: `m-${index}`,
+      });
+    }
+
+    const found = await eventually(
+      () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
+      (r) => r.body.units.length > 0,
+    );
+    expect(found.body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on monday"]);
+  });
+
   test("redaction of one of multiple source messages keeps the unit (link removed)", async () => {
     const { admin } = await adminFor(h.service, "RedactMulti");
     const channelId = await h.service.createChannel(admin, "rm", "public");

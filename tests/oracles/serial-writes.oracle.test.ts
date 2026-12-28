@@ -32,16 +32,17 @@
  * The model (serial-writes.ts) applies one write to a small state. The check tries every order of
  * a round, keeps the states whose results equal the observed ones, and requires one of them to
  * equal the settled state; the next round starts from those. When several grants can pay, the
- * contract doesn't say which one does, so each is allowed. The four constructed histories put the
- * overlaps in one round: a contended last use, a retry beside its original, writes beside the
- * deletion of their channel, and each one-time write sent twice.
+ * contract doesn't say which one does, so each is allowed. The six constructed histories put the
+ * overlaps in one round: a contended last use, a retry beside its original, writes and requests
+ * for approval beside the deletion of their channel, the first appends to a stream, and each
+ * one-time write sent twice.
  *
  * PGlite runs one transaction at a time, so this file sees only checks made outside the
  * transaction. tests/postgres/serial-writes.test.ts runs the same histories, model and check on a
  * Postgres pool, where transactions overlap. Not in the histories: threads as append targets,
- * mentions and commands, which an append resolves before its transaction; revoking the capability
- * an admin call relies on while that call runs; expiry; and the order in which the in-process bus
- * delivers events.
+ * mentions and commands; revoking the capability an admin call relies on while that call waits,
+ * which tests/postgres/withdrawn-authority.test.ts covers; expiry; and the order in which the
+ * in-process bus delivers events.
  */
 import type { Observation } from "@tanstack/oracles";
 import { oracleProperty } from "@tanstack/oracles";
@@ -82,14 +83,14 @@ const corrupt =
         : observation,
     );
 
-const inFirstStream =
-  (change: Record<string, unknown>) =>
+const inStream =
+  (position: number, change: Record<string, unknown>) =>
   (settled: unknown): unknown =>
     Predicate.isObject(settled) && "streams" in settled && Array.isArray(settled.streams)
       ? {
           ...settled,
           streams: settled.streams.map((stream, index) =>
-            index === 0 ? { ...stream, ...change } : stream,
+            index === position ? { ...stream, ...change } : stream,
           ),
         }
       : settled;
@@ -109,7 +110,9 @@ oracleProperty({
     "src/core/messages.ts#redactMessageOp",
     "src/core/messages-write.ts#nextSeqTx",
     "src/core/messages-write.ts#findReplayedMessage",
+    "src/core/messages-write.ts#requestCapabilityInTx",
     "src/core/messages-write.ts#insertMessageInTx",
+    "src/core/messages-write.ts#appendMessageInTx",
     "src/core/channels-delete.ts#purgeChannelStreamTables",
     "src/core/channels-delete.ts#deleteChannelRowsInTx",
     "src/core/db.ts#runOrgTransaction",
@@ -131,18 +134,40 @@ oracleProperty({
       name: "rejects two appends paid by one use",
       law: "ml-serial-writes",
       history: { constructed: "four appends contend for one use across two channels" },
-      corrupt: corrupt(outcomesAt(1), () => ["appended 2", "appended 2", "requested", "denied"]),
+      corrupt: corrupt(outcomesAt(1), () => [
+        "appended 2 r1.0",
+        "appended 2 r1.1",
+        "requested",
+        "denied",
+      ]),
     },
     {
       name: "rejects a retry that is denied",
       law: "ml-serial-writes",
       history: { constructed: "a retry overlaps the append that spends the last use" },
       corrupt: corrupt(outcomesAt(1), () => [
-        "appended 2",
+        "appended 2 r1.0",
         "denied",
-        "replayed 2",
-        "appended 3",
+        "replayed 2 r1.0",
+        "appended 3 r1.3",
       ]),
+    },
+    {
+      name: "rejects a retry that names another message",
+      law: "ml-serial-writes",
+      history: { constructed: "a retry overlaps the append that spends the last use" },
+      corrupt: corrupt(outcomesAt(1), () => [
+        "appended 2 r1.0",
+        "replayed 2 r1.3",
+        "replayed 2 r1.0",
+        "appended 3 r1.3",
+      ]),
+    },
+    {
+      name: "rejects an open request for a deleted channel",
+      law: "ml-serial-writes",
+      history: { constructed: "refused appends ask for approval while their channel is deleted" },
+      corrupt: corrupt(settledAt(1), inStream(1, { appendRequests: 1 })),
     },
     {
       name: "rejects a forked audit chain",
@@ -156,13 +181,13 @@ oracleProperty({
       name: "rejects a row left in a deleted channel",
       law: "ml-serial-writes",
       history: { constructed: "every write to a channel overlaps its deletion" },
-      corrupt: corrupt(settledAt(0), inFirstStream({ threads: 1 })),
+      corrupt: corrupt(settledAt(0), inStream(0, { threads: 1 })),
     },
     {
       name: "rejects a second redaction event for one message",
       law: "ml-serial-writes",
       history: { constructed: "each one-time write runs twice at once" },
-      corrupt: corrupt(settledAt(1), inFirstStream({ auditedRedactions: 2 })),
+      corrupt: corrupt(settledAt(1), inStream(0, { auditedRedactions: 2 })),
     },
   ],
 });

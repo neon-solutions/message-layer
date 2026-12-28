@@ -83,6 +83,24 @@ describe("resolvePermissionRequest approval modes", () => {
     expect(again.requestId).not.toBe(denied.requestId);
   });
 
+  test("asking for command:invoke doesn't spend the append grant", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel();
+    const bot = await principalFor(harness.service, orgId, "bot", "agent");
+    await harness.service.createGrant(admin, bot.actorId, "channel", channelId, "message:append", null, {}, 1);
+
+    const denied = await harness.service.appendMessage(bot, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [{ type: "command", payload: { command: "deploy" } }],
+      idempotencyKey: "deploy-1",
+      autoRequestOnDeny: true,
+    });
+    expect(denied).toMatchObject({ denied: true, capability: "command:invoke" });
+
+    const [grant] = await harness.service.listActorEffectiveGrants(admin, bot.actorId);
+    expect(grant).toMatchObject({ capability: "message:append", remainingUses: 1 });
+  });
+
   test("approve with expiresAt: grant stops working after the timestamp passes", async () => {
     const { orgId, admin, channelId } = await bootstrapChannel();
     const bot = await principalFor(harness.service, orgId, "bot", "agent");

@@ -280,36 +280,33 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
     yield* deps.privacy.assertOrgActor(principal);
 
     const resolvedReason = reason ?? "";
-    const row = yield* loadArtifactRow(deps.db, principal.orgId, artifactId);
-
-    if (row.deleted) {
-      return;
-    }
-
-    const hasAdmin = yield* deps.grants.hasGrant({
-      principal,
-      capability: "artifact:admin",
-      resourceType: row.streamType,
-      resourceId: row.streamId,
-    });
-
-    if (row.createdByActorId !== principal.actorId && !hasAdmin) {
-      return yield* PermissionDeniedError.make({
-        message: "missing artifact:admin",
-        capability: "artifact:admin",
-        resourceType: row.streamType,
-        resourceId: row.streamId,
-      });
-    }
-
     const deletedAt = yield* deps.clockId.nowIso;
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        const current = yield* loadArtifactRow(tx, principal.orgId, artifactId);
+        const row = yield* loadArtifactRow(tx, principal.orgId, artifactId);
 
-        if (current.deleted) {
+        if (row.deleted) {
           return [];
+        }
+
+        const hasAdmin = yield* deps.grants.hasGrant(
+          {
+            principal,
+            capability: "artifact:admin",
+            resourceType: row.streamType,
+            resourceId: row.streamId,
+          },
+          tx,
+        );
+
+        if (row.createdByActorId !== principal.actorId && !hasAdmin) {
+          return yield* PermissionDeniedError.make({
+            message: "missing artifact:admin",
+            capability: "artifact:admin",
+            resourceType: row.streamType,
+            resourceId: row.streamId,
+          });
         }
 
         yield* tx.query(

@@ -173,9 +173,6 @@ export const updateCursorOp = (deps: MessageDeps) =>
     }
 
     const streamType = yield* deps.privacy.inferStreamType(streamId);
-
-    yield* deps.privacy.assertStreamReadable(principal, streamId, streamType);
-
     const cursorId = yield* deps.clockId.nextId;
     const now = yield* deps.clockId.nowIso;
 

@@ -223,47 +223,53 @@ const deleteCommandOp = (deps: CommandDeps) =>
   Effect.fn("commands.delete")(function* (principal: Principal, commandId: string) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const row = yield* deps.db.queryRowOne(
-      "SELECT id,org_id,channel_id,owner_actor_id,name FROM registered_commands WHERE id=?",
-      [commandId],
-      DeleteCommandRowSchema,
-    );
-
-    if (row === null) {
-      return yield* ResourceNotFoundError.make({ message: `command not found: ${commandId}` });
-    }
-
-    if (row.org_id !== principal.orgId) {
-      return yield* PermissionDeniedError.make({ message: "command not in principal org" });
-    }
-
-    const isOwner = row.owner_actor_id === principal.actorId;
-
-    const hasGrantAdmin = yield* deps.grants.hasGrant({
-      principal,
-      capability: "grant:create",
-      resourceType: "org",
-      resourceId: principal.orgId,
-    });
-
-    const hasChannelAdmin =
-      row.channel_id === null
-        ? false
-        : yield* deps.grants.hasGrant({
-            principal,
-            capability: "channel:admin",
-            resourceType: "channel",
-            resourceId: row.channel_id,
-          });
-
-    if (!isOwner && !hasGrantAdmin && !hasChannelAdmin) {
-      return yield* PermissionDeniedError.make({
-        message: "must be command owner or admin to delete a command",
-      });
-    }
-
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const row = yield* tx.queryRowOne(
+          "SELECT id,org_id,channel_id,owner_actor_id,name FROM registered_commands WHERE id=?",
+          [commandId],
+          DeleteCommandRowSchema,
+        );
+
+        if (row === null) {
+          return yield* ResourceNotFoundError.make({ message: `command not found: ${commandId}` });
+        }
+
+        if (row.org_id !== principal.orgId) {
+          return yield* PermissionDeniedError.make({ message: "command not in principal org" });
+        }
+
+        const isOwner = row.owner_actor_id === principal.actorId;
+
+        const hasGrantAdmin = yield* deps.grants.hasGrant(
+          {
+            principal,
+            capability: "grant:create",
+            resourceType: "org",
+            resourceId: principal.orgId,
+          },
+          tx,
+        );
+
+        const hasChannelAdmin =
+          row.channel_id === null
+            ? false
+            : yield* deps.grants.hasGrant(
+                {
+                  principal,
+                  capability: "channel:admin",
+                  resourceType: "channel",
+                  resourceId: row.channel_id,
+                },
+                tx,
+              );
+
+        if (!isOwner && !hasGrantAdmin && !hasChannelAdmin) {
+          return yield* PermissionDeniedError.make({
+            message: "must be command owner or admin to delete a command",
+          });
+        }
+
         yield* tx.query("UPDATE registered_commands SET status='disabled' WHERE id=?", [commandId]);
 
         return yield* deps.emitter.emit(tx, {

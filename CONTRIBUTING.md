@@ -96,7 +96,7 @@ tests/
   unit/                 Per-function tests against real PGlite
   e2e/                  Full-stack tests across HTTP + WS + plugins
   oracles/              Property tests that compare the core with a small model (@tanstack/oracles)
-  postgres/             The concurrency oracle on a real Postgres server
+  postgres/             Overlapping transactions on a real Postgres server
 
 clients/
   terminal/             Interactive REPL and smoke-test runner

@@ -9,7 +9,7 @@ import {
 import type { ChannelDeps } from "./channels-threads.js";
 import { RuntimeClockId } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
-import type { SqlReader } from "./db.js";
+import type { SqlTransaction } from "./db.js";
 import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
@@ -21,36 +21,39 @@ import type { ChannelMemberSummary, ChannelSummary, ThreadSummary } from "./type
 
 const OrgIdRowSchema = Schema.Struct({ org_id: Schema.String });
 
-const loadExistingChannel = (deps: ChannelDeps, channelId: string, reader?: SqlReader) =>
+const assertChannelAdmin = (
+  deps: ChannelDeps,
+  tx: SqlTransaction,
+  {
+    principal,
+    channelId,
+    allowSelfActorId,
+  }: {
+    readonly principal: Principal;
+    readonly channelId: string;
+    readonly allowSelfActorId?: string;
+  },
+) =>
   Effect.gen(function* () {
-    const channel = yield* deps.privacy.loadChannel(channelId, reader);
+    const channel = yield* deps.privacy.loadChannel(channelId, tx);
 
     if (channel === null) {
       return yield* ResourceNotFoundError.make({ message: `channel not found: ${channelId}` });
     }
 
-    return channel;
-  });
-
-const assertChannelAdmin = (
-  deps: ChannelDeps,
-  principal: Principal,
-  channelId: string,
-  allowSelfActorId?: string,
-) =>
-  Effect.gen(function* () {
-    const channel = yield* loadExistingChannel(deps, channelId);
-
     if (channel.orgId !== principal.orgId) {
       return yield* PermissionDeniedError.make({ message: "channel not in principal org" });
     }
 
-    const hasAdminGrant = yield* deps.grants.hasGrant({
-      principal,
-      capability: "channel:admin",
-      resourceType: "channel",
-      resourceId: channelId,
-    });
+    const hasAdminGrant = yield* deps.grants.hasGrant(
+      {
+        principal,
+        capability: "channel:admin",
+        resourceType: "channel",
+        resourceId: channelId,
+      },
+      tx,
+    );
 
     const isSelf = allowSelfActorId !== undefined && principal.actorId === allowSelfActorId;
 
@@ -62,8 +65,6 @@ const assertChannelAdmin = (
         resourceId: channelId,
       });
     }
-
-    return channel;
   });
 
 const createChannelOp = (deps: ChannelDeps) =>
@@ -78,22 +79,6 @@ const createChannelOp = (deps: ChannelDeps) =>
 
     if (name.length === 0) {
       return yield* ValidationFailedError.make({ message: "name is required" });
-    }
-
-    const canCreate = yield* deps.grants.hasGrant({
-      principal,
-      capability: "channel:create",
-      resourceType: "org",
-      resourceId: principal.orgId,
-    });
-
-    if (!canCreate) {
-      return yield* PermissionDeniedError.make({
-        message: "missing channel:create",
-        capability: "channel:create",
-        resourceType: "org",
-        resourceId: principal.orgId,
-      });
     }
 
     const channelId = yield* deps.clockId.nextId;
@@ -165,10 +150,9 @@ const createChannelOp = (deps: ChannelDeps) =>
 const deleteChannelOp = (deps: ChannelDeps) =>
   Effect.fn("channels.delete")(function* (principal: Principal, channelId: string) {
     yield* deps.privacy.assertOrgActor(principal);
-    yield* assertChannelAdmin(deps, principal, channelId);
 
     const outcome = yield* deps.db.orgTx(principal.orgId, (tx) =>
-      loadExistingChannel(deps, channelId, tx).pipe(
+      assertChannelAdmin(deps, tx, { principal, channelId }).pipe(
         Effect.andThen(deleteChannelRowsInTx(deps, tx, principal, channelId)),
       ),
     );
@@ -195,21 +179,6 @@ const addChannelMemberOp = (deps: ChannelDeps) =>
     role?: string,
   ) {
     yield* deps.privacy.assertOrgActor(principal);
-    yield* assertChannelAdmin(deps, principal, channelId);
-
-    const actor = yield* deps.db.queryRowOne(
-      "SELECT org_id FROM actors WHERE id=?",
-      [actorId],
-      OrgIdRowSchema,
-    );
-
-    if (actor === null) {
-      return yield* ResourceNotFoundError.make({ message: `actor not found: ${actorId}` });
-    }
-
-    if (actor.org_id !== principal.orgId) {
-      return yield* ValidationFailedError.make({ message: "actor is not in principal org" });
-    }
 
     const memberRole = role ?? "member";
     const membershipId = yield* deps.clockId.nextId;
@@ -217,7 +186,21 @@ const addChannelMemberOp = (deps: ChannelDeps) =>
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        yield* loadExistingChannel(deps, channelId, tx);
+        yield* assertChannelAdmin(deps, tx, { principal, channelId });
+
+        const actor = yield* tx.queryRowOne(
+          "SELECT org_id FROM actors WHERE id=?",
+          [actorId],
+          OrgIdRowSchema,
+        );
+
+        if (actor === null) {
+          return yield* ResourceNotFoundError.make({ message: `actor not found: ${actorId}` });
+        }
+
+        if (actor.org_id !== principal.orgId) {
+          return yield* ValidationFailedError.make({ message: "actor is not in principal org" });
+        }
 
         yield* tx.query(
           `INSERT INTO memberships(id,org_id,actor_id,channel_id,role,metadata_json,created_at)
@@ -253,11 +236,14 @@ const removeChannelMemberOp = (deps: ChannelDeps) =>
     actorId: string,
   ) {
     yield* deps.privacy.assertOrgActor(principal);
-    yield* assertChannelAdmin(deps, principal, channelId, actorId);
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        yield* loadExistingChannel(deps, channelId, tx);
+        yield* assertChannelAdmin(deps, tx, {
+          principal,
+          channelId,
+          allowSelfActorId: actorId,
+        });
 
         yield* tx.query("DELETE FROM memberships WHERE org_id=? AND actor_id=? AND channel_id=?", [
           principal.orgId,

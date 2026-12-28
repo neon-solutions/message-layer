@@ -1,6 +1,7 @@
 import { Context, Effect, Layer, Schema } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
+import type { SqlTransaction } from "./db.js";
 import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
@@ -15,6 +16,7 @@ import { PrivacyService } from "./privacy.js";
 import type { Principal } from "./schemas.js";
 import type {
   ApprovalOptions,
+  DomainEvent,
   OpenPermissionRequestRecord,
   PermissionRequestContext,
   PermissionRequestRecord,
@@ -48,8 +50,52 @@ export type ResolvePermissionRequestInput = {
   readonly options?: ApprovalOptions;
 };
 
-const createRequestOp = (deps: RequestDeps) =>
-  Effect.fn("permission_requests.create")(function* (input: CreatePermissionRequestInput) {
+/** Opens a request as part of a write that has already decided to ask for one. */
+const insertRequestInTxOp = (deps: RequestDeps) =>
+  Effect.fn("permission_requests.insert_in_tx")(function* (
+    tx: SqlTransaction,
+    input: CreatePermissionRequestInput,
+  ) {
+    const requestId = yield* deps.clockId.nextId;
+    const now = yield* deps.clockId.nowIso;
+    const context = input.context ?? {};
+
+    yield* tx.query(
+      "INSERT INTO permission_requests(id,org_id,actor_id,action,resource_type,resource_id,status,request_context_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+      [
+        requestId,
+        input.principal.orgId,
+        input.principal.actorId,
+        input.action,
+        input.resourceType,
+        input.resourceId,
+        "open",
+        stableJson(context),
+        now,
+      ],
+    );
+
+    const event = yield* deps.emitter.emit(tx, {
+      orgId: input.principal.orgId,
+      eventType: "permission_request.created",
+      payload: {
+        orgId: input.principal.orgId,
+        requestId,
+        actorId: input.principal.actorId,
+        action: input.action,
+        resourceType: input.resourceType,
+        resourceId: input.resourceId,
+        context,
+      },
+    });
+
+    return { requestId, event };
+  });
+
+const createRequestOp = (deps: RequestDeps) => {
+  const insertRequestInTx = insertRequestInTxOp(deps);
+
+  return Effect.fn("permission_requests.create")(function* (input: CreatePermissionRequestInput) {
     yield* deps.privacy.assertOrgActor(input.principal);
 
     if (input.action.length === 0 || input.resourceType.length === 0) {
@@ -58,90 +104,67 @@ const createRequestOp = (deps: RequestDeps) =>
       });
     }
 
-    const requestId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
-    const context = input.context ?? {};
-
-    const event = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
-      Effect.gen(function* () {
-        yield* tx.query(
-          "INSERT INTO permission_requests(id,org_id,actor_id,action,resource_type,resource_id,status,request_context_json,created_at) VALUES (?,?,?,?,?,?,?,?,?)",
-          [
-            requestId,
-            input.principal.orgId,
-            input.principal.actorId,
-            input.action,
-            input.resourceType,
-            input.resourceId,
-            "open",
-            stableJson(context),
-            now,
-          ],
-        );
-
-        return yield* deps.emitter.emit(tx, {
-          orgId: input.principal.orgId,
-          eventType: "permission_request.created",
-          payload: {
-            orgId: input.principal.orgId,
-            requestId,
-            actorId: input.principal.actorId,
-            action: input.action,
-            resourceType: input.resourceType,
-            resourceId: input.resourceId,
-            context,
-          },
-        });
-      }),
+    const { requestId, event } = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
+      insertRequestInTx(tx, input),
     );
 
     yield* deps.bus.publish(event);
 
     return requestId;
   });
+};
 
 const resolveRequestOp = (deps: RequestDeps) =>
   Effect.fn("permission_requests.resolve")(function* (input: ResolvePermissionRequestInput) {
     yield* deps.privacy.assertOrgActor(input.principal);
-    yield* deps.grants.requireGrantCreate(input.principal);
 
-    const req = yield* deps.db.queryRowOne(
-      "SELECT id,actor_id,action,resource_type,resource_id,status,request_context_json,created_at,resolved_at,grant_id FROM permission_requests WHERE id=? AND org_id=?",
-      [input.requestId, input.principal.orgId],
-      FullRequestRowSchema,
+    const { result, events } = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
+      Effect.gen(function* () {
+        yield* deps.grants.requireGrantCreate(input.principal, tx);
+
+        const req = yield* tx.queryRowOne(
+          "SELECT id,actor_id,action,resource_type,resource_id,status,request_context_json,created_at,resolved_at,grant_id FROM permission_requests WHERE id=? AND org_id=?",
+          [input.requestId, input.principal.orgId],
+          FullRequestRowSchema,
+        );
+
+        if (req === null) {
+          return yield* ResourceNotFoundError.make({
+            message: `permission request not found: ${input.requestId}`,
+          });
+        }
+
+        if (req.status !== "open") {
+          return yield* ValidationFailedError.make({ message: "request not open" });
+        }
+
+        const options = input.options ?? {};
+        const notes = options.notes ?? "";
+
+        if (req.action === "command:register") {
+          return yield* resolveCommandRegisterRequest(deps, tx, {
+            principal: input.principal,
+            requestId: input.requestId,
+            approve: input.approve,
+            notes,
+            context: parseJsonRecord(req.request_context_json),
+          });
+        }
+
+        return yield* resolveStandardRequest(deps, tx, {
+          principal: input.principal,
+          requestId: input.requestId,
+          approve: input.approve,
+          notes,
+          options,
+          req,
+        });
+      }),
     );
 
-    if (req === null) {
-      return yield* ResourceNotFoundError.make({
-        message: `permission request not found: ${input.requestId}`,
-      });
-    }
+    yield* deps.bus.publishAll(events);
 
-    if (req.status !== "open") {
-      return yield* ValidationFailedError.make({ message: "request not open" });
-    }
-
-    const options = input.options ?? {};
-    const notes = options.notes ?? "";
-
-    if (req.action === "command:register") {
-      return yield* resolveCommandRegisterRequest(deps, {
-        principal: input.principal,
-        requestId: input.requestId,
-        approve: input.approve,
-        notes,
-        context: parseJsonRecord(req.request_context_json),
-      });
-    }
-
-    return yield* resolveStandardRequest(deps, {
-      principal: input.principal,
-      requestId: input.requestId,
-      approve: input.approve,
-      notes,
-      options,
-      req,
-    });
+    return result;
   });
 
 const listOpenRequestsOp = (deps: RequestDeps) =>
@@ -239,6 +262,13 @@ const getRequestOp = (deps: RequestDeps) =>
   });
 
 export type PermissionRequestApi = {
+  readonly insertRequestInTx: (
+    tx: SqlTransaction,
+    input: CreatePermissionRequestInput,
+  ) => Effect.Effect<
+    { readonly requestId: string; readonly event: DomainEvent },
+    ValidationFailedError | DatabaseError
+  >;
   readonly createPermissionRequest: (
     input: CreatePermissionRequestInput,
   ) => Effect.Effect<string, PermissionDeniedError | ValidationFailedError | DatabaseError>;
@@ -278,6 +308,7 @@ export class PermissionRequestService extends Context.Service<
     const deps = { db, clockId, bus, emitter, privacy, grants };
 
     return {
+      insertRequestInTx: insertRequestInTxOp(deps),
       createPermissionRequest: createRequestOp(deps),
       resolvePermissionRequest: resolveRequestOp(deps),
       listOpenPermissionRequests: listOpenRequestsOp(deps),

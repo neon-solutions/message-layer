@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 import type { RuntimeClockIdApi } from "./clock-id.js";
-import type { DatabaseApi, SqlTransaction } from "./db.js";
+import type { DatabaseApi, SqlReader, SqlTransaction } from "./db.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { PrivacyApi } from "./privacy.js";
@@ -120,14 +120,17 @@ export const insertGrantInTxOp = (emitter: EventEmitterApi) =>
   });
 
 export const hasGrantOp = (deps: GrantDeps) =>
-  Effect.fn("grants.has_grant")(function* (input: GrantLookupInput) {
+  Effect.fn("grants.has_grant")(function* (
+    input: GrantLookupInput,
+    reader: SqlReader = deps.db,
+  ) {
     if (input.principal.scopes.includes(input.capability)) {
       return true;
     }
 
     const now = yield* deps.clockId.nowIso;
 
-    const row = yield* deps.db.queryOne(
+    const row = yield* reader.queryOne(
       `SELECT 1 FROM grants
        WHERE org_id=? AND actor_id=? AND capability=? AND resource_type=? AND active=1
          AND (resource_id IS NULL OR resource_id=?)
@@ -214,13 +217,19 @@ export const consumeGrantInTxOp = (deps: GrantDeps) =>
 export const requireGrantCreateOp = (deps: GrantDeps) => {
   const hasGrant = hasGrantOp(deps);
 
-  return Effect.fn("grants.require_grant_create")(function* (principal: Principal) {
-    const allowed = yield* hasGrant({
-      principal,
-      capability: "grant:create",
-      resourceType: "org",
-      resourceId: principal.orgId,
-    });
+  return Effect.fn("grants.require_grant_create")(function* (
+    principal: Principal,
+    reader?: SqlReader,
+  ) {
+    const allowed = yield* hasGrant(
+      {
+        principal,
+        capability: "grant:create",
+        resourceType: "org",
+        resourceId: principal.orgId,
+      },
+      reader,
+    );
 
     if (!allowed) {
       return yield* PermissionDeniedError.make({
@@ -239,66 +248,71 @@ export const createGrantOp = (deps: GrantDeps) => {
 
   return Effect.fn("grants.create")(function* (input: CreateGrantInput) {
     yield* deps.privacy.assertOrgActor(input.principal);
-    yield* requireGrantCreate(input.principal);
 
-    if (
-      input.actorId.length === 0 ||
-      input.resourceType.length === 0 ||
-      input.capability.length === 0
-    ) {
-      return yield* ValidationFailedError.make({
-        message: "actorId, resourceType, capability required",
-      });
-    }
+    const created = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
+      Effect.gen(function* () {
+        yield* requireGrantCreate(input.principal, tx);
 
-    const grantee = yield* deps.db.queryOne("SELECT 1 FROM actors WHERE id=? AND org_id=?", [
-      input.actorId,
-      input.principal.orgId,
-    ]);
+        if (
+          input.actorId.length === 0 ||
+          input.resourceType.length === 0 ||
+          input.capability.length === 0
+        ) {
+          return yield* ValidationFailedError.make({
+            message: "actorId, resourceType, capability required",
+          });
+        }
 
-    if (grantee === null) {
-      return yield* PermissionDeniedError.make({
-        message: "grantee actor is not in principal org",
-      });
-    }
+        const grantee = yield* tx.queryOne("SELECT 1 FROM actors WHERE id=? AND org_id=?", [
+          input.actorId,
+          input.principal.orgId,
+        ]);
 
-    const limits = yield* normalizeGrantLimits({
-      expiresAt: input.expiresAt ?? null,
-      maxUses: input.maxUses ?? null,
-    });
+        if (grantee === null) {
+          return yield* PermissionDeniedError.make({
+            message: "grantee actor is not in principal org",
+          });
+        }
 
-    const grantId = yield* deps.clockId.nextId;
-    const createdAt = yield* deps.clockId.nowIso;
+        const limits = yield* normalizeGrantLimits({
+          expiresAt: input.expiresAt ?? null,
+          maxUses: input.maxUses ?? null,
+        });
 
-    const event = yield* deps.db.orgTx(input.principal.orgId, (tx) =>
-      insertGrant(tx, {
-        grantId,
-        orgId: input.principal.orgId,
-        actorId: input.actorId,
-        resourceType: input.resourceType,
-        resourceId: input.resourceId,
-        capability: input.capability,
-        expiresAt: limits.normalizedExpiresAt,
-        constraints: input.constraints ?? {},
-        maxUses: limits.maxUses,
-        createdByActorId: input.principal.actorId,
-        createdAt,
+        const id = yield* deps.clockId.nextId;
+        const createdAt = yield* deps.clockId.nowIso;
+
+        const event = yield* insertGrant(tx, {
+          grantId: id,
+          orgId: input.principal.orgId,
+          actorId: input.actorId,
+          resourceType: input.resourceType,
+          resourceId: input.resourceId,
+          capability: input.capability,
+          expiresAt: limits.normalizedExpiresAt,
+          constraints: input.constraints ?? {},
+          maxUses: limits.maxUses,
+          createdByActorId: input.principal.actorId,
+          createdAt,
+        });
+
+        return { id, event };
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publish(created.event);
 
-    return grantId;
+    return created.id;
   });
 };
 
-const assertActorInPrincipalOrg = (deps: GrantDeps, principal: Principal, actorId: string) =>
+const assertActorInPrincipalOrg = (db: SqlReader, principal: Principal, actorId: string) =>
   Effect.gen(function* () {
     if (actorId.length === 0) {
       return yield* ValidationFailedError.make({ message: "actorId is required" });
     }
 
-    const targetActor = yield* deps.db.queryRowOne(
+    const targetActor = yield* db.queryRowOne(
       "SELECT org_id FROM actors WHERE id=?",
       [actorId],
       OrgIdRowSchema,
@@ -322,12 +336,13 @@ export const revokeGrantOp = (deps: GrantDeps) => {
     reason?: string,
   ) {
     yield* deps.privacy.assertOrgActor(principal);
-    yield* requireGrantCreate(principal);
 
     const now = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        yield* requireGrantCreate(principal, tx);
+
         const revoked = yield* tx.queryRowOne(
           "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE id=? AND org_id=? RETURNING id",
           [now, principal.actorId, reason ?? "", grantId, principal.orgId],
@@ -364,13 +379,14 @@ export const revokeAllGrantsForActorOp = (deps: GrantDeps) => {
     reason?: string,
   ) {
     yield* deps.privacy.assertOrgActor(principal);
-    yield* requireGrantCreate(principal);
-    yield* assertActorInPrincipalOrg(deps, principal, actorId);
 
     const now = yield* deps.clockId.nowIso;
 
     const { ids, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        yield* requireGrantCreate(principal, tx);
+        yield* assertActorInPrincipalOrg(tx, principal, actorId);
+
         const revoked = yield* tx.queryRows(
           "UPDATE grants SET active=0, revoked_at=?, revoked_by_actor_id=?, revocation_reason=? WHERE org_id=? AND actor_id=? AND active=1 RETURNING id",
           [now, principal.actorId, reason ?? "", principal.orgId, actorId],
@@ -411,7 +427,7 @@ export const listActorEffectiveGrantsOp = (deps: GrantDeps) => {
   return Effect.fn("grants.list_effective")(function* (principal: Principal, actorId: string) {
     yield* deps.privacy.assertOrgActor(principal);
     yield* requireGrantCreate(principal);
-    yield* assertActorInPrincipalOrg(deps, principal, actorId);
+    yield* assertActorInPrincipalOrg(deps.db, principal, actorId);
 
     const now = yield* deps.clockId.nowIso;
 

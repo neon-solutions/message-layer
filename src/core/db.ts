@@ -145,7 +145,9 @@ const runTransaction = <A, E>(
     (acquired) => {
       const tx = wrapDbClient(acquired.client);
 
-      return tx.query("BEGIN").pipe(
+      // Under a stricter server default, a transaction that waited for the org would go on reading
+      // the state from before its wait.
+      return tx.query("BEGIN ISOLATION LEVEL READ COMMITTED").pipe(
         Effect.andThen(fn(tx)),
         Effect.tap(() => tx.query("COMMIT")),
         Effect.onError(() =>

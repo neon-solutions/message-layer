@@ -1,25 +1,19 @@
-import { Context, Effect, Layer, Predicate, Schema } from "effect";
+import { Context, Effect, Layer, Schema } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
 import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
-import {
-  buildAppendRequestContext,
-  buildCommandInvokeRequestContext,
-  collectCommandParts,
-  collectMentionParts,
-} from "./messages-parts.js";
-import type { CommandPartInput } from "./messages-parts.js";
+import { parseMessageTargets } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
 import type { MessageDeps } from "./messages-read.js";
-import { findReplayedMessage, insertMessageInTx } from "./messages-write.js";
+import { appendMessageInTx } from "./messages-write.js";
 import { PermissionRequestService } from "./permission-requests.js";
 import { PrivacyService, decodeStreamType } from "./privacy.js";
 import { formatSchemaError, MessagePartSchema, StreamTypeSchema } from "./schemas.js";
-import type { MessagePart, Principal, StreamType } from "./schemas.js";
+import type { Principal, StreamType } from "./schemas.js";
 import type {
   AppendMessageInput,
   AppendMessageResult,
@@ -39,39 +33,6 @@ const RedactRowSchema = Schema.Struct({
   actor_id: Schema.String,
   redacted: Schema.Finite,
 });
-
-/** Opens the permission request that `autoRequestOnDeny` asks for in place of a denial. */
-const requestAppendCapability = (
-  deps: MessageDeps,
-  capability: string,
-  params: {
-    readonly principal: Principal;
-    readonly input: AppendMessageInput;
-    readonly streamType: StreamType;
-    readonly parts: readonly MessagePart[];
-    readonly commands: readonly CommandPartInput[];
-  },
-) =>
-  deps.requests
-    .createPermissionRequest({
-      principal: params.principal,
-      action: capability,
-      resourceType: params.streamType,
-      resourceId: params.input.streamId,
-      context:
-        capability === "message:append"
-          ? buildAppendRequestContext(params.input, params.parts)
-          : buildCommandInvokeRequestContext(params.input, params.commands),
-    })
-    .pipe(
-      Effect.map((requestId) => ({
-        denied: true as const,
-        requestId,
-        capability,
-        resourceType: params.streamType,
-        resourceId: params.input.streamId,
-      })),
-    );
 
 const validateAppendInput = (input: AppendMessageInput) =>
   Effect.gen(function* () {
@@ -103,7 +64,7 @@ const validateAppendInput = (input: AppendMessageInput) =>
       return yield* ValidationFailedError.make({ message: "parts must be non-empty" });
     }
 
-    return { streamType, parts };
+    return { streamType, parts, targets: yield* parseMessageTargets(parts) };
   });
 
 const appendMessageOp = (deps: MessageDeps) =>
@@ -116,43 +77,15 @@ const appendMessageOp = (deps: MessageDeps) =>
   > {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const { streamType, parts } = yield* validateAppendInput(input);
+    const validated = yield* validateAppendInput(input);
 
-    const resolved = yield* deps.privacy.assertStreamReadable(
-      principal,
-      input.streamId,
-      streamType,
+    const { result, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
+      appendMessageInTx(deps, tx, { principal, input, ...validated }),
     );
 
-    // A replay returns the original message even when its commands no longer resolve.
-    const replayed = yield* findReplayedMessage(deps.db, principal, input);
+    yield* deps.bus.publishAll(events);
 
-    if (replayed !== null) {
-      return replayed;
-    }
-
-    const mentions = yield* collectMentionParts({
-      db: deps.db,
-      privacy: deps.privacy,
-      principal,
-      resolved,
-      parts,
-    });
-
-    const commands = yield* collectCommandParts(deps.db, principal, resolved.channelId, parts);
-    const append = { principal, input, streamType, parts, mentions, commands };
-
-    return yield* deps.db
-      .orgTx(principal.orgId, (tx) => insertMessageInTx(deps, tx, append))
-      .pipe(
-        Effect.tap((outcome) => deps.bus.publishAll(outcome.events)),
-        Effect.map((outcome): AppendMessageResult => outcome.result),
-        Effect.catchTag("PermissionDeniedError", (error) =>
-          input.autoRequestOnDeny === true && Predicate.isString(error.capability)
-            ? requestAppendCapability(deps, error.capability, append)
-            : Effect.fail(error),
-        ),
-      );
+    return result;
   });
 
 const redactMessageOp = (deps: MessageDeps) =>

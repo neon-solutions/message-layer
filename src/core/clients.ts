@@ -88,29 +88,30 @@ const recordMemoryPromotionOp = (deps: ClientDeps) =>
 
     const streamType = yield* decodeStreamType(input.sourceStreamType);
 
-    yield* deps.privacy.assertStreamReadable(principal, input.sourceStreamId, streamType);
-
-    const canPromote = yield* deps.grants.hasGrant({
-      principal,
-      capability: "memory:promote",
-      resourceType: "org",
-      resourceId: principal.orgId,
-    });
-
-    if (!canPromote) {
-      return yield* PermissionDeniedError.make({
-        message: "missing memory:promote",
-        capability: "memory:promote",
-        resourceType: "org",
-        resourceId: principal.orgId,
-      });
-    }
-
     const promotedAt = yield* deps.clockId.nowIso;
 
     const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
         yield* deps.privacy.assertStreamReadable(principal, input.sourceStreamId, streamType, tx);
+
+        const canPromote = yield* deps.grants.hasGrant(
+          {
+            principal,
+            capability: "memory:promote",
+            resourceType: "org",
+            resourceId: principal.orgId,
+          },
+          tx,
+        );
+
+        if (!canPromote) {
+          return yield* PermissionDeniedError.make({
+            message: "missing memory:promote",
+            capability: "memory:promote",
+            resourceType: "org",
+            resourceId: principal.orgId,
+          });
+        }
 
         return yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
