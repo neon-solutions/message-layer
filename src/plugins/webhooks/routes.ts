@@ -6,6 +6,7 @@ import { parsePrincipalHeader } from "../../http/helpers.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { PermissionError, ValidationError } from "../../types.js";
 import type { Principal } from "../../types.js";
+import { hasOrgCapability } from "../org-capability.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 import { BlockedEndpointError, assertWebhookEndpointSafe } from "../webhook-ssrf-guard.js";
 import type { WebhookEndpointCheckOptions } from "../webhook-ssrf-guard.js";
@@ -19,18 +20,6 @@ import {
   decodeQueryOrThrow,
   parseEventTypes,
 } from "./schemas.js";
-
-const hasCapability = async (
-  principal: Principal,
-  capability: "webhook:subscribe" | "webhook:read",
-  ctx: PluginRuntimeContext,
-): Promise<boolean> => {
-  if (principal.scopes.includes(capability)) {
-    return true;
-  }
-
-  return ctx.service.checkGrant(principal.orgId, principal.actorId, capability);
-};
 
 const assertPrincipalInOrg = async (
   principal: Principal,
@@ -99,8 +88,8 @@ const handleCreateSubscription = async (
   return withWebhookErrorHandling(async () => {
     await assertPrincipalInOrg(principal, ctx);
 
-    if (!(await hasCapability(principal, "webhook:subscribe", ctx))) {
-      throw new PermissionError("missing webhook:subscribe");
+    if (!(await hasOrgCapability(ctx, principal, "webhook:subscribe"))) {
+      throw new PermissionError("missing webhook:subscribe for the org");
     }
 
     const body = decodeJsonStringOrThrow(CreateSubscriptionBodySchema, await c.req.text());
@@ -153,7 +142,7 @@ const handleListSubscriptions = async (
     const includeDisabled =
       decodeQueryOrThrow(BoolQuerySchema, c.req.query("includeDisabled")) === "true";
 
-    const canReadAll = await hasCapability(principal, "webhook:read", ctx);
+    const canReadAll = await hasOrgCapability(ctx, principal, "webhook:read");
     const params: SqlValue[] = [principal.orgId];
 
     let sql = `SELECT id,org_id,actor_id,endpoint,event_types_json,stream_id,enabled,created_at
@@ -203,7 +192,7 @@ const handlePatchSubscription = async (
     await assertPrincipalInOrg(principal, ctx);
 
     const body = decodeJsonStringOrThrow(UpdateSubscriptionBodySchema, await c.req.text());
-    const canReadAll = await hasCapability(principal, "webhook:read", ctx);
+    const canReadAll = await hasOrgCapability(ctx, principal, "webhook:read");
     const subscriptionId = c.req.param("subscriptionId");
 
     const existing = await ctx.db.query(
@@ -218,7 +207,7 @@ const handlePatchSubscription = async (
     }
 
     if (!canReadAll && row.actor_id !== principal.actorId) {
-      throw new PermissionError("missing webhook:read");
+      throw new PermissionError("missing webhook:read for the org");
     }
 
     await ctx.db.query("UPDATE webhook_subscriptions SET enabled=?, updated_at=? WHERE id=?", [

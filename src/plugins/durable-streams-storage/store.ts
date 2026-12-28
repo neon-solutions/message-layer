@@ -5,6 +5,7 @@ import type { StorageAdapter } from "../../storage.js";
 import { PermissionError, StreamTypeSchema, ValidationError } from "../../types.js";
 import type { Principal } from "../../types.js";
 import { StreamStatusSchema } from "../durable-streams/shared.js";
+import { hasOrgGrant } from "../org-capability.js";
 import { decodeFirstSqlRow } from "../sql-decode.js";
 
 const NullableString = Schema.NullOr(Schema.String);
@@ -91,11 +92,11 @@ export const assertDssReadAccess = async (
     return;
   }
 
-  if (await ctx.service.checkGrant(principal.orgId, principal.actorId, "durable_stream:read")) {
+  if (await hasOrgGrant(ctx, principal, "durable_stream:read")) {
     return;
   }
 
-  throw new PermissionError("missing durable_stream:read");
+  throw new PermissionError("missing durable_stream:read for the org");
 };
 
 export const assertDssWriteAccess = async (
@@ -111,11 +112,11 @@ export const assertDssWriteAccess = async (
     return;
   }
 
-  if (await ctx.service.checkGrant(principal.orgId, principal.actorId, "durable_stream:write")) {
+  if (await hasOrgGrant(ctx, principal, "durable_stream:write")) {
     return;
   }
 
-  throw new PermissionError("missing durable_stream:write");
+  throw new PermissionError("missing durable_stream:write for the org");
 };
 
 export const readDssChunkRange = async (
