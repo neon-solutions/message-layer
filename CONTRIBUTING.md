@@ -52,7 +52,7 @@ When `NEON_TEST_DATABASE_URL` is not set, the test provisions a claimable databa
 PGlite runs one transaction at a time, so a race between two transactions shows up only on a Postgres server. CI runs these tests against a Postgres container. Locally, point them at an empty database:
 
 ```bash
-docker run --rm -d --name message-layer-pg -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+docker run --rm -d --name message-layer-pg -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg17
 docker exec message-layer-pg sh -c 'for i in $(seq 60); do pg_isready -q -h 127.0.0.1 && exit; sleep 1; done; exit 1'
 POSTGRES_TEST_URL=postgres://postgres@127.0.0.1:5432/postgres pnpm run test:postgres
 ```
@@ -82,7 +82,7 @@ src/
   plugins.ts            Plugin runtime + all built-in plugin factories
   plugins/              Individual plugin implementations
     memory.ts
-    search.ts
+    search.ts           The plugin, and its indexes in search/ (Postgres, Lakebase)
     webhooks.ts
     durable-streams.ts
     durable-streams-storage.ts
@@ -98,6 +98,8 @@ tests/
   e2e/                  Full-stack tests across HTTP + WS + plugins
   oracles/              Property tests that compare the core with a small model (@tanstack/oracles)
   postgres/             Overlapping transactions on a real Postgres server
+
+bench/                  Search quality and speed on a public benchmark (see bench/README.md)
 
 clients/
   terminal/             Interactive REPL and smoke-test runner

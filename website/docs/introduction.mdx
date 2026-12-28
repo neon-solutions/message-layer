@@ -22,7 +22,7 @@ The core service stays deliberately small and stable. It owns:
 - **Tamper-evident audit**: every mutation appends to a per-org, SHA-256 hash-chained audit log inside the same SQL transaction as the write, verifiable through `GET /v1/audit/verify`.
 - **Artifacts**: binary files registered per stream that inherit stream privacy and store raw bytes in local disk, memory or S3-compatible object storage.
 
-Everything else ships as a plugin on top of the core `EventBus` and HTTP app: WebSockets, API key gating, HS256 principal tokens, webhooks, derived memory, lexical search, durable streams, `@neon/durable-streams` and the Telegram bridge.
+Everything else ships as a plugin on top of the core `EventBus` and HTTP app: WebSockets, API key gating, HS256 principal tokens, webhooks, derived memory, hybrid search, durable streams, `@neon/durable-streams` and the Telegram bridge.
 
 ## One codebase, three deployment modes
 

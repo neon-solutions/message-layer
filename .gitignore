@@ -31,3 +31,6 @@ clients/**/.data.*
 # Reference repos (sparse clones, not tracked).
 references/electric/
 references/json-render/
+
+# Benchmark datasets.
+bench/.data/

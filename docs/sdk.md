@@ -646,11 +646,12 @@ These methods require the `search` plugin to be enabled on the server.
 When the `memory` plugin is also enabled, memory units are included in
 results and can be filtered with `entityTypes: ["memory"]`.
 
-#### `search(query: string, options?: SearchOptions): Promise<{ query: string; hits: SearchHit[] }>`
+#### `search(query: string, options?: SearchOptions): Promise<{ query: string; hits: SearchHit[]; degraded: boolean }>`
 
 Mixed-entity search across actors, channels, threads, messages, and
 memory units. Privacy is delegated to core `assertCanReadStream` and
-org-membership checks.
+org-membership checks. `degraded` is `true` when the embedding provider
+failed or was too slow, and the hits are what the server found by keyword.
 
 #### `searchSuggest(query: string, options?: { limit?: number }): Promise<{ query: string; suggestions: SearchSuggestion[] }>`
 

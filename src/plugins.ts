@@ -186,7 +186,7 @@ export const builtInPluginFactories = {
   "event-logger": (options?: JsonObject) =>
     eventLoggerPlugin(decodeOptional("event-logger", EventLoggerOptionsSchema, options)),
   memory: (options?: JsonObject) => memoryPlugin(options),
-  search: (options?: JsonObject) => searchPlugin(options),
+  search: () => searchPlugin(),
   webhooks: (options?: JsonObject) => webhookPlugin(options),
   "durable-streams": (options?: JsonObject) => durableStreamsPlugin(options),
   "durable-streams-storage": (options?: JsonObject) => durableStreamsStoragePlugin(options),

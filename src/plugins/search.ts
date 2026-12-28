@@ -1,73 +1,109 @@
-import { randomUUID } from "node:crypto";
-import type { JsonValue } from "../core/schemas.js";
 import type { ServerPlugin } from "../plugins.js";
 import { registerMemoryIndexProvider } from "./memory.js";
-import type { MemoryIndexEvent } from "./memory.js";
-import {
-  backfillExisting,
-  deleteDocument,
-  handleSearchBusEvent,
-  upsertDocument,
-} from "./search/indexer.js";
+import { createRetry } from "./retry.js";
+import type { Retry } from "./retry.js";
+import { SEARCH_SCHEMA, indexEverything, indexMemories } from "./search/documents.js";
+import { indexEvent } from "./search/indexer.js";
+import { postgresSearch } from "./search/postgres.js";
 import { registerSearchRoutes } from "./search/routes.js";
-import {
-  SEARCH_SCHEMA,
-  deterministicDocId,
-  memoryUnitToDoc,
-  scoreDoc,
-  tokenize,
-} from "./search/schemas.js";
+import type { SearchIndex, SearchIndexFactory } from "./search/search-index.js";
+
+export { EmbeddingRejectedError, openAiEmbedder } from "./search/embeddings.js";
+
+export { lakebaseSearch } from "./search/lakebase.js";
+
+export { postgresSearch } from "./search/postgres.js";
+
+export type { Embedder, EmbeddingInput, OpenAiEmbedderOptions } from "./search/embeddings.js";
 
 export type { SearchEntityType, SearchHit, SearchSuggestion } from "./search/schemas.js";
 
-export type { Principal } from "../types.js";
+export type {
+  RankedDocument,
+  RankedDocuments,
+  SearchIndex,
+  SearchIndexFactory,
+  SearchRequest,
+} from "./search/search-index.js";
 
-export const searchPlugin = (_options?: Record<string, JsonValue>): ServerPlugin => {
-  let unsubscribeBus: (() => void) | undefined = undefined;
+export type SearchPluginOptions = {
+  /** What finds and ranks. Default: `postgresSearch()`, keyword search on any Postgres. */
+  readonly index?: SearchIndexFactory;
+};
+
+export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin => {
+  const createIndex = options.index ?? postgresSearch();
+  const stopListening: (() => void)[] = [];
+  const retries = new Set<Retry>();
+  let stopped = false;
   let queue: Promise<void> = Promise.resolve();
-  let unregisterMemory: (() => void) | undefined = undefined;
+  let index: SearchIndex | undefined = undefined;
 
   return {
     name: "search",
     schemaSql: { name: "search", sql: SEARCH_SCHEMA },
 
     async setup(ctx) {
-      await backfillExisting(ctx);
+      await indexEverything(ctx.db);
 
-      unsubscribeBus = ctx.bus.subscribe(async (event) => {
-        const next = queue.then(async () => handleSearchBusEvent(ctx, event));
+      const ready = await createIndex({ db: ctx.db, logger: ctx.logger });
 
-        // Keep the chain advancing even if a previous handler rejected.
-        queue = next.catch(() => undefined);
+      index = ready;
+      await registerSearchRoutes(ctx, ready);
+      ready.documentsChanged();
 
-        await next;
-      });
+      /**
+       * A write takes its source as it is by then, so one that failed can run again later without
+       * undoing what came after it.
+       */
+      const run = async (write: () => Promise<void>, retry: Retry): Promise<void> => {
+        try {
+          await write();
+          retries.delete(retry);
+          ready.documentsChanged();
+        } catch (error) {
+          if (stopped) {
+            return;
+          }
 
-      unregisterMemory = registerMemoryIndexProvider(async (event: MemoryIndexEvent) => {
-        if (event.kind === "delete") {
-          await deleteDocument(ctx, event.orgId, "memory", event.memoryId);
+          retries.add(retry);
 
-          return;
+          const seconds = retry.later(() => void enqueue(write, retry));
+
+          ctx.logger(`[search] update failed, trying again in ${seconds} s: ${String(error)}`);
         }
+      };
 
-        await upsertDocument(ctx, memoryUnitToDoc(event.unit));
-      });
+      /** One at a time, in the order of the events. */
+      const enqueue = async (write: () => Promise<void>, retry = createRetry()): Promise<void> => {
+        queue = queue.then(async () => run(write, retry));
+        await queue;
+      };
+
+      stopListening.push(
+        ctx.bus.subscribe(async (event) => enqueue(async () => indexEvent(ctx.db, event))),
+        registerMemoryIndexProvider(async (event) => {
+          await enqueue(async () =>
+            indexMemories(ctx.db, { id: event.kind === "delete" ? event.memoryId : event.unit.id }),
+          );
+        }),
+      );
     },
 
-    registerRoutes(ctx) {
-      registerSearchRoutes(ctx);
-    },
+    async dispose() {
+      stopped = true;
 
-    dispose() {
-      unsubscribeBus?.();
-      unregisterMemory?.();
+      for (const stop of stopListening) {
+        stop();
+      }
+
+      for (const retry of retries) {
+        retry.stop();
+      }
+
+      await queue;
+
+      await index?.dispose();
     },
   };
-};
-
-export const _internals = {
-  tokenize,
-  scoreDoc,
-  deterministicDocId,
-  randomId: () => randomUUID().replaceAll("-", ""),
 };

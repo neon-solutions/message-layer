@@ -508,11 +508,15 @@ describe("search ↔ memory plugin composition", () => {
 
     const outsiderId = await h.service.createActor(orgId, "human", "outsider");
     const outsider: Principal = { actorId: outsiderId, orgId, scopes: [], provider: "test" };
-    const res = await http<{ hits: SearchHit[] }>(
-      h.app,
-      "GET",
-      `/v1/search?q=${encodeURIComponent("findings")}`,
-      outsider,
+    const res = await eventually(
+      () =>
+        http<{ hits: SearchHit[] }>(
+          h.app,
+          "GET",
+          `/v1/search?q=${encodeURIComponent("findings")}`,
+          outsider,
+        ),
+      (r) => r.body.hits.length > 0,
     );
     expect(res.status).toBe(200);
     const memHit = res.body.hits.find((h) => h.entityType === "memory");
@@ -520,6 +524,37 @@ describe("search ↔ memory plugin composition", () => {
     expect(memHit?.promoted).toBe(true);
     // No private message hits leak.
     expect(res.body.hits.find((h) => h.entityType === "message")).toBeUndefined();
+  });
+
+  test("a promoted memory of a deleted channel doesn't come back when search starts again", async () => {
+    const orgId = await h.service.createOrg("Gone");
+    const actorId = await h.service.createActor(orgId, "human", "admin");
+    const admin: Principal = {
+      actorId,
+      orgId,
+      scopes: ["org:admin", "channel:create", "channel:admin", "message:append", "memory:promote"],
+      provider: "test",
+    };
+    const channelId = await h.service.createChannel(admin, "gone", "private");
+    await h.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "wombat findings" } }],
+      idempotencyKey: "a",
+    });
+    const find = async () =>
+      (await http<{ hits: SearchHit[] }>(h.app, "GET", "/v1/search?q=wombat", admin)).body.hits.map((hit) => hit.entityType);
+    await expect.poll(find).toEqual(expect.arrayContaining(["memory", "message"]));
+    const list = await http<{ units: { id: string }[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin);
+    await http(h.app, "POST", `/v1/memory/${list.body.units[0].id}/promote`, admin, {});
+    await h.service.deleteChannel(admin, channelId);
+    await expect.poll(find).toEqual([]);
+
+    await h.dispose();
+    const again = await makeHarness(["memory", "search"], h.db);
+    const { rows } = await h.db.query("SELECT entity_type FROM search_documents WHERE body LIKE '%wombat%'");
+    expect(rows).toEqual([]);
+    await again.dispose();
   });
 
   test("search works standalone when memory plugin is absent", async () => {
