@@ -93,7 +93,7 @@ const converse = async (
   }
 };
 
-test("a message that a full replay has only in part arrives whole", async () => {
+test("a message with more events than a replay page arrives whole and once", async () => {
   const { db, bus, admin, append, channel } = await createWorld("ws-replay-limit");
 
   // The message commits after the server listens to the channel and before it reads the replay.
@@ -128,7 +128,7 @@ test("a message that a full replay has only in part arrives whole", async () => 
 
   await db.close?.();
 
-  expect(replayed).toBe(200);
+  expect(replayed).toBe(MENTIONS + 1);
   expect(received).toHaveLength(MENTIONS + 1);
   expect(new Set(received).size).toBe(MENTIONS + 1);
 });

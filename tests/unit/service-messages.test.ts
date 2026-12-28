@@ -334,3 +334,157 @@ describe("service.redactMessage", () => {
     await expect(harness.service.redactMessage(carol, msg.messageId)).rejects.toBeInstanceOf(PermissionError);
   });
 });
+
+describe("service.editMessage", () => {
+  const text = (value: string): MessagePart[] => [{ type: "text", payload: { text: value } }];
+
+  async function posted(parts: MessagePart[] = text("first")) {
+    const world = await bootstrapChannel("private");
+    const { messageId } = await harness.service.appendMessage(world.admin, {
+      streamId: world.channelId,
+      streamType: "channel",
+      parts,
+      idempotencyKey: "a",
+    });
+    return { ...world, messageId };
+  }
+
+  test("a reader gets the latest version, and a follower gets the edit after the message", async () => {
+    const { admin, channelId, messageId } = await posted();
+    await harness.service.editMessage(admin, messageId, text("second"));
+    await harness.service.editMessage(admin, messageId, text("third"));
+    const next = await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: text("next"),
+      idempotencyKey: "b",
+    });
+    expect(next.streamSeq).toBe(4);
+
+    const [message] = await harness.service.listMessages(admin, channelId, { streamType: "channel" });
+    expect(message).toMatchObject({
+      id: messageId,
+      streamSeq: 1,
+      redacted: false,
+      editedAt: expect.any(String),
+      parts: [{ payload: { text: "third" } }],
+    });
+
+    const events = await harness.service.subscribe(admin, channelId, { streamType: "channel", fromSeq: 0 });
+    expect(events.map(({ type, streamSeq }) => [type, streamSeq])).toEqual([
+      ["message.appended", 1],
+      ["message.edited", 2],
+      ["message.edited", 3],
+      ["message.appended", 4],
+    ]);
+    expect(events[2]!.payload).toMatchObject({ messageId, streamSeq: 1, partCount: 1 });
+    expect(JSON.stringify(events)).not.toContain("third");
+  });
+
+  test("a redaction takes the next position too, and ends editing", async () => {
+    const { admin, channelId, messageId } = await posted();
+    await harness.service.redactMessage(admin, messageId);
+    const events = await harness.service.subscribe(admin, channelId, { streamType: "channel", fromSeq: 1 });
+    expect(events).toMatchObject([{ type: "message.redacted", streamSeq: 2 }]);
+    await expect(harness.service.editMessage(admin, messageId, text("back"))).rejects.toThrow(
+      "a redacted message can't be edited",
+    );
+  });
+
+  test("only the author can edit, whatever else an actor may do", async () => {
+    const { orgId, admin, channelId, messageId } = await posted();
+    const moderator = await principalFor(harness.service, orgId, "mod", "human", [
+      "message:append",
+      "message:redact",
+      "channel:admin",
+    ]);
+    await harness.service.addChannelMember(admin, channelId, moderator.actorId);
+    await expect(harness.service.editMessage(moderator, messageId, text("no"))).rejects.toBeInstanceOf(
+      PermissionError,
+    );
+    await expect(harness.service.editMessage(admin, "missing", text("no"))).rejects.toThrow("not found");
+  });
+
+  test("an author who lost access to the channel can't edit", async () => {
+    const { orgId, admin, channelId } = await posted();
+    const bob = await principalFor(harness.service, orgId, "bob", "human", ["message:append"]);
+    await harness.service.addChannelMember(admin, channelId, bob.actorId);
+    const { messageId } = await harness.service.appendMessage(bob, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: text("mine"),
+      idempotencyKey: "b",
+    });
+    await harness.service.removeChannelMember(admin, channelId, bob.actorId);
+    await expect(harness.service.editMessage(bob, messageId, text("no"))).rejects.toBeInstanceOf(
+      PermissionError,
+    );
+  });
+
+  test("the same content again leaves no trace", async () => {
+    const { admin, channelId, messageId } = await posted();
+    await harness.service.editMessage(admin, messageId, text("first"));
+    const [message] = await harness.service.listMessages(admin, channelId, { streamType: "channel" });
+    expect(message!.editedAt).toBeNull();
+    expect(await harness.service.subscribe(admin, channelId, { streamType: "channel", fromSeq: 0 })).toHaveLength(1);
+  });
+
+  test("a page of the stream never ends between two events of one write", async () => {
+    const world = await bootstrapChannel("private");
+    const { orgId, admin, channelId } = world;
+    const ana = await principalFor(harness.service, orgId, "ana");
+    await harness.service.addChannelMember(admin, channelId, ana.actorId);
+    for (const idempotencyKey of ["a", "b"]) {
+      await harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "mention", payload: { actorId: ana.actorId } }],
+        idempotencyKey,
+      });
+    }
+    const page = async (fromSeq: number) =>
+      (await harness.service.subscribe(admin, channelId, { fromSeq, limit: 1 })).map(
+        ({ type, streamSeq }) => [type, streamSeq],
+      );
+    expect(await page(0)).toEqual([["message.appended", 1], ["mention.recorded", 1]]);
+    expect(await page(1)).toEqual([["message.appended", 2], ["mention.recorded", 2]]);
+    expect(await page(2)).toEqual([]);
+  });
+
+  test("an edit tells only the actors it newly mentions, and refuses invalid parts", async () => {
+    const world = await bootstrapChannel("private");
+    const { orgId, admin, channelId } = world;
+    const [ana, ben] = [
+      await principalFor(harness.service, orgId, "ana"),
+      await principalFor(harness.service, orgId, "ben"),
+    ];
+    await harness.service.addChannelMember(admin, channelId, ana.actorId);
+    await harness.service.addChannelMember(admin, channelId, ben.actorId);
+    const outsider = await principalFor(harness.service, orgId, "outsider");
+    const mention = (actorId: string): MessagePart => ({ type: "mention", payload: { actorId } });
+    const { messageId } = await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [mention(ana.actorId)],
+      idempotencyKey: "a",
+    });
+    await harness.service.editMessage(admin, messageId, [mention(ana.actorId), mention(ben.actorId)]);
+    const events = await harness.service.subscribe(admin, channelId, { streamType: "channel", fromSeq: 1 });
+    expect(events.map(({ type, payload }) => [type, payload.mentionedActorId])).toEqual([
+      ["message.edited", undefined],
+      ["mention.recorded", ben.actorId],
+    ]);
+    const mentioned = await harness.service.queryMessages(ben, { mentionedActorId: ben.actorId });
+    expect(mentioned.messages.map(({ id }) => id)).toEqual([messageId]);
+
+    await expect(
+      harness.service.editMessage(admin, messageId, [mention(outsider.actorId)]),
+    ).rejects.toBeInstanceOf(ValidationError);
+    await expect(harness.service.editMessage(admin, messageId, [])).rejects.toThrow("non-empty");
+    await expect(
+      harness.service.editMessage(admin, messageId, [
+        { type: "command", payload: { command: "deploy" } },
+      ]),
+    ).rejects.toThrow("a message with a command can't be edited");
+  });
+});

@@ -102,28 +102,6 @@ export const extractPrincipal = (req: IncomingMessage, url: URL): Principal | nu
   return parsePrincipalHeader(queryValue);
 };
 
-/** What tells the events of one message apart. It can have several mentions, one for each part. */
-const kindOf = ({ type, payload }: DomainEvent): string =>
-  `${type} ${JSON.stringify(payload.partIndex)}`;
-
-/** Where a replay ended. Its limit can cut between the events of one message, which share a `seq`. */
-type ReplayEnd = { readonly seq: number; readonly kinds: readonly string[] };
-
-const endOf = (replay: readonly DomainEvent[], fromSeq: number): ReplayEnd => {
-  const seq = replay.at(-1)?.streamSeq ?? fromSeq;
-
-  return {
-    seq,
-    kinds: replay.flatMap((event) => (event.streamSeq === seq ? [kindOf(event)] : [])),
-  };
-};
-
-/** Whether the client has the event already. */
-const isReplayed = (event: DomainEvent, { seq, kinds }: ReplayEnd): boolean =>
-  event.streamSeq !== null &&
-  (event.streamSeq < seq ||
-    (event.streamSeq === seq && (kinds.length === 0 || kinds.includes(kindOf(event)))));
-
 /** Why the principal may not read the stream anymore, or null when it may. */
 const findDenial = async (
   ctx: ConnectionContext,
@@ -149,7 +127,8 @@ const findDenial = async (
 const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscription => {
   const { streamId, fromSeq = 0 } = msg;
   const live = { streamType: msg.streamType ?? "channel", active: true };
-  let replayEnd: ReplayEnd = { seq: fromSeq, kinds: [] };
+  /** The client has every event up to here, since a replay never ends within a position. */
+  let lastSeq = fromSeq;
   let stopListening: (() => void) | null = null;
 
   /** Once, since the bus is the caller's and may count its listeners. */
@@ -186,7 +165,7 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
       stop();
       ctx.send({ type: "error", error: denial, code: "PERMISSION_DENIED", streamId });
       ctx.send({ type: "unsubscribed", streamId });
-    } else if (!isReplayed(event, replayEnd)) {
+    } else if (event.streamSeq === null || event.streamSeq > lastSeq) {
       ctx.send({ type: "event", event });
     }
   };
@@ -204,13 +183,13 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
     );
 
   const sendReplay = (replay: readonly DomainEvent[]): void => {
-    replayEnd = endOf(replay, fromSeq);
+    lastSeq = replay.at(-1)?.streamSeq ?? fromSeq;
 
     for (const event of replay) {
       ctx.send({ type: "event", event });
     }
 
-    ctx.send({ type: "subscribed", streamId, lastSeq: replayEnd.seq });
+    ctx.send({ type: "subscribed", streamId, lastSeq });
   };
 
   const start = async (): Promise<void> => {

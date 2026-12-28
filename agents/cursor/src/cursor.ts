@@ -539,8 +539,10 @@ async function handleCursorEvent(input: {
   activeThreadSessions: Map<string, ActiveCursorThreadSession>;
   remember: (messageId: string) => boolean;
 }): Promise<boolean> {
-  const { cursorApi, client, principal, eventType, payload, streamId, streamSeq, streamContext, activeThreadSessions, remember } =
+  const { cursorApi, client, principal, eventType, payload, streamId, streamContext, activeThreadSessions, remember } =
     input;
+  // The message's own position. An edit that adds a mention has a later one.
+  const streamSeq = typeof payload.streamSeq === "number" ? payload.streamSeq : input.streamSeq;
   if (eventType === "command.invoked") {
     const command =
       typeof payload.command === "string" ? payload.command : "";

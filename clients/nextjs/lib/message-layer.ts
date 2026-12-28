@@ -64,6 +64,7 @@ export type MlMessageRecord = {
   createdAt: string;
   redacted?: boolean;
   redactedAt?: string | null;
+  editedAt?: string | null;
   parts: Array<{ type: string; payload: Record<string, unknown> }>;
 };
 

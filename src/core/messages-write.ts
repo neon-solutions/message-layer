@@ -1,4 +1,5 @@
 import { Effect, Schema } from "effect";
+import type { DbClient } from "../db.js";
 import type { SqlTransaction } from "./db.js";
 import { PermissionDeniedError } from "./errors.js";
 import type { DatabaseError, ValidationFailedError } from "./errors.js";
@@ -34,7 +35,8 @@ const NextSeqRowSchema = Schema.Struct({
   next_seq: Schema.Finite,
 });
 
-const nextSeqTx = (tx: SqlTransaction, streamId: string) =>
+/** Takes the stream's next position. */
+export const nextSeqTx = (tx: SqlTransaction, streamId: string) =>
   Effect.gen(function* () {
     const row = yield* tx.queryRowOne(
       "SELECT next_seq FROM stream_counters WHERE stream_id=?",
@@ -54,6 +56,45 @@ const nextSeqTx = (tx: SqlTransaction, streamId: string) =>
 
     return seq;
   });
+
+/** `eventSeq` is the position of the append or edit. The payload names the message's own. */
+export const emitMentionsInTx = (
+  deps: MessageDeps,
+  tx: SqlTransaction,
+  params: {
+    readonly principal: Principal;
+    readonly streamId: string;
+    readonly streamType: StreamType;
+    readonly messageId: string;
+    readonly streamSeq: number;
+    readonly eventSeq: number;
+    readonly mentions: readonly MentionPartInput[];
+  },
+) =>
+  Effect.forEach(
+    params.mentions,
+    (mention) =>
+      deps.emitter.emit(tx, {
+        orgId: params.principal.orgId,
+        streamId: params.streamId,
+        streamSeq: params.eventSeq,
+        eventType: "mention.recorded",
+        payload: {
+          orgId: params.principal.orgId,
+          streamId: params.streamId,
+          streamType: params.streamType,
+          messageId: params.messageId,
+          streamSeq: params.streamSeq,
+          mentionedActorId: mention.actorId,
+          partIndex: mention.partIndex,
+          label: mention.label ?? null,
+          start: mention.start ?? null,
+          end: mention.end ?? null,
+          actorId: params.principal.actorId,
+        },
+      }),
+    { concurrency: 1 },
+  );
 
 const emitAppendEventsInTx = (
   deps: MessageDeps,
@@ -88,30 +129,10 @@ const emitAppendEventsInTx = (
       },
     });
 
-    const mentionEvents = yield* Effect.forEach(
-      params.mentions,
-      (mention) =>
-        deps.emitter.emit(tx, {
-          orgId: params.principal.orgId,
-          streamId: params.streamId,
-          streamSeq: params.streamSeq,
-          eventType: "mention.recorded",
-          payload: {
-            orgId: params.principal.orgId,
-            streamId: params.streamId,
-            streamType: params.streamType,
-            messageId: params.messageId,
-            streamSeq: params.streamSeq,
-            mentionedActorId: mention.actorId,
-            partIndex: mention.partIndex,
-            label: mention.label ?? null,
-            start: mention.start ?? null,
-            end: mention.end ?? null,
-            actorId: params.principal.actorId,
-          },
-        }),
-      { concurrency: 1 },
-    );
+    const mentionEvents = yield* emitMentionsInTx(deps, tx, {
+      ...params,
+      eventSeq: params.streamSeq,
+    });
 
     const commandEvents = yield* Effect.forEach(
       params.commands,
@@ -188,7 +209,7 @@ const consumeAppendGrantsInTx = (
     return { missing: null, events };
   });
 
-const insertMessagePartsInTx = (
+export const insertMessagePartsInTx = (
   deps: MessageDeps,
   tx: SqlTransaction,
   messageId: string,
@@ -208,7 +229,7 @@ const insertMessagePartsInTx = (
     { concurrency: 1 },
   );
 
-const insertMessageTargetsInTx = (
+export const insertMessageTargetsInTx = (
   deps: MessageDeps,
   tx: SqlTransaction,
   params: {
@@ -365,6 +386,17 @@ const insertMessageInTx = (
       events: emitted,
     } satisfies AppendOutcome;
   });
+
+export type WriteOptions = {
+  /**
+   * Runs in the transaction of the write, before anything is written. If it throws, nothing is
+   * written and the caller gets that error. A row it locks stays locked until the write is visible.
+   */
+  readonly guard?: (tx: DbClient) => Promise<void>;
+};
+
+export const runGuard = (tx: SqlTransaction, { guard }: WriteOptions) =>
+  guard === undefined ? Effect.void : Effect.promise(async () => guard(tx.rawClient));
 
 export const appendMessageInTx = (
   deps: MessageDeps,

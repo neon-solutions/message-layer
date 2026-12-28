@@ -267,6 +267,8 @@ describe("message-layer/mcp", () => {
         "create_thread",
         "list_messages",
         "post_message",
+        "edit_message",
+        "redact_message",
         "update_cursor",
         "get_cursor",
         "list_members",
@@ -356,6 +358,27 @@ describe("message-layer/mcp", () => {
     ).structuredContent.messages;
 
     expect(messages).toHaveLength(2);
+
+    for (const [id, tool, args] of [
+      [101, "edit_message", { text: "Check closed items" }],
+      [102, "redact_message", { reason: "outdated" }],
+    ] as const) {
+      const messageId = messages[id - 101]!.id;
+      const changed = await callOwner(id, tool, { messageId, ...args });
+
+      expect(changed.result).toMatchObject({ structuredContent: { ok: true } });
+    }
+
+    const changedPayload = await callOwner(103, "list_messages", { streamId: channelId });
+
+    expect(changedPayload.result).toMatchObject({
+      structuredContent: {
+        messages: [
+          { editedAt: expect.any(String), parts: [{ payload: { text: "Check closed items" } }] },
+          { redacted: true, editedAt: null, parts: [] },
+        ],
+      },
+    });
 
     const threadPayload = await callOwner(11, "create_thread", {
       channelId,

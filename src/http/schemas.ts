@@ -40,6 +40,10 @@ export const AppendMessageBodySchema = Schema.Struct({
   autoRequestOnDeny: Schema.optional(Schema.Boolean),
 });
 
+export const EditMessageBodySchema = Schema.Struct({
+  parts: Schema.Array(MessagePartSchema).check(Schema.isMinLength(1)),
+});
+
 export const RedactMessageBodySchema = Schema.Struct({
   reason: Schema.optional(Schema.String),
 });

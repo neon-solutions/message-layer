@@ -1,4 +1,5 @@
 import { Context, Effect, Layer } from "effect";
+import type { DbClient } from "../db.js";
 import { deriveStorageKey } from "../storage.js";
 import {
   ArtifactRowSchema,
@@ -66,6 +67,11 @@ const assertRegisterAllowed = (
     }),
   );
 
+export type RegisterArtifactOptions = {
+  /** Runs in the transaction that stores the artifact. If it throws, there is no artifact. */
+  readonly guard?: (tx: DbClient, artifactId: string) => Promise<void>;
+};
+
 const persistArtifactInTx = (
   deps: ArtifactDeps,
   params: {
@@ -76,10 +82,13 @@ const persistArtifactInTx = (
     readonly artifactId: string;
     readonly storageKey: string;
     readonly size: number;
+    readonly options: RegisterArtifactOptions;
   },
 ) =>
   deps.db.orgTx(params.principal.orgId, (tx) =>
     Effect.gen(function* () {
+      yield* Effect.promise(async () => params.options.guard?.(tx.rawClient, params.artifactId));
+
       const createdAt = yield* deps.clockId.nowIso;
 
       yield* deps.privacy.assertStreamReadable(
@@ -145,7 +154,11 @@ const persistArtifactInTx = (
   );
 
 const registerArtifactOp = (deps: ArtifactDeps) =>
-  Effect.fn("artifacts.register")(function* (principal: Principal, input: RegisterArtifactInput) {
+  Effect.fn("artifacts.register")(function* (
+    principal: Principal,
+    input: RegisterArtifactInput,
+    options: RegisterArtifactOptions = {},
+  ) {
     yield* deps.privacy.assertOrgActor(principal);
 
     const validated = yield* validateRegisterInput(input, deps.storage.maxArtifactBytes);
@@ -170,6 +183,7 @@ const registerArtifactOp = (deps: ArtifactDeps) =>
       artifactId,
       storageKey,
       size,
+      options,
     }).pipe(
       Effect.onError(() =>
         deps.storage
@@ -329,6 +343,7 @@ export type ArtifactApi = {
   readonly registerArtifact: (
     principal: Principal,
     input: RegisterArtifactInput,
+    options?: RegisterArtifactOptions,
   ) => Effect.Effect<
     ArtifactRecord,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError | StorageError

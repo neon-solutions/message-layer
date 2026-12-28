@@ -16,9 +16,7 @@
  * listener behind. When it breaks, a client that tracks the last `streamSeq` never learns of the
  * event it missed.
  *
- * A redaction has no `streamSeq`, so no replay has it. It is a live event that comes after the
- * replay, even if it committed before the replay was read. One from before the server has checked
- * the client's access is no event of the subscription.
+ * A redaction has a position of its own, so a client that was away learns of it from the replay.
  *
  * The server's database is a real one whose answers the history can hold back and release in either
  * order, as a slow connection would. Writes go through a second service that is never held back, so
@@ -52,7 +50,7 @@ type Held = "replay" | "replay answer" | "all answers";
 
 type Op =
   | { readonly op: "append"; readonly mention: boolean }
-  /** Redacts the latest message that isn't. Its event has no `streamSeq`, so no replay has it. */
+  /** Redacts the latest message that isn't. */
   | { readonly op: "redact" }
   /** From `next`, the client already knows of a message that isn't there yet. */
   | { readonly op: "subscribe"; readonly from: "start" | "latest" | "next" }
@@ -96,7 +94,7 @@ const historyArb: Arbitrary<History> = record({
   hangsUp: boolean(),
 });
 
-/** `seq` is null for a redaction. */
+/** `seq` is null for a change of the channel's members. */
 type Committed = { readonly name: string; readonly seq: number | null };
 
 /** The frames the client gets in order. It may get the first few of the `optional` ones. */
@@ -281,23 +279,24 @@ const fromSeqOf = (from: "start" | "latest" | "next", lastSeq: number): number =
 /** `hangsUp` is null for a history that is still going on. */
 const modelAfter = (ops: readonly Op[], hangsUp: boolean | null): Model => {
   const model = createModel();
-  const unredacted: number[] = [];
+  let unredacted = 0;
   let access = true;
 
   for (const op of ops) {
     if (op.op === "append") {
       const seq = model.lastSeq() + 1;
 
-      unredacted.push(seq);
+      unredacted += 1;
       model.commit(
         { name: `${seq} message.appended`, seq },
         ...(op.mention ? [{ name: `${seq} mention.recorded`, seq }] : []),
       );
     } else if (op.op === "redact") {
-      const target = unredacted.pop();
+      if (unredacted > 0) {
+        const seq = model.lastSeq() + 1;
 
-      if (target !== undefined) {
-        model.commit({ name: `${target} message.redacted`, seq: null });
+        unredacted -= 1;
+        model.commit({ name: `${seq} message.redacted`, seq });
       }
     } else if (op.op === "hold") {
       model.hold(op.what);
@@ -391,6 +390,7 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
   let heldEvents = 0;
   let access = true;
   let lastSeq = 0;
+  let unredacted = 0;
   let known = 0;
 
   for (const op of ops) {
@@ -439,7 +439,7 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
       live = false;
       subscribing = false;
       heldEvents = 0;
-    } else {
+    } else if (op.op === "append" || unredacted > 0) {
       if (subscribing && held === "replay answer") {
         states.add(op.op === "append" ? "message during a replay" : "redaction during a replay");
       } else if (subscribing && held === "replay") {
@@ -447,7 +447,8 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
       }
 
       heldEvents += live && held === "all answers" ? 1 : 0;
-      lastSeq += op.op === "append" ? 1 : 0;
+      lastSeq += 1;
+      unredacted += op.op === "append" ? 1 : -1;
 
       if (live && op.op === "append" && lastSeq === known) {
         states.add("a message the client already knows");
@@ -549,7 +550,6 @@ type ServerFrame = {
   readonly event?: {
     readonly type: string;
     readonly streamSeq: number | null;
-    readonly payload: { readonly messageId?: string };
   };
 };
 
@@ -591,14 +591,11 @@ const drive = async (
   });
 
   const frames: string[] = [];
-  const messageIds: string[] = [];
   const pongs: (() => void)[] = [];
 
   const read = ({ type, event, error, code, lastSeq, streamId }: ServerFrame): string | null => {
     if (type === "event" && event !== undefined) {
-      const seq = event.streamSeq ?? messageIds.indexOf(event.payload.messageId ?? "") + 1;
-
-      return `${seq} ${event.type}`;
+      return `${event.streamSeq} ${event.type}`;
     }
 
     if (type === "subscribed") {
@@ -688,6 +685,7 @@ const drive = async (
   };
 
   let access = true;
+  let lastSeq = 0;
   const unredacted: string[] = [];
 
   try {
@@ -709,19 +707,20 @@ const drive = async (
               ? [{ type: "mention" as const, payload: { actorId: admin.actorId } }]
               : []),
           ],
-          idempotencyKey: String(messageIds.length),
+          idempotencyKey: String(lastSeq),
         });
 
         if (!("messageId" in appended)) {
           throw new Error("the append was denied");
         }
 
-        messageIds.push(appended.messageId);
+        lastSeq += 1;
         unredacted.push(appended.messageId);
       } else if (op.op === "redact") {
         const target = unredacted.pop();
 
         if (target !== undefined) {
+          lastSeq += 1;
           await writer.redactMessage(admin, target);
         }
       } else if (op.op === "subscribe" && access) {
@@ -729,7 +728,7 @@ const drive = async (
           type: "subscribe",
           streamId: channel,
           streamType: "channel",
-          fromSeq: fromSeqOf(op.from, messageIds.length),
+          fromSeq: fromSeqOf(op.from, lastSeq),
         });
       } else if (op.op === "unsubscribe" && access) {
         send({ type: "unsubscribe", streamId: channel });
@@ -864,7 +863,7 @@ oracleProperty({
   id: LAW,
   law: {
     statement:
-      "A subscriber gets every event of the stream after `fromSeq` once and in the order it was committed, and nothing after it has unsubscribed or lost access. Events without a `streamSeq` come after the replay.",
+      "A subscriber gets every event of the stream after `fromSeq` once and in the order it was committed, and nothing after it has unsubscribed or lost access.",
     authority: "docs/spec/events.md (Subscription semantics), website/docs/reference/websocket.mdx",
     limits:
       "One stream, one connection and one server process. Writes that don't overlap, replays of up to 200 events, and access that isn't given back.",
@@ -889,7 +888,7 @@ oracleProperty({
       history: { constructed: "a message and a redaction commit before the replay is read" },
       corrupt: changeFrames((frames) =>
         frames.flatMap((frame) =>
-          frame === "1 message.redacted" ? ["2 message.appended", frame] : [frame],
+          frame === "subscribed 3" ? [frame, "3 message.appended"] : [frame],
         ),
       ),
     },
@@ -909,15 +908,15 @@ oracleProperty({
       name: "rejects a redaction that was lost during the replay",
       law: LAW,
       history: { constructed: "a message and a redaction commit during the replay" },
-      corrupt: changeFrames((frames) => frames.filter((frame) => frame !== "2 message.redacted")),
+      corrupt: changeFrames((frames) => frames.filter((frame) => frame !== "3 message.redacted")),
     },
     {
       name: "rejects a redaction out of order",
       law: LAW,
       history: { constructed: "the answers for three live messages come back in reverse" },
       corrupt: changeFrames((frames) => [
-        ...frames.filter((frame) => frame !== "2 message.redacted"),
-        "2 message.redacted",
+        ...frames.filter((frame) => frame !== "3 message.redacted"),
+        "3 message.redacted",
       ]),
     },
     {

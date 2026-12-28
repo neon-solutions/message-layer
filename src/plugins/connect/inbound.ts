@@ -1,33 +1,30 @@
-import { Result, Schema } from "effect";
+import { Option, Result, Schema } from "effect";
 import { formatSchemaError } from "../../core/schemas.js";
-import type { JsonObject } from "../../core/schemas.js";
 import { PermissionError, ValidationError } from "../../types.js";
-import type { MessagePart, StreamType } from "../../types.js";
 import { decodeFirstSqlRow } from "../sql-decode.js";
-import { DeliverySchema, IdRowSchema } from "./schemas.js";
-import type { Delivery, WirePart } from "./schemas.js";
+import {
+  MAX_NAME_LENGTH,
+  PausedError,
+  RejectedError,
+  assertNotPaused,
+  assertNotRemoved,
+  authorName,
+  buildParts,
+} from "./inbound-parts.js";
+import type { Target } from "./inbound-parts.js";
+import { BusyError, withClaim } from "./claims.js";
+import type { Claim, Guard } from "./claims.js";
+import { findDelivered, findReceived, retireArtifacts, unlinkArtifact } from "./received.js";
+import type { Received } from "./received.js";
+import { DeliverySchema, IdRowSchema, OriginSchema } from "./schemas.js";
+import type { Delivery, PostDelivery, WireMessage, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, verifyDelivery } from "./signing.js";
-import {
-  findDelivered,
-  findOrLink,
-  findSharedMessage,
-  idempotencyKey,
-  isActive,
-  isMember,
-  remoteIdsByActor,
-  remotePrincipal,
-} from "./store.js";
+import { findOrLink, findSharedMessage, idempotencyKey, remotePrincipal } from "./store.js";
 import type { ConnectDeps, Link } from "./store.js";
 import { readBody, toLine } from "./text.js";
 
-const MAX_NAME_LENGTH = 80;
 const MAX_TEXT_BODY_BYTES = 1024 * 1024;
-
-type Target = {
-  readonly streamId: string;
-  readonly streamType: StreamType;
-};
 
 export type InboundOptions = {
   readonly links: ReadonlyMap<string, Link>;
@@ -37,47 +34,13 @@ export type InboundOptions = {
   readonly onRefused: (connectionId: string | null, reason: string) => void;
 };
 
-/** The peer sent something this instance will never accept, so it must not retry. */
-class RejectedError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "RejectedError";
-  }
-}
-
-/** The peer should try again once this instance's operator adds the connection's actor back. */
-class PausedError extends Error {
-  constructor() {
-    super("sharing is paused");
-    this.name = "PausedError";
-  }
-}
-
 const failure = (status: number, code: string, message: string): Response =>
   Response.json({ error: message, code }, { status });
-
-const authorName = (name: string): string => {
-  const line = toLine(name, MAX_NAME_LENGTH);
-
-  return line.length > 0 ? line : "unnamed";
-};
-
-const assertNotPaused = async (deps: ConnectDeps, link: Link): Promise<void> => {
-  if (!(await isActive(deps, link))) {
-    throw new PausedError();
-  }
-};
-
-const assertNotRemoved = async (deps: ConnectDeps, link: Link, actorId: string): Promise<void> => {
-  if (!(await isMember(deps, link, actorId))) {
-    throw new RejectedError("author was removed from the channel");
-  }
-};
 
 const resolveAuthor = async (
   deps: ConnectDeps,
   link: Link,
-  author: Delivery["message"]["author"],
+  author: WireMessage["author"],
 ): Promise<string> => {
   const actorId = await findOrLink(
     deps,
@@ -119,7 +82,7 @@ const findThread = async (
 const resolveParent = async (
   deps: ConnectDeps,
   link: Link,
-  thread: Delivery["thread"],
+  thread: PostDelivery["thread"],
 ): Promise<string | null> => {
   if (thread === undefined) {
     return null;
@@ -160,82 +123,17 @@ const resolveTarget = async (
   return { streamId: threadId, streamType: "thread" };
 };
 
-const storeAttachment = async (
+const acceptPost = async (
   deps: ConnectDeps,
   link: Link,
-  input: {
-    readonly actorId: string;
-    readonly target: Target;
-    readonly part: Extract<WirePart, { readonly type: "artifact" }>;
-    readonly remoteId: string;
-  },
-): Promise<MessagePart> => {
-  const { filename, contentType } = input.part;
-  const content = Buffer.from(input.part.content, "base64");
-  const author = remotePrincipal(link, input.actorId);
-
-  try {
-    const artifactId = await findOrLink(
-      deps,
-      { connectionId: link.id, kind: "artifact", remoteId: input.remoteId },
-      async () => {
-        const artifact = await deps.service.registerArtifact(author, {
-          ...input.target,
-          filename,
-          contentType,
-          content,
-        });
-
-        return artifact.id;
-      },
-      async (created) => {
-        await deps.service.deleteArtifact(author, created);
-      },
-    );
-
-    return {
-      type: "artifact",
-      payload: { artifactId, filename, contentType, size: content.length },
-    };
-  } catch (error) {
-    if (error instanceof ValidationError) {
-      return { type: "text", payload: { text: `[attachment ${filename} refused]` } };
-    }
-
-    throw error;
-  }
-};
-
-const toLocalPart = async (
-  deps: ConnectDeps,
-  link: Link,
-  part: Exclude<WirePart, { readonly type: "artifact" }>,
-  remoteActors: ReadonlyMap<string, string>,
-): Promise<MessagePart> => {
-  if (part.type === "text") {
-    return { type: "text", payload: { text: part.text } };
-  }
-
-  const label = toLine(part.label, MAX_NAME_LENGTH);
-
-  const isLocalMember =
-    !remoteActors.has(part.actorId) && (await isMember(deps, link, part.actorId));
-
-  return isLocalMember
-    ? { type: "mention", payload: { actorId: part.actorId, label } }
-    : { type: "text", payload: { text: `@${label}` } };
-};
-
-type PartReader = (remoteActors: ReadonlyMap<string, string>) => Promise<MessagePart>;
-
-const acceptDelivery = async (
-  deps: ConnectDeps,
-  link: Link,
-  delivery: Delivery,
-): Promise<string> => {
+  delivery: PostDelivery,
+  claim: Claim,
+): Promise<string | null> => {
   const { message } = delivery;
 
-  await assertNotPaused(deps, link);
+  if (claim.isRedacted) {
+    return null;
+  }
 
   // Before the author, so a refused reply doesn't add anyone to the channel.
   const parentId = await resolveParent(deps, link, delivery.thread);
@@ -252,47 +150,144 @@ const acceptDelivery = async (
     return delivered;
   }
 
-  const readers = await mapInOrder(
-    message.parts,
-    async (part, index): Promise<PartReader> => {
-      if (part.type !== "artifact") {
-        return async (remoteActors) => toLocalPart(deps, link, part, remoteActors);
-      }
+  const { guard } = claim;
+  const parts = await buildParts(deps, link, message, { actorId, target, guard });
 
-      const remoteId = `${message.id}:${index}`;
-      const stored = await storeAttachment(deps, link, { actorId, target, part, remoteId });
-
-      return async () => stored;
+  const appended = await deps.service.appendMessage(
+    remotePrincipal(link, actorId),
+    {
+      ...target,
+      parts,
+      idempotencyKey: idempotencyKey(link.id, message.id),
+      autoRequestOnDeny: false,
     },
+    { guard },
   );
 
-  // Storing attachments takes a while, so everyone's membership is read after it.
-  await assertNotPaused(deps, link);
+  return appended.messageId;
+};
+
+/** Runs again when a retry finds the change already applied, since the host may have stopped here. */
+const deleteDroppedAttachments = async (
+  deps: ConnectDeps,
+  link: Link,
+  message: { readonly id: string | null; readonly remoteId: string },
+  { guard }: Claim,
+): Promise<void> => {
+  const dropped = await retireArtifacts(deps, link, message, guard);
+
+  await mapInOrder(dropped, async (artifact) => {
+    await deps.service.deleteArtifact(
+      remotePrincipal(link, artifact.created_by_actor_id),
+      artifact.local_id,
+    );
+    await unlinkArtifact(deps, link, artifact.remote_id);
+  });
+};
+
+const decodeOrigin = Schema.decodeUnknownOption(Schema.fromJsonString(OriginSchema));
+
+const revisionOf = (received: Received): number =>
+  Option.getOrUndefined(decodeOrigin(received.payload_json))?.connect.revision ?? 0;
+
+const applyEdit = async (
+  deps: ConnectDeps,
+  link: Link,
+  { received, edit, guard }: {
+    readonly received: Received;
+    readonly edit: WireMessage;
+    readonly guard: Guard;
+  },
+): Promise<void> => {
+  const { actor_id: actorId, stream_id: streamId, stream_type: streamType } = received;
+
   await assertNotRemoved(deps, link, actorId);
 
-  const remoteActors = await remoteIdsByActor(deps, link);
+  const target: Target = { streamId, streamType };
+  const parts = await buildParts(deps, link, edit, { actorId, target, guard });
 
-  const origin: JsonObject = {
-    id: link.id,
-    peer: link.peer.name,
-    // Repeated in every part, so its length has to be bounded.
-    author: { name: authorName(message.author.name), type: message.author.type },
-  };
+  await deps.service.editMessage(remotePrincipal(link, actorId), received.id, parts, { guard });
+};
 
-  const parts = await mapInOrder(readers, async (readPart): Promise<MessagePart> => {
-    const { type, payload } = await readPart(remoteActors);
+/** Null when this instance doesn't have the message, for example because it refused it. */
+const acceptEdit = async (
+  deps: ConnectDeps,
+  link: Link,
+  edit: WireMessage,
+  claim: Claim,
+): Promise<string | null> => {
+  const received = await findReceived(deps, link, edit.id);
 
-    return { type, payload: { ...payload, connect: origin } };
-  });
+  if (received === null) {
+    return null;
+  }
 
-  const appended = await deps.service.appendMessage(remotePrincipal(link, actorId), {
-    ...target,
-    parts,
-    idempotencyKey: idempotencyKey(link.id, message.id),
-    autoRequestOnDeny: false,
-  });
+  try {
+    // A retry can arrive after a newer version, and a moderator here may have redacted the message.
+    if (received.redacted === 0 && edit.revision > revisionOf(received)) {
+      await applyEdit(deps, link, { received, edit, guard: claim.guard });
+    }
+  } finally {
+    // Also after a refused edit, whose own attachments are then in no version.
+    await deleteDroppedAttachments(deps, link, { id: received.id, remoteId: edit.id }, claim);
+  }
 
-  return appended.messageId;
+  return received.id;
+};
+
+/** Applies even if the author was removed from the channel, since it only takes content away. */
+const acceptRedaction = async (
+  deps: ConnectDeps,
+  link: Link,
+  remoteId: string,
+  claim: Claim,
+): Promise<string | null> => {
+  const received = await findReceived(deps, link, remoteId);
+
+  if (received === null) {
+    await claim.markRedacted();
+    // A post that didn't get to the end may have stored some already.
+    await deleteDroppedAttachments(deps, link, { id: null, remoteId }, claim);
+
+    return null;
+  }
+
+  await deps.service.redactMessage(remotePrincipal(link, received.actor_id), received.id);
+  await deleteDroppedAttachments(deps, link, { id: received.id, remoteId }, claim);
+
+  return received.id;
+};
+
+const acceptDelivery = async (
+  deps: ConnectDeps,
+  link: Link,
+  delivery: Delivery,
+): Promise<string | null> => {
+  await assertNotPaused(deps, link);
+
+  if ("message" in delivery) {
+    return withClaim(deps, link, delivery.message.id, async (claim) =>
+      acceptPost(deps, link, delivery, claim),
+    );
+  }
+
+  if ("edit" in delivery) {
+    return withClaim(deps, link, delivery.edit.id, async (claim) =>
+      acceptEdit(deps, link, delivery.edit, claim),
+    );
+  }
+
+  return withClaim(deps, link, delivery.redaction.id, async (claim) =>
+    acceptRedaction(deps, link, delivery.redaction.id, claim),
+  );
+};
+
+const contentOf = (delivery: Delivery): readonly WirePart[] => {
+  if ("message" in delivery) {
+    return delivery.message.parts;
+  }
+
+  return "edit" in delivery ? delivery.edit.parts : [];
 };
 
 const authenticate = (
@@ -333,7 +328,7 @@ const authenticate = (
 };
 
 const attachmentBytes = (delivery: Delivery): number =>
-  delivery.message.parts.reduce(
+  contentOf(delivery).reduce(
     (total, part) =>
       total + (part.type === "artifact" ? Buffer.byteLength(part.content, "base64") : 0),
     0,
@@ -394,6 +389,10 @@ export const receiveDelivery = async (
   } catch (error) {
     if (error instanceof PausedError) {
       return failure(403, "PAUSED", error.message);
+    }
+
+    if (error instanceof BusyError) {
+      return failure(503, "BUSY", error.message);
     }
 
     if (

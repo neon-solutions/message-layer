@@ -20,8 +20,8 @@ type SearchHarness = {
   close: () => Promise<void>;
 };
 
-async function makeHarness(plugins: PluginSpec[]): Promise<SearchHarness> {
-  const db = await connect(`memory://search-${Math.random().toString(16).slice(2)}`);
+async function makeHarness(plugins: PluginSpec[], existing?: SqlDatabase): Promise<SearchHarness> {
+  const db = existing ?? (await connect(`memory://search-${Math.random().toString(16).slice(2)}`));
   const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus });
   const app = createApp(service);
@@ -300,6 +300,117 @@ describe("search plugin (standalone)", () => {
       (r) => r.body.hits.find((hit) => hit.entityType === "message") === undefined,
     );
     expect(after.body.hits.find((h) => h.entityType === "message")).toBeUndefined();
+  });
+
+  test("an edited message is found by its new text only, at its own position", async () => {
+    const orgId = await h.service.createOrg("Edit");
+    const actorId = await h.service.createActor(orgId, "human", "editor");
+    const admin: Principal = {
+      actorId,
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "test",
+    };
+    const ch = await h.service.createChannel(admin, "edit-ch", "public");
+    const { messageId } = await h.service.appendMessage(admin, {
+      streamId: ch,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "aubergine" } }],
+      idempotencyKey: "a",
+    });
+    const find = async (q: string) =>
+      http<{ hits: SearchHit[] }>(h.app, "GET", `/v1/search?q=${q}&entityTypes=message`, admin);
+
+    const before = await eventually(async () => find("aubergine"), (r) => r.body.hits.length === 1);
+    expect(before.body.hits).toHaveLength(1);
+    await h.service.editMessage(admin, messageId, [{ type: "text", payload: { text: "courgette" } }]);
+    const found = await eventually(async () => find("courgette"), (r) => r.body.hits.length === 1);
+    expect(found.body.hits[0]).toMatchObject({ entityId: messageId, metadata: { streamSeq: 1 } });
+    expect((await find("aubergine")).body.hits).toEqual([]);
+
+    await h.service.editMessage(admin, messageId, [{ type: "ui", payload: { chart: 1 } }]);
+    const after = await eventually(async () => find("courgette"), (r) => r.body.hits.length === 0);
+    expect(after.body.hits).toEqual([]);
+  });
+
+  test("nothing keeps the old text of a changed message, even one changed while the plugins were off", async () => {
+    const plugins: PluginSpec[] = ["memory", "search"];
+    const running = await makeHarness(plugins);
+    const { db } = running;
+    let { service } = running;
+    const orgId = await service.createOrg("Changed");
+    const actorId = await service.createActor(orgId, "human", "editor");
+    const admin: Principal = {
+      actorId,
+      orgId,
+      scopes: ["channel:create", "thread:create", "message:append"],
+      provider: "test",
+    };
+    const ch = await service.createChannel(admin, "changed-ch", "public");
+    const say = async (text: string) => {
+      const { messageId } = await service.appendMessage(admin, {
+        streamId: ch,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text } }],
+        idempotencyKey: text,
+      });
+      await service.createThread(admin, ch, messageId, "public");
+      return messageId;
+    };
+    const stored = async () => {
+      const { rows } = await db.query(
+        `SELECT entity_type || ' ' || title AS line FROM search_documents
+          WHERE entity_type IN ('memory','message','thread')
+         UNION ALL SELECT 'unit ' || canonical_text FROM memory_units ORDER BY line`,
+      );
+      return rows.map((row) => String(row.line).replace(/^thread thread .*/, "thread untitled"));
+    };
+    const about = (text: string) => [`memory ${text}`, `message ${text}`, `thread re: ${text}`, `unit ${text}`];
+    const expectStored = async (lines: string[]) =>
+      expect.poll(stored, { timeout: 5000 }).toEqual(lines.toSorted());
+
+    const edited = await say("aubergines are purple");
+    const redacted = await say("beetroots are purple");
+    await expectStored([...about("aubergines are purple"), ...about("beetroots are purple")]);
+
+    await service.editMessage(admin, edited, [{ type: "text", payload: { text: "courgettes are green" } }]);
+    await service.redactMessage(admin, redacted);
+    await expectStored([...about("courgettes are green"), "thread untitled"]);
+
+    await running.dispose();
+    await service.editMessage(admin, edited, [{ type: "ui", payload: { chart: 1 } }]);
+    const restarted = await makeHarness(plugins, db);
+    ({ service } = restarted);
+    await expectStored(["thread untitled", "thread untitled"]);
+
+    // Without memory, its units keep the old text, and search must not show it.
+    const [first, second, third] = [await say("figs are sweet"), await say("grapes are sweet"), await say("herbs are green")];
+    await expectStored(
+      ["figs are sweet", "grapes are sweet", "herbs are green"].flatMap(about).concat("thread untitled", "thread untitled"),
+    );
+    await restarted.dispose();
+    await service.editMessage(admin, first, [{ type: "text", payload: { text: "figs are dry" } }]);
+    await service.redactMessage(admin, second);
+    const memories = async () => (await stored()).filter((line) => line.startsWith("memory"));
+    // What a version before 0.4.0 left. Its times don't tell which version of a message it read.
+    await db.query("ALTER TABLE memory_source_messages DROP COLUMN changed_seq");
+    await db.query("UPDATE memory_source_messages SET created_at='2999-01-01T00:00:00.000Z'");
+    const alone = await makeHarness(["search"], db);
+    ({ service } = alone);
+    expect(await memories()).toEqual(["memory herbs are green"]);
+    await service.editMessage(admin, third, [{ type: "text", payload: { text: "herbs are dry" } }]);
+    await expect.poll(memories, { timeout: 5000 }).toEqual([]);
+    await alone.dispose();
+    // Before 0.4.0, memory could stop between deleting the source and the unit.
+    await db.query("DELETE FROM memory_source_messages WHERE message_id=?", [second]);
+    const both = await makeHarness(plugins, db);
+    await expectStored([
+      ...["figs are dry", "herbs are dry"].flatMap(about),
+      "thread untitled",
+      "thread untitled",
+      "thread untitled",
+    ]);
+    await both.close();
   });
 
   test("autosuggest returns actor / channel / thread labels only", async () => {

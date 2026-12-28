@@ -1,6 +1,6 @@
 ---
 title: Messages, streams and cursors
-description: Append structured messages, redact content, list messages in streamSeq order, replay stream events and track read cursors.
+description: Append structured messages, edit and redact them, list messages in streamSeq order, replay stream events and track read cursors.
 ---
 
 ## `POST /v1/messages`
@@ -37,9 +37,27 @@ Appends a structured message to a channel or thread. Requires read access to the
 }
 ```
 
+## `POST /v1/messages/:messageId/edit`
+
+Replaces all parts of a message and sets `editedAt`. Only the author can edit, and needs `message:append` on the stream. The message keeps its `streamSeq` and `createdAt`.
+
+**Request body**
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `parts` | `MessagePart[]` | yes | The new content, at least one part |
+
+**Response `200`**
+
+```json
+{ "ok": true }
+```
+
+Sending the current parts again changes nothing and emits no event. A redacted message, or one whose current or new parts contain a `command`, returns `400`.
+
 ## `POST /v1/messages/:messageId/redact`
 
-Clears a message's parts and marks `redacted: true` while preserving its `streamSeq` slot. Allowed for the original author or principals with `message:redact` (scope or stream grant).
+Clears a message's parts and marks `redacted: true` while keeping its `streamSeq`. Allowed for the original author or principals with `message:redact` (scope or stream grant).
 
 **Request body**
 
@@ -76,6 +94,7 @@ Lists messages in a stream in ascending `streamSeq` order. Requires read access 
       "createdAt": "2026-06-15T18:06:00.000Z",
       "redacted": false,
       "redactedAt": null,
+      "editedAt": null,
       "parts": [
         { "index": 0, "type": "text", "payload": { "text": "Ready to deploy build 42." } }
       ]
@@ -86,7 +105,7 @@ Lists messages in a stream in ascending `streamSeq` order. Requires read access 
 
 ## `GET /v1/streams/:streamId/subscribe`
 
-Replays up to 200 durable stream events from SQL in ascending `streamSeq` order. When a full 200-event page is returned, request the next page with `fromSeq` set to `lastStreamSeq - 1` and deduplicate (`message.appended` by `streamSeq`, `mention.recorded` and `command.invoked` by `(payload.messageId, payload.partIndex)`) so same-`streamSeq` events split across a page boundary are not skipped. Requires read access to the stream.
+Replays up to 200 durable stream events from SQL in ascending `streamSeq` order. A page ends after a complete position, so it can hold a few more than 200. While a page has 200 events or more, request the next one with `fromSeq` set to its last `streamSeq`. Requires read access to the stream.
 
 **Query parameters**
 

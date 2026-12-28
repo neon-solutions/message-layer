@@ -1,7 +1,7 @@
 import { Effect, Predicate, Schema } from "effect";
 import type { SqlReader } from "./db.js";
 import { ValidationFailedError } from "./errors.js";
-import { JsonRecordSchema } from "./schemas.js";
+import { formatSchemaError, JsonRecordSchema, MessagePartSchema } from "./schemas.js";
 import type { JsonObject, MessagePart, Principal, Visibility } from "./schemas.js";
 import type { AppendMessageInput, PermissionRequestContext } from "./types.js";
 
@@ -17,6 +17,27 @@ const ActiveCommandRowSchema = Schema.Struct({
   owner_actor_id: Schema.String,
   display_name: Schema.String,
 });
+
+export const decodeMessageParts = (parts: readonly MessagePart[]) =>
+  Effect.gen(function* () {
+    if (parts.length === 0) {
+      return yield* ValidationFailedError.make({ message: "parts must be non-empty" });
+    }
+
+    return yield* Effect.forEach(
+      parts,
+      (part) =>
+        Schema.decodeEffect(MessagePartSchema)(part).pipe(
+          Effect.mapError((cause) =>
+            ValidationFailedError.make({
+              message: `invalid message part: ${formatSchemaError(cause)}`,
+              cause,
+            }),
+          ),
+        ),
+      { concurrency: 1 },
+    );
+  });
 
 export type MentionPartInput = {
   readonly actorId: string;

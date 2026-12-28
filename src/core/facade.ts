@@ -6,6 +6,7 @@ import type { EventBus } from "../event-bus.js";
 import { DEFAULT_ARTIFACT_MAX_BYTES, InMemoryStorageAdapter } from "../storage.js";
 import type { StorageAdapter } from "../storage.js";
 import { ArtifactService } from "./artifacts.js";
+import type { RegisterArtifactOptions } from "./artifacts.js";
 import { AuditService } from "./audit.js";
 import { ChannelService } from "./channels.js";
 import { ClientService } from "./clients.js";
@@ -16,6 +17,7 @@ import type { GrantLookupInput } from "./grants-ops.js";
 import { GrantService } from "./grants.js";
 import { buildMessageLayerLive } from "./layer.js";
 import type { MessageLayerServices } from "./layer.js";
+import type { WriteOptions } from "./messages-write.js";
 import { MessageService } from "./messages.js";
 import { OrgService } from "./orgs.js";
 import { PermissionRequestService } from "./permission-requests.js";
@@ -32,6 +34,8 @@ import type {
   RegisterArtifactInput,
   UnreadSummaryOptions,
 } from "./types.js";
+
+type MessageParts = AppendMessageInput["parts"];
 
 export class MessageLayer {
   public readonly db: SqlDatabase;
@@ -194,17 +198,18 @@ export class MessageLayer {
   public async appendMessage(
     principal: Principal,
     input: AppendMessageInput & { readonly autoRequestOnDeny?: false | undefined },
+    options?: WriteOptions,
   ): Promise<AppendMessageSuccess>;
-  public async appendMessage(
-    principal: Principal,
-    input: AppendMessageInput,
-  ): Promise<AppendMessageResult>;
-  public async appendMessage(
-    principal: Principal,
-    input: AppendMessageInput,
-  ): Promise<AppendMessageResult> {
+  public async appendMessage(principal: Principal, input: AppendMessageInput, options?: WriteOptions): Promise<AppendMessageResult>;
+  public async appendMessage(principal: Principal, input: AppendMessageInput, options?: WriteOptions): Promise<AppendMessageResult> {
     return this.runEffect(
-      Effect.flatMap(MessageService, (svc) => svc.appendMessage(principal, input)),
+      Effect.flatMap(MessageService, (svc) => svc.appendMessage(principal, input, options)),
+    );
+  }
+
+  public async editMessage(principal: Principal, messageId: string, parts: MessageParts, options?: WriteOptions) {
+    return this.runEffect(
+      Effect.flatMap(MessageService, (svc) => svc.editMessage(principal, messageId, parts, options)),
     );
   }
 
@@ -372,9 +377,9 @@ export class MessageLayer {
     );
   }
 
-  public async registerArtifact(principal: Principal, input: RegisterArtifactInput) {
+  public async registerArtifact(principal: Principal, input: RegisterArtifactInput, options?: RegisterArtifactOptions) {
     return this.runEffect(
-      Effect.flatMap(ArtifactService, (svc) => svc.registerArtifact(principal, input)),
+      Effect.flatMap(ArtifactService, (svc) => svc.registerArtifact(principal, input, options)),
     );
   }
 

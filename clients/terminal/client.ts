@@ -187,6 +187,7 @@ ${bold("message-layer raw REPL")}
   grant <actorId> <resourceType> <resourceId|none> <capability>
   revoke <grantId>
   post <streamId> <channel|thread> <text> [--auto-request]
+  edit <messageId> <text>                        replaces all parts, attachments too
   redact <messageId> [reason]
   list <streamId> [afterSeq] [limit]
   subscribe <streamId> [fromSeq]                 HTTP replay
@@ -669,6 +670,18 @@ async function main(): Promise<void> {
               idempotencyKey: `terminal-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`,
               ...(autoRequest ? { autoRequestOnDeny: true } : {}),
             },
+            requirePrincipal: true,
+          }));
+          continue;
+        }
+
+        if (cmd === "edit") {
+          const [messageId, ...textParts] = rest;
+          const text = textParts.join(" ");
+          if (!messageId || !text) throw new Error("usage: edit <messageId> <text>");
+          console.log(await apiCall(rawState, `/v1/messages/${messageId}/edit`, {
+            method: "POST",
+            body: { parts: [{ type: "text", payload: { text } }] },
             requirePrincipal: true,
           }));
           continue;

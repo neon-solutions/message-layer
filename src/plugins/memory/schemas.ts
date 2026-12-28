@@ -5,6 +5,14 @@ import { JsonRecordSchema } from "../../core/schemas.js";
 const StreamTypeSchema = Schema.Literals(["channel", "thread"]);
 const VisibilitySchema = Schema.Literals(["private", "public"]);
 
+/** The message's `changed_seq` when its text was read, which tells what version a unit is from. */
+export const SOURCE_VERSION_SQL =
+  "ALTER TABLE IF EXISTS memory_source_messages ADD COLUMN IF NOT EXISTS changed_seq INTEGER";
+
+/** Sources (`s`) whose message (`m`) is redacted or has another version by now. */
+export const STALE_SOURCES_SQL = `memory_source_messages s JOIN messages m ON m.id = s.message_id
+  AND (m.redacted = 1 OR s.changed_seq IS DISTINCT FROM m.changed_seq)`;
+
 export const MEMORY_SCHEMA = [
   `CREATE TABLE IF NOT EXISTS memory_units (
     id TEXT PRIMARY KEY,
@@ -35,6 +43,7 @@ export const MEMORY_SCHEMA = [
     PRIMARY KEY (memory_id, message_id),
     FOREIGN KEY (memory_id) REFERENCES memory_units(id) ON DELETE CASCADE
   )`,
+  SOURCE_VERSION_SQL,
   `CREATE INDEX IF NOT EXISTS idx_memory_units_stream ON memory_units(org_id, source_stream_id, created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_memory_units_promoted ON memory_units(org_id, promoted, promoted_at)`,
   `CREATE INDEX IF NOT EXISTS idx_memory_source_message ON memory_source_messages(message_id)`,
@@ -61,6 +70,14 @@ export const MemoryRowSchema = Schema.Struct({
 
 export type MemoryRow = typeof MemoryRowSchema.Type;
 
+export const ChangedMessageRowSchema = Schema.Struct({
+  id: Schema.String,
+  org_id: Schema.String,
+  stream_id: Schema.String,
+  actor_id: Schema.String,
+  created_at: Schema.String,
+});
+
 export const SourceMessageRowSchema = Schema.Struct({
   memory_id: Schema.String,
   message_id: Schema.String,
@@ -71,16 +88,13 @@ export const VisibilityRowSchema = Schema.Struct({
 });
 
 export const MessagePartRowSchema = Schema.Struct({
+  changed_seq: Schema.NullOr(Schema.Finite),
   part_type: Schema.String,
   payload_json: Schema.NullOr(Schema.String),
 });
 
 export const MemoryIdRowSchema = Schema.Struct({
   memory_id: Schema.String,
-});
-
-export const CountRowSchema = Schema.Struct({
-  n: Schema.Union([Schema.Finite, Schema.String]),
 });
 
 export const IdRowSchema = Schema.Struct({

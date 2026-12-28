@@ -28,6 +28,7 @@ export type MessageRecord = {
   createdAt: string;
   redacted: boolean;
   redactedAt: string | null;
+  editedAt: string | null;
   parts: MessageRecordPart[];
 };
 

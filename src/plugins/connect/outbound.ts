@@ -5,22 +5,22 @@ import type { JsonObject } from "../../core/schemas.js";
 import { NotFoundError, PermissionError } from "../../types.js";
 import type { MessageRecord } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
+import { isWithdrawn, listChanges, pendingStreams, recordWithheld } from "./changes.js";
+import type { Change, PendingStream } from "./changes.js";
 import { ActorRowSchema, ReceiptSchema } from "./schemas.js";
-import type { Delivery, WirePart } from "./schemas.js";
+import type { Delivery, WireMessage, WirePart } from "./schemas.js";
 import { mapInOrder } from "./sequence.js";
 import { digestOf, signDelivery } from "./signing.js";
 import {
   acquireLease,
   advanceCursor,
   isActive,
-  isRedacted,
-  pendingStreams,
   rejectMessage,
   releaseLease,
   remoteIdsByActor,
   renewLease,
 } from "./store.js";
-import type { ConnectDeps, Lease, Link, PendingStream } from "./store.js";
+import type { ConnectDeps, Lease, Link } from "./store.js";
 import { readBody, toLine } from "./text.js";
 
 const PAGE_SIZE = 50;
@@ -38,9 +38,10 @@ export type OutboundOptions = {
 
 type SendOptions = OutboundOptions & { readonly lease: Lease };
 
-type Author = Delivery["message"]["author"];
+type Author = WireMessage["author"];
 
 type OutgoingMessage = {
+  readonly change: Change;
   readonly record: MessageRecord;
   readonly stream: PendingStream;
   readonly author: Author;
@@ -206,10 +207,16 @@ const buildDelivery = async (
     },
   );
 
-  return {
-    message: { id: message.record.id, author: message.author, parts },
-    thread: message.stream.parent ?? undefined,
+  const wire: WireMessage = {
+    id: message.record.id,
+    author: message.author,
+    parts,
+    revision: message.change.revision,
   };
+
+  return message.change.kind === "edit"
+    ? { edit: wire }
+    : { message: wire, thread: message.stream.parent ?? undefined };
 };
 
 type DeliveryResult = {
@@ -273,7 +280,7 @@ const assertMaySend = async (deps: ConnectDeps, link: Link, lease: Lease): Promi
   }
 };
 
-/** Null when the message or its parent was redacted, which can happen until the moment it is sent. */
+/** Null when the message was withdrawn, which can happen until the moment it is sent. */
 const attemptDelivery = async (
   deps: ConnectDeps,
   link: Link,
@@ -284,33 +291,87 @@ const attemptDelivery = async (
 
   await assertMaySend(deps, link, options.lease);
 
-  const { streamId } = message.stream;
-
-  return (await isRedacted(deps, { streamId, id: message.record.id }))
+  return (await isWithdrawn(deps, link, message.stream.streamId, message.change))
     ? null
     : postDelivery(link, delivery, options);
 };
 
-const sendMessage = async (
+const sendContent = async (
   deps: ConnectDeps,
   link: Link,
   message: OutgoingMessage,
   options: SendOptions,
-): Promise<void> => {
-  const { streamId } = message.stream;
-  const { id, streamSeq: seq } = message.record;
+): Promise<DeliveryResult | null> => {
   const full = await attemptDelivery(deps, link, message, options);
 
-  const result =
-    full?.status === 413
-      ? await attemptDelivery(deps, link, message, { ...options, maxArtifactBytes: 0 })
-      : full;
+  return full?.status === 413
+    ? attemptDelivery(deps, link, message, { ...options, maxArtifactBytes: 0 })
+    : full;
+};
+
+const sendRedaction = async (
+  deps: ConnectDeps,
+  link: Link,
+  id: string,
+  options: SendOptions,
+): Promise<DeliveryResult> => {
+  await assertMaySend(deps, link, options.lease);
+
+  return postDelivery(link, { redaction: { id } }, options);
+};
+
+/** The version to send. Null when the message is gone or was redacted since. */
+const readRecord = async (
+  deps: ConnectDeps,
+  link: Link,
+  stream: PendingStream,
+  change: Change,
+): Promise<MessageRecord | null> => {
+  const [record] = await deps.service.listMessages(link.principal, stream.streamId, {
+    streamType: stream.streamType,
+    afterSeq: change.stream_seq - 1,
+    limit: 1,
+  });
+
+  return record?.id === change.id && !record.redacted ? record : null;
+};
+
+const sendChange = async (
+  deps: ConnectDeps,
+  link: Link,
+  outgoing: Omit<OutgoingMessage, "record">,
+  options: SendOptions,
+): Promise<DeliveryResult | null> => {
+  const { change, stream } = outgoing;
+
+  if (change.kind === "redaction") {
+    return sendRedaction(deps, link, change.id, options);
+  }
+
+  const record = await readRecord(deps, link, stream, change);
+
+  return record === null ? null : sendContent(deps, link, { ...outgoing, record }, options);
+};
+
+const deliverChange = async (
+  deps: ConnectDeps,
+  link: Link,
+  outgoing: Omit<OutgoingMessage, "record">,
+  options: SendOptions,
+): Promise<void> => {
+  const { streamId } = outgoing.stream;
+  const { id, kind, seq } = outgoing.change;
+  const result = await sendChange(deps, link, outgoing, options);
+
+  if (result === null && kind === "post") {
+    await recordWithheld(deps, link, id);
+  }
 
   if (result === null || result.isAccepted) {
     await advanceCursor(deps.db, link.id, streamId, seq);
   } else if (result.status === 413 || result.status === 422) {
     await rejectMessage(deps, link.id, { streamId, seq }, result.reason);
-    options.logger(`[connect] ${link.id}: message ${id} rejected: ${result.reason}`);
+    options.logger(`[connect] ${link.id}: ${kind} of message ${id} rejected: ${result.reason}`);
   } else {
     throw new Error(result.reason);
   }
@@ -322,43 +383,36 @@ const flushStream = async (
   stream: PendingStream,
   options: SendOptions,
 ): Promise<void> => {
-  const page = await deps.service.listMessages(link.principal, stream.streamId, {
-    streamType: stream.streamType,
-    afterSeq: stream.afterSeq,
-    limit: PAGE_SIZE,
-  });
+  // Later changes wait for the next pass, so a busy channel can't hold back its threads.
+  const changes = await listChanges(deps, link, stream, PAGE_SIZE);
+  const last = changes.at(-1);
 
-  // Later messages wait for the next pass, so a busy channel can't hold back its threads.
-  const records = page.filter((record) => record.streamSeq <= stream.lastSeq);
-  const last = records.at(-1);
+  if (last !== undefined) {
+    // Read after the changes: an author is linked before their first message is stored, so a
+    // received message is always recognised and never sent back.
+    const remoteActors = await remoteIdsByActor(deps, link);
 
-  if (last === undefined) {
-    // Skips numbers no message has anymore, so the stream doesn't stay pending forever.
-    await advanceCursor(deps.db, link.id, stream.streamId, stream.lastSeq);
+    const authors = await loadActors(deps, link.orgId, [
+      ...new Set(changes.map((change) => change.actor_id)),
+    ]);
 
-    return;
+    await mapInOrder(changes, async (change) => {
+      const author = authors.get(change.actor_id);
+
+      if (author !== undefined && !remoteActors.has(change.actor_id)) {
+        await deliverChange(deps, link, { change, stream, author, remoteActors }, options);
+      }
+    });
   }
 
-  // Read after the messages: an author is linked before their first message is stored, so a
-  // received message is always recognised and never sent back.
-  const remoteActors = await remoteIdsByActor(deps, link);
+  // Also skips the numbers that nothing has anymore, so the stream doesn't stay pending forever.
+  const hasMore = last !== undefined && changes.length === PAGE_SIZE;
+  const doneSeq = hasMore ? last.seq : stream.lastSeq;
 
-  const authors = await loadActors(deps, link.orgId, [
-    ...new Set(records.map((record) => record.actorId)),
-  ]);
+  await advanceCursor(deps.db, link.id, stream.streamId, doneSeq);
 
-  await mapInOrder(records, async (record) => {
-    const author = authors.get(record.actorId);
-
-    if (author !== undefined && !record.redacted && !remoteActors.has(record.actorId)) {
-      await sendMessage(deps, link, { record, stream, author, remoteActors }, options);
-    }
-  });
-
-  await advanceCursor(deps.db, link.id, stream.streamId, last.streamSeq);
-
-  if (last.streamSeq < stream.lastSeq) {
-    await flushStream(deps, link, { ...stream, afterSeq: last.streamSeq }, options);
+  if (hasMore) {
+    await flushStream(deps, link, { ...stream, afterSeq: doneSeq }, options);
   }
 };
 

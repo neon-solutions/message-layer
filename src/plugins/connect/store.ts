@@ -1,14 +1,13 @@
 import type { KeyObject } from "node:crypto";
 import type { DbClient, SqlDatabase } from "../../db.js";
 import type { MessageLayerService } from "../../service.js";
-import type { Principal, StreamType, Visibility } from "../../types.js";
+import type { Principal, Visibility } from "../../types.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 import {
   ActorLinkRowSchema,
   ConnectionRowSchema,
   IdRowSchema,
   LocalIdRowSchema,
-  PendingStreamRowSchema,
 } from "./schemas.js";
 import type { ConnectConnection, ThreadParent } from "./schemas.js";
 
@@ -47,7 +46,7 @@ const connectionPrincipal = (orgId: string, actorId: string): Principal => ({
 
 type LinkKind = "actor" | "thread" | "artifact";
 
-const findLocalId = async (
+export const findLocalId = async (
   deps: ConnectDeps,
   connectionId: string,
   kind: LinkKind,
@@ -260,21 +259,6 @@ export const remoteIdsByActor = async (
   );
 };
 
-/** True if the message or, in a thread, its parent was redacted. */
-export const isRedacted = async (
-  deps: ConnectDeps,
-  message: { readonly streamId: string; readonly id: string },
-): Promise<boolean> => {
-  const { rows } = await deps.db.query(
-    `SELECT id FROM messages
-      WHERE redacted = 1
-        AND (id = ? OR id = (SELECT parent_message_id FROM threads WHERE id = ?))`,
-    [message.id, message.streamId],
-  );
-
-  return rows.length > 0;
-};
-
 export type Lease = { readonly owner: string; readonly durationMs: number };
 
 /**
@@ -362,74 +346,6 @@ export const findSharedMessage = async (
         );
 
   return decodeFirstSqlRow(IdRowSchema, rows, "messages")?.id ?? null;
-};
-
-export const findDelivered = async (
-  deps: ConnectDeps,
-  link: Link,
-  input: { readonly streamId: string; readonly actorId: string; readonly remoteId: string },
-): Promise<string | null> => {
-  const { rows } = await deps.db.query(
-    "SELECT id FROM messages WHERE org_id=? AND stream_id=? AND actor_id=? AND idempotency_key=?",
-    [link.orgId, input.streamId, input.actorId, idempotencyKey(link.id, input.remoteId)],
-  );
-
-  return decodeFirstSqlRow(IdRowSchema, rows, "messages")?.id ?? null;
-};
-
-export type PendingStream = {
-  readonly streamId: string;
-  readonly streamType: StreamType;
-  readonly parent: ThreadParent | null;
-  readonly afterSeq: number;
-  readonly lastSeq: number;
-};
-
-/** Streams with messages the peer hasn't accepted. The channel comes first so parents precede threads. */
-export const pendingStreams = async (
-  deps: ConnectDeps,
-  connectionId: string,
-): Promise<readonly PendingStream[]> => {
-  const { rows } = await deps.db.query(
-    `WITH shared AS (
-       SELECT k.channel_id AS stream_id, 'channel' AS stream_type, NULL AS parent_message_id,
-              NULL AS parent_from, k.shared_after_seq AS first_seq, '' AS created_at
-         FROM connect_connections k WHERE k.id = ?
-       UNION ALL
-       SELECT t.id, 'thread',
-              CASE WHEN a.local_id IS NULL THEN p.id
-                   ELSE SUBSTR(p.idempotency_key, LENGTH('connect:' || k.id || ':') + 1) END,
-              CASE WHEN a.local_id IS NULL THEN 'sender' ELSE 'recipient' END, 0, t.created_at
-         FROM connect_connections k
-         JOIN channels c ON c.id = k.channel_id
-         JOIN threads t
-           ON t.org_id = c.org_id AND t.channel_id = c.id AND t.visibility = c.visibility
-         JOIN messages p
-           ON p.id = t.parent_message_id AND p.stream_seq > k.shared_after_seq AND p.redacted = 0
-         LEFT JOIN connect_links a
-           ON a.connection_id = k.id AND a.kind = 'actor' AND a.local_id = p.actor_id
-        WHERE k.id = ?
-     )
-     SELECT s.stream_id, s.stream_type, s.parent_message_id, s.parent_from,
-            COALESCE(cur.sent_seq, s.first_seq) AS after_seq, n.next_seq - 1 AS last_seq
-       FROM shared s
-       JOIN stream_counters n ON n.stream_id = s.stream_id
-       LEFT JOIN connect_cursors cur ON cur.connection_id = ? AND cur.stream_id = s.stream_id
-      WHERE n.next_seq - 1 > COALESCE(cur.sent_seq, s.first_seq)
-      ORDER BY s.stream_type, s.created_at`,
-    [connectionId, connectionId, connectionId],
-  );
-
-  return decodeSqlRows(PendingStreamRowSchema, rows, "connect pending streams").map((row) => ({
-    streamId: row.stream_id,
-    streamType: row.stream_type,
-    parent:
-      row.parent_message_id === null || row.parent_from === null
-        ? null
-        : { parentMessageId: row.parent_message_id, parentFrom: row.parent_from },
-    afterSeq: row.after_seq,
-    lastSeq: row.last_seq,
-  }));
 };
 
 /** Moves the cursor past `seq`. Returns false when another flush already moved it that far. */

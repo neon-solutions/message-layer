@@ -8,7 +8,7 @@ description: Derive deduplicated, privacy-scoped memory units from messages and 
 Import: `import { memoryPlugin, registerMemoryIndexProvider } from "message-layer/plugins/memory"`
 Name: `"memory"`
 
-The `memory` plugin derives reusable **memory units** from text parts of `message.appended` events. Units are normalized, chunked, deduplicated by content hash and tagged with extracted keywords, keeping provenance links in `memory_source_messages`. When a source message is redacted (`message.redacted`), its provenance edge is removed and any unit with zero live source messages is deleted.
+The `memory` plugin derives reusable **memory units** from text parts of `message.appended` events. Units are normalized, chunked, deduplicated by content hash and tagged with extracted keywords, keeping provenance links in `memory_source_messages`. When a source message is redacted (`message.redacted`), its provenance edge is removed and any unit with zero live source messages is deleted. An edit (`message.edited`) does the same and derives units from the new version.
 
 Source `streamId`, `streamType` and `visibility` are snapshotted on insert so derived knowledge respects the same privacy boundary as its source stream. Reads delegate to core's `assertCanReadStream`.
 
@@ -33,7 +33,7 @@ Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotio
 Import: `import { searchPlugin } from "message-layer/plugins/search"`
 Name: `"search"`
 
-Maintains a `search_documents` index populated from domain events (`membership.updated`, `channel.created`, `thread.created`, `message.appended`, `message.redacted` and optional `MemoryIndexEvent`s). Every hit is privacy-filtered against core `assertCanReadStream` and org membership checks before being returned.
+Maintains a `search_documents` index populated from domain events (`membership.updated`, `channel.created`, `thread.created`, `message.appended`, `message.edited`, `message.redacted` and optional `MemoryIndexEvent`s). Every hit is privacy-filtered against core `assertCanReadStream` and org membership checks before being returned.
 
 ### Routes added
 

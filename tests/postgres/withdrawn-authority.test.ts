@@ -46,6 +46,7 @@ type World = {
   /** A private channel with the three actors in it. */
   readonly channel: string;
   readonly message: string;
+  readonly deputyMessage: string;
   readonly artifact: string;
   readonly grant: string;
   readonly command: { readonly commandId: string; readonly requestId: string };
@@ -104,9 +105,10 @@ const createWorld = async (): Promise<World> => {
   }
 
   const seed = await append(admin, channel, "seed", text);
+  const own = await append({ ...deputy, scopes: ["message:append"] }, channel, "seed", text);
 
-  if (!("messageId" in seed)) {
-    throw new Error("the seed message was denied");
+  if (!("messageId" in seed) || !("messageId" in own)) {
+    throw new Error("a seed message was denied");
   }
 
   const artifact = await service.registerArtifact(admin, {
@@ -127,6 +129,7 @@ const createWorld = async (): Promise<World> => {
     member,
     channel,
     message: seed.messageId,
+    deputyMessage: own.messageId,
     artifact: artifact.id,
     grant: await service.createGrant(admin, member.actorId, "org", null, "channel:create"),
     command,
@@ -260,6 +263,11 @@ const cases: readonly Case[] = [
     }),
   ),
   revoked("appending", async ({ deputy, channel }) => append(deputy, channel, "k", text)),
+  revoked("editing", async ({ deputy, deputyMessage }) =>
+    service.editMessage(deputy, deputyMessage, [
+      { type: "text", payload: { text: "edited" } },
+    ]),
+  ),
   revoked("redacting", async ({ deputy, message }) => service.redactMessage(deputy, message)),
   {
     name: "mentioning an actor who left the private channel",
@@ -392,6 +400,8 @@ test("a write that waited for its org is dated after the wait", async () => {
     revokeGrant: async () => service.revokeGrant(admin, grant),
     revokeAllGrantsForActor: async () => service.revokeAllGrantsForActor(admin, deputy.actorId),
     deleteArtifact: async () => service.deleteArtifact(admin, artifact),
+    editMessage: async () =>
+      service.editMessage(admin, message, [{ type: "text", payload: { text: "late" } }]),
     redactMessage: async () => service.redactMessage(admin, message),
   };
 
@@ -459,7 +469,7 @@ test("writes that wait for one org leave connections for the other orgs", async 
     const pending = calls.map(async (call) => call());
 
     await append(quiet.admin, quiet.channel, "quiet", text);
-    expect(await service.listMessages(quiet.admin, quiet.channel)).toHaveLength(2);
+    expect(await service.listMessages(quiet.admin, quiet.channel)).toHaveLength(3);
 
     await holder.query("ROLLBACK");
     expect(await Promise.all(pending)).toHaveLength(calls.length);

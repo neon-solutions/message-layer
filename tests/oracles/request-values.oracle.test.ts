@@ -155,6 +155,22 @@ const REQUESTS: Readonly<Record<string, Request>> = {
       },
     }),
   },
+  "edit a message": {
+    fields: { messageId: "text", text: "json", actorId: "text", label: "json" },
+    send: async (world, fill, inPath) => ({
+      method: "POST",
+      path: `/v1/messages/${inPath("messageId", await world.message(await world.channel()))}/edit`,
+      body: {
+        parts: [
+          { type: "text", payload: { text: fill("text", "hi again") } },
+          {
+            type: "mention",
+            payload: { actorId: fill("actorId", world.actorId), label: fill("label", "Ada") },
+          },
+        ],
+      },
+    }),
+  },
   "redact a message": {
     fields: { messageId: "text", reason: "text" },
     send: async (world, fill, inPath) => ({

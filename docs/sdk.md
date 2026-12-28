@@ -307,6 +307,7 @@ type MessageRecord = {
   createdAt: string;
   redacted: boolean;
   redactedAt: string | null;
+  editedAt: string | null;
   parts: Array<{ index: number; type: string; payload: Record<string, unknown> }>;
 };
 ```
@@ -377,6 +378,14 @@ const summary = await client.getUnreadSummary({
   excludeSelf: true,
 });
 // { unread: "ack", totalUnread: 3, totalStreams: 2, streams: [...] }
+```
+
+#### `editMessage(messageId: string, parts: MessagePart[]): Promise<void>`
+
+Replace all parts of your own message. Reads return the new version with `editedAt` set, and the stream gets a `message.edited` event. The same parts again change nothing and send no event.
+
+```typescript
+await client.editMessage(messageId, [{ type: "text", payload: { text: "Deploying build 43." } }]);
 ```
 
 #### `redactMessage(messageId: string, reason?: string): Promise<void>`

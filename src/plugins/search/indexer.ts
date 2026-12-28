@@ -1,6 +1,7 @@
-import { Predicate } from "effect";
+import { Predicate, Schema } from "effect";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import type { DomainEvent } from "../../types.js";
+import { MemoryRowSchema, STALE_SOURCES_SQL, mapRow } from "../memory/schemas.js";
 import { decodeFirstSqlRow, decodeSqlRows } from "../sql-decode.js";
 import {
   ActorRowSchema,
@@ -12,6 +13,7 @@ import {
   VisibilityRowSchema,
   deterministicDocId,
   extractTextPayload,
+  memoryUnitToDoc,
   tokenize,
 } from "./schemas.js";
 import type { SearchEntityType, UpsertInput } from "./schemas.js";
@@ -242,6 +244,9 @@ export const indexMessage = async (
   const text = await firstTextOfMessage(ctx, messageId);
 
   if (text === null || text.length === 0) {
+    // An earlier version may have had text.
+    await deleteDocument(ctx, event.orgId, "message", messageId);
+
     return;
   }
 
@@ -270,10 +275,93 @@ export const indexMessage = async (
       actorId,
       streamId,
       streamType,
-      streamSeq: event.streamSeq,
-      createdAt: event.createdAt,
+      // The message's own, which differ from the event's for an edit.
+      streamSeq: event.payload.streamSeq,
+      createdAt: event.payload.createdAt,
     },
   });
+};
+
+const hasMemoryTables = async (ctx: PluginRuntimeContext): Promise<boolean> => {
+  const { rows } = await ctx.service.db.query(
+    "SELECT 1 WHERE to_regclass('memory_units') IS NOT NULL",
+  );
+
+  return rows.length > 0;
+};
+
+const deleteStaleMemoriesOf = async (
+  ctx: PluginRuntimeContext,
+  orgId: string,
+  messageId: string,
+): Promise<void> => {
+  if (await hasMemoryTables(ctx)) {
+    await ctx.service.db.query(
+      `DELETE FROM search_documents
+        WHERE org_id=? AND entity_type='memory' AND entity_id IN (
+          SELECT s.memory_id FROM ${STALE_SOURCES_SQL} WHERE m.id=?)`,
+      [orgId, messageId],
+    );
+  }
+};
+
+/** A thread's title quotes the message it hangs on, and memories are made of messages. */
+const refreshDerived = async (
+  ctx: PluginRuntimeContext,
+  orgId: string,
+  messageId: string,
+): Promise<void> => {
+  const { rows } = await ctx.service.db.query(
+    "SELECT id, org_id FROM threads WHERE org_id=? AND parent_message_id=?",
+    [orgId, messageId],
+  );
+
+  await Promise.all(
+    decodeSqlRows(OrgEntityRefRowSchema, rows, "threads").map(async (thread) =>
+      indexThreadById(ctx, orgId, thread.id),
+    ),
+  );
+
+  await deleteStaleMemoriesOf(ctx, orgId, messageId);
+};
+
+const MemoryWithSourcesRowSchema = Schema.Struct({
+  ...MemoryRowSchema.fields,
+  source_ids_json: Schema.String.pipe(Schema.Array, Schema.fromJsonString),
+});
+
+/** Memory replaces units whose message changed, but only while it is on. */
+const isCurrent = (memoryId: string): string =>
+  `EXISTS (SELECT 1 FROM memory_source_messages s WHERE s.memory_id = ${memoryId})
+   AND NOT EXISTS (SELECT 1 FROM ${STALE_SOURCES_SQL} WHERE s.memory_id = ${memoryId})`;
+
+/** Memory can run without search and the other way round, so either may have missed changes. */
+const catchUpWithMemories = async (ctx: PluginRuntimeContext): Promise<void> => {
+  if (!(await hasMemoryTables(ctx))) {
+    return;
+  }
+
+  await ctx.service.db.query(
+    `DELETE FROM search_documents d
+      WHERE d.entity_type='memory' AND NOT (${isCurrent("d.entity_id")})`,
+  );
+
+  const { rows } = await ctx.service.db.query(
+    `SELECT u.*, (
+         SELECT CAST(COALESCE(JSON_AGG(s.message_id ORDER BY s.created_at), '[]') AS TEXT)
+           FROM memory_source_messages s WHERE s.memory_id = u.id
+       ) AS source_ids_json
+       FROM memory_units u
+      WHERE ${isCurrent("u.id")}
+        AND NOT EXISTS (
+          SELECT 1 FROM search_documents d
+           WHERE d.org_id = u.org_id AND d.entity_type='memory' AND d.entity_id = u.id)`,
+  );
+
+  for (const row of decodeSqlRows(MemoryWithSourcesRowSchema, rows, "memory_units")) {
+    // oxlint-disable-next-line no-await-in-loop -- bound startup backfill DB fan-out on large databases
+    await upsertDocument(ctx, memoryUnitToDoc(mapRow(row, [...row.source_ids_json])));
+  }
 };
 
 export const handleSearchBusEvent = async (
@@ -308,12 +396,22 @@ export const handleSearchBusEvent = async (
     return;
   }
 
+  if (event.type === "message.edited" && Predicate.isString(event.payload.messageId)) {
+    await indexMessage(ctx, event);
+    await refreshDerived(ctx, event.orgId, event.payload.messageId);
+
+    return;
+  }
+
   if (event.type === "message.redacted" && Predicate.isString(event.payload.messageId)) {
     await deleteDocument(ctx, event.orgId, "message", event.payload.messageId);
+    await refreshDerived(ctx, event.orgId, event.payload.messageId);
   }
 };
 
 export const backfillExisting = async (ctx: PluginRuntimeContext): Promise<void> => {
+  await catchUpWithMemories(ctx);
+
   const actorRes = await ctx.service.db.query("SELECT id, org_id FROM actors");
   const actors = decodeSqlRows(OrgEntityRefRowSchema, actorRes.rows, "actors");
 
@@ -339,16 +437,12 @@ export const backfillExisting = async (ctx: PluginRuntimeContext): Promise<void>
   }
 
   const msgRes = await ctx.service.db.query(
-    "SELECT id, org_id, stream_id, stream_type, actor_id, stream_seq, created_at, redacted FROM messages",
+    "SELECT id, org_id, stream_id, stream_type, actor_id, stream_seq, created_at FROM messages",
   );
 
   const messages = decodeSqlRows(BackfillMessageRowSchema, msgRes.rows, "messages");
 
   for (const m of messages) {
-    if (m.redacted === 1) {
-      continue;
-    }
-
     // oxlint-disable-next-line no-await-in-loop -- bound startup backfill DB fan-out on large databases
     await indexMessage(ctx, {
       type: "message.appended",
@@ -360,6 +454,8 @@ export const backfillExisting = async (ctx: PluginRuntimeContext): Promise<void>
         messageId: m.id,
         actorId: m.actor_id,
         streamType: m.stream_type,
+        streamSeq: m.stream_seq,
+        createdAt: m.created_at,
       },
     });
   }

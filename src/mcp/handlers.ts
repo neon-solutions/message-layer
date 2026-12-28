@@ -186,6 +186,36 @@ const makeMessageHandlers = (messageService: MessageApi) => ({
   ),
 });
 
+const makeMessageChangeHandlers = (messageService: MessageApi) => ({
+  edit_message: Effect.fnUntraced(
+    function* (params: {
+      readonly messageId: string;
+      readonly text: string;
+      readonly metadata?: JsonObject | undefined;
+    }) {
+      const principal = yield* CurrentPrincipal;
+
+      yield* messageService.editMessage(principal, params.messageId, [
+        { type: "text", payload: buildTextPartPayload(params.text, params.metadata) },
+      ]);
+
+      return { ok: true as const };
+    },
+    mapToolFailure,
+  ),
+
+  redact_message: Effect.fnUntraced(
+    function* (params: { readonly messageId: string; readonly reason?: string | undefined }) {
+      const principal = yield* CurrentPrincipal;
+
+      yield* messageService.redactMessage(principal, params.messageId, params.reason);
+
+      return { ok: true as const };
+    },
+    mapToolFailure,
+  ),
+});
+
 const makeOrgAndPermissionHandlers = (
   orgService: OrgApi,
   permissionService: PermissionRequestApi,
@@ -263,6 +293,7 @@ export const MessageLayerMcpHandlersLayer = MessageLayerMcpToolkit.toLayer(
       ...makeOrgAndPermissionHandlers(orgService, permissionService),
       ...makeChannelHandlers(channelService),
       ...makeMessageHandlers(messageService),
+      ...makeMessageChangeHandlers(messageService),
     };
   }),
 );

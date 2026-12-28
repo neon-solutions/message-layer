@@ -41,6 +41,7 @@ export type WriteOp =
     }
   | { readonly kind: "revokeAll" }
   | { readonly kind: "redactSeed"; readonly stream: StreamIndex }
+  | { readonly kind: "editSeed"; readonly by: Author; readonly stream: StreamIndex }
   | { readonly kind: "register"; readonly stream: 0 | null }
   | { readonly kind: "attach"; readonly what: Attachment; readonly stream: StreamIndex }
   | { readonly kind: "deleteArtifact"; readonly stream: StreamIndex }
@@ -81,6 +82,14 @@ const opArb: Arbitrary<WriteOp> = oneof(
     arbitrary: record({ kind: constant("redactSeed" as const), stream: streamArb }),
   },
   {
+    weight: 3,
+    arbitrary: record({
+      kind: constant("editSeed" as const),
+      by: constantFrom<Author[]>("bot", "bot", "admin"),
+      stream: streamArb,
+    }),
+  },
+  {
     weight: 1,
     arbitrary: record({
       kind: constant("register" as const),
@@ -113,14 +122,24 @@ export const historyArb: Arbitrary<WriteHistory> = record({
 // Model: one write at a time.
 // ---------------------------------------------------------------------------
 
-/** `label` names the append that wrote the message. It is also the text of the message. */
-type ModelMessage = { readonly author: Author; readonly key: string; readonly label: string };
+/** `label` names the append that wrote the message. It is also the text until an edit. */
+type ModelMessage = {
+  readonly seq: number;
+  readonly author: Author;
+  readonly key: string;
+  readonly label: string;
+  readonly text: string;
+};
 
 type ModelStream = {
   readonly alive: boolean;
   /** In `streamSeq` order; where there is a seed message, it is entry 0. */
   readonly messages: readonly ModelMessage[];
-  readonly appended: number;
+  readonly nextSeq: number;
+  /** The stream's events, one per position: `appended 1`, `edited 2`, `redacted 3`. */
+  readonly history: readonly string[];
+  readonly appended: readonly number[];
+  readonly edits: number;
   readonly redactions: number;
   readonly cursors: number;
   readonly members: number;
@@ -158,7 +177,10 @@ type Step = { readonly outcome: string; readonly state: ModelState };
 const EMPTY_STREAM: ModelStream = {
   alive: true,
   messages: [],
-  appended: 0,
+  nextSeq: 1,
+  history: [],
+  appended: [],
+  edits: 0,
   redactions: 0,
   cursors: 0,
   members: 0,
@@ -173,8 +195,10 @@ const EMPTY_STREAM: ModelStream = {
 
 const seededStream = (author: Author): ModelStream => ({
   ...EMPTY_STREAM,
-  messages: [{ author, key: "seed", label: "seed" }],
-  appended: 1,
+  messages: [{ seq: 1, author, key: "seed", label: "seed", text: "seed" }],
+  nextSeq: 2,
+  history: ["appended 1"],
+  appended: [1],
   artifacts: 1,
 });
 
@@ -225,6 +249,11 @@ const spend = (state: ModelState, capability: string, stream: AppendStream): Mod
     return [{ ...state, grants: state.grants.with(position, spent) }];
   });
 
+const takePosition = (stream: ModelStream, what: string) => ({
+  nextSeq: stream.nextSeq + 1,
+  history: [...stream.history, `${what} ${stream.nextSeq}`],
+});
+
 const appendSteps = (
   state: ModelState,
   op: WriteOp & { readonly kind: "append" },
@@ -232,7 +261,7 @@ const appendSteps = (
 ): Step[] => {
   const stream = state.streams[op.stream];
 
-  const existing = stream.messages.findIndex(
+  const existing = stream.messages.find(
     ({ author, key }) => author === op.by && key === op.key,
   );
 
@@ -240,10 +269,8 @@ const appendSteps = (
     return [{ outcome: "missing", state }];
   }
 
-  if (existing !== -1) {
-    return [
-      { outcome: `replayed ${existing + 1} ${stream.messages[existing]?.label}`, state },
-    ];
+  if (existing !== undefined) {
+    return [{ outcome: `replayed ${existing.seq} ${existing.label}`, state }];
   }
 
   const paid = op.by === "admin" ? [state] : spend(state, "message:append", op.stream);
@@ -263,10 +290,14 @@ const appendSteps = (
   }
 
   return paid.map((next) => ({
-    outcome: `appended ${stream.messages.length + 1} ${label}`,
+    outcome: `appended ${stream.nextSeq} ${label}`,
     state: withStream(next, op.stream, {
-      messages: [...stream.messages, { author: op.by, key: op.key, label }],
-      appended: stream.appended + 1,
+      messages: [
+        ...stream.messages,
+        { seq: stream.nextSeq, author: op.by, key: op.key, label, text: label },
+      ],
+      appended: [...stream.appended, stream.nextSeq],
+      ...takePosition(stream, "appended"),
     }),
   }));
 };
@@ -285,7 +316,45 @@ const redactSteps = (state: ModelState, index: StreamIndex): Step[] => {
     ? [{ outcome: "denied", state }]
     : paid.map((next) => ({
         outcome: "done",
-        state: withStream(next, index, { redactions: 1 }),
+        state: withStream(next, index, {
+          redactions: 1,
+          messages: stream.messages.map((message) =>
+            message.key === "seed" ? { ...message, text: "redacted" } : message,
+          ),
+          ...takePosition(stream, "redacted"),
+        }),
+      }));
+};
+
+const editSteps = (
+  state: ModelState,
+  op: WriteOp & { readonly kind: "editSeed" },
+  label: string,
+): Step[] => {
+  const stream = state.streams[op.stream];
+
+  // Only the author may edit, and no grant changes that.
+  if (op.by !== (op.stream === 0 ? "bot" : "admin")) {
+    return [{ outcome: "denied", state }];
+  }
+
+  if (stream.redactions > 0) {
+    return [{ outcome: "refused", state }];
+  }
+
+  const paid = op.by === "admin" ? [state] : spend(state, "message:append", op.stream);
+
+  return paid.length === 0
+    ? [{ outcome: "denied", state }]
+    : paid.map((next) => ({
+        outcome: "done",
+        state: withStream(next, op.stream, {
+          messages: stream.messages.map((message) =>
+            message.key === "seed" ? { ...message, text: label } : message,
+          ),
+          edits: stream.edits + 1,
+          ...takePosition(stream, "edited"),
+        }),
       }));
 };
 
@@ -347,6 +416,7 @@ const deleteChannelStep = (state: ModelState, index: StreamIndex): Step => ({
     {
       alive: false,
       messages: [],
+      history: [],
       cursors: 0,
       members: 0,
       threads: 0,
@@ -389,6 +459,9 @@ const steps = (state: ModelState, op: WriteOp, label: string): Step[] => {
   switch (op.kind) {
     case "redactSeed": {
       return redactSteps(state, op.stream);
+    }
+    case "editSeed": {
+      return editSteps(state, op, label);
     }
     case "register": {
       return [registerStep(state, op.stream)];
@@ -474,7 +547,9 @@ const StreamViewSchema = Schema.Struct({
   commandRequests: Schema.Finite,
   appendRequests: Schema.Finite,
   auditedAppendRequests: Schema.Finite,
+  history: Schema.Array(Schema.String),
   auditedAppends: Schema.Array(Schema.Finite),
+  auditedEdits: Schema.Finite,
   auditedRedactions: Schema.Finite,
   auditedArtifactDeletions: Schema.Finite,
   auditedDeletions: Schema.Finite,
@@ -498,8 +573,7 @@ export type StreamView = typeof StreamViewSchema.Type;
 const streamView = (stream: ModelStream): StreamView => ({
   exists: stream.alive,
   messages: stream.messages.map(
-    ({ author, key, label }, index) =>
-      `${index + 1} ${author}/${key} ${label}: ${index === 0 && stream.redactions > 0 ? "redacted" : label}`,
+    ({ seq, author, key, label, text }) => `${seq} ${author}/${key} ${label}: ${text}`,
   ),
   cursors: stream.cursors,
   members: stream.members,
@@ -509,7 +583,9 @@ const streamView = (stream: ModelStream): StreamView => ({
   commandRequests: stream.pendingCommands,
   appendRequests: stream.appendRequests,
   auditedAppendRequests: stream.appendRequestsOpened,
-  auditedAppends: Array.from({ length: stream.appended }, (_, index) => index + 1),
+  history: stream.history,
+  auditedAppends: stream.appended,
+  auditedEdits: stream.edits,
   auditedRedactions: stream.redactions,
   auditedArtifactDeletions: stream.artifactDeletions,
   auditedDeletions: stream.deletions,
@@ -681,6 +757,10 @@ export const reachedStates = (
 
       if (countKind(ops, "redactSeed", stream) > 1) {
         reached.add("message redacted twice at once");
+      }
+
+      if (countKind(ops, "editSeed", stream) > 0 && countKind(ops, "redactSeed", stream) > 0) {
+        reached.add("edit overlaps the message's redaction");
       }
 
       if (countKind(ops, "deleteArtifact", stream) > 1) {
@@ -891,6 +971,13 @@ const run = async (world: World, op: WriteOp, label: string): Promise<string> =>
 
       return "done";
     }
+    case "editSeed": {
+      await service.editMessage(op.by === "admin" ? admin : bot, world.seeds[op.stream] ?? "", [
+        { type: "text", payload: { text: label } },
+      ]);
+
+      return "done";
+    }
     case "register": {
       await service.registerCommand(bot, {
         name: "deploy",
@@ -928,6 +1015,10 @@ const refusal = (error: unknown): string => {
 
   if (error instanceof ValidationError && error.message.includes("already registered")) {
     return "duplicate";
+  }
+
+  if (error instanceof ValidationError && error.message.includes("can't be edited")) {
+    return "refused";
   }
 
   return `failed: ${String(error)}`;
@@ -1015,6 +1106,12 @@ const readSettled = async (world: World): Promise<SettledView> => {
         [channelId],
       );
 
+      const history = await db.query(
+        `SELECT event_type, stream_seq FROM events
+          WHERE stream_id=? AND event_type LIKE 'message.%' ORDER BY stream_seq`,
+        [channelId],
+      );
+
       return {
         exists: (await count("FROM channels WHERE id=?", [channelId])) === 1,
         messages: rows.map(
@@ -1035,11 +1132,15 @@ const readSettled = async (world: World): Promise<SettledView> => {
         commandRequests: await openRequests(channelId, "command:register"),
         appendRequests: await openRequests(channelId, "message:append"),
         auditedAppendRequests: audited("permission_request.created", "resourceId", channelId),
+        history: history.rows.map(
+          (row) => `${String(row.event_type).replace("message.", "")} ${row.stream_seq}`,
+        ),
         auditedAppends: audit.flatMap((row) =>
           row.eventType === "message.appended" && row.payload.streamId === channelId
             ? [Number(row.payload.streamSeq)]
             : [],
         ),
+        auditedEdits: audited("message.edited", "messageId", world.seeds[index] ?? ""),
         auditedRedactions: audited("message.redacted", "messageId", world.seeds[index] ?? ""),
         auditedArtifactDeletions: audited(
           "artifact.deleted",
@@ -1223,6 +1324,27 @@ export const constructedHistories = [
           append("admin", 2, "k0"),
           append("bot", 2, "k0"),
           append("bot", 2, "k1"),
+        ],
+      ],
+    }),
+  },
+  {
+    name: "an edit overlaps the redaction of its message and an append",
+    enters: ["edit overlaps the message's redaction"],
+    build: (): WriteHistory => ({
+      rounds: [
+        [grant(1)],
+        [
+          { kind: "editSeed", by: "bot", stream: 0 },
+          { kind: "redactSeed", stream: 0 },
+          append("bot", 0, "k0"),
+          append("admin", 0, "k0"),
+        ],
+        [
+          { kind: "editSeed", by: "admin", stream: 1 },
+          { kind: "editSeed", by: "admin", stream: 1 },
+          { kind: "editSeed", by: "bot", stream: 1 },
+          append("admin", 1, "k0"),
         ],
       ],
     }),

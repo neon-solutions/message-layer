@@ -46,6 +46,11 @@ function toWsUrl(baseUrl: string): string {
   return url.protocol === "https:" ? url.toString().replace(/^https:/, "wss:") : url.toString().replace(/^http:/, "ws:");
 }
 
+/** The message's own position. An edit that adds a mention has a later one. */
+function messageSeqOf(payload: Record<string, unknown> | undefined, eventSeq: number): number {
+  return typeof payload?.streamSeq === "number" ? payload.streamSeq : eventSeq;
+}
+
 async function handleIncomingMessage(
   mastraAgent: Agent,
   client: MessageLayerClient,
@@ -322,7 +327,7 @@ async function pollLoop(input: {
           channel.name,
           shouldHandleDm ? "dm" : shouldHandleMention ? "mention" : "general",
           input.principalActorId,
-          seq,
+          messageSeqOf(event.payload, seq),
         );
         handled += 1;
         if (input.once && handled >= 1) return;
@@ -408,7 +413,7 @@ async function subscribeLoop(input: {
           channel.name,
           shouldHandleDm ? "dm" : shouldHandleMention ? "mention" : "general",
           input.principal.actorId,
-          seq,
+          messageSeqOf(event.payload, seq),
         );
         handled += 1;
         if (input.once && handled >= 1) {

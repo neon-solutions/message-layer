@@ -7,6 +7,7 @@
  * append(a) & append(b) // → one appended, one PermissionError, when one `maxUses: 1` use is left
  * append(a) & append(a) // → the same message twice, one with `idempotent: true`
  * redactMessage(m) & redactMessage(m) // → one `message.redacted` event
+ * editMessage(m) & redactMessage(m) // → redacted, whichever came first
  * append(a) & deleteChannel(c) // → no message row left in `c`
  * verifyAuditChain(orgId) // → { valid: true } after any overlap
  * ```
@@ -17,7 +18,7 @@
  * delivered. One at a time, the retry finds the message and gets it back.
  *
  * Three things depend on the order. A use is spent by the write it pays for. A `streamSeq` is the
- * position of its append in the stream. Each audit row hashes the row before it.
+ * position of an append, an edit or a redaction in the stream. Each audit row hashes the row before it.
  *
  * The law: for every set of writes sent to one org at the same time, the results the callers get
  * and the state they leave are those of the same writes run one after the other in some order.
@@ -28,10 +29,10 @@
  * The model (serial-writes.ts) applies one write to a small state. The check tries every order of
  * a round, keeps the states whose results equal the observed ones, and requires one of them to
  * equal the settled state; the next round starts from those. When several grants can pay, the
- * contract doesn't say which one does, so each is allowed. The six constructed histories put the
+ * contract doesn't say which one does, so each is allowed. The seven constructed histories put the
  * overlaps in one round: a contended last use, a retry beside its original, writes and requests
- * for approval beside the deletion of their channel, the first appends to a stream, and each
- * one-time write sent twice.
+ * for approval beside the deletion of their channel, the first appends to a stream, an edit beside the
+ * redaction of its message, and each one-time write sent twice.
  *
  * PGlite runs one transaction at a time, so this file sees only checks made outside the
  * transaction. tests/postgres/serial-writes.test.ts runs the same histories, model and check on a
@@ -107,6 +108,8 @@ oracleProperty({
   owns: [
     "src/core/messages.ts#appendMessageOp",
     "src/core/messages.ts#redactMessageOp",
+    "src/core/messages-edit.ts#editMessageOp",
+    "src/core/messages-edit.ts#writeEditInTx",
     "src/core/messages-write.ts#nextSeqTx",
     "src/core/messages-write.ts#findReplayedMessage",
     "src/core/messages-write.ts#requestCapabilityInTx",
@@ -189,6 +192,28 @@ oracleProperty({
       law: "ml-serial-writes",
       history: { constructed: "every write to a channel overlaps its deletion" },
       corrupt: corrupt(settledAt(0), inStream(0, () => ({ threads: 1 }))),
+    },
+    {
+      name: "rejects an edit that comes back after the redaction",
+      law: "ml-serial-writes",
+      history: { constructed: "an edit overlaps the redaction of its message and an append" },
+      corrupt: corrupt(
+        settledAt(1),
+        inStream(0, ({ messages }) => ({
+          messages: messages.map((line) => line.replace("seed: redacted", "seed: r1.0")),
+        })),
+      ),
+    },
+    {
+      name: "rejects an edit and an append at the same position",
+      law: "ml-serial-writes",
+      history: { constructed: "an edit overlaps the redaction of its message and an append" },
+      corrupt: corrupt(
+        settledAt(2),
+        inStream(1, () => ({
+          history: ["appended 1", "edited 2", "edited 3", "appended 3"],
+        })),
+      ),
     },
     {
       name: "rejects a second redaction event for one message",

@@ -6,14 +6,17 @@ import { ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
 import { spendGrantInTx } from "./grants-spend.js";
+import { editMessageOp } from "./messages-edit.js";
+import { decodeMessageParts } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
 import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
 import type { MessageDeps } from "./messages-read.js";
-import { appendMessageInTx } from "./messages-write.js";
+import { appendMessageInTx, nextSeqTx, runGuard } from "./messages-write.js";
+import type { WriteOptions } from "./messages-write.js";
 import { PermissionRequestService } from "./permission-requests.js";
 import { PrivacyService, decodeStreamType } from "./privacy.js";
-import { formatSchemaError, MessagePartSchema, StreamTypeSchema } from "./schemas.js";
-import type { Principal, StreamType } from "./schemas.js";
+import { StreamTypeSchema } from "./schemas.js";
+import type { MessagePart, Principal, StreamType } from "./schemas.js";
 import type {
   AppendMessageInput,
   AppendMessageResult,
@@ -46,31 +49,14 @@ const validateAppendInput = (input: AppendMessageInput) =>
       return yield* ValidationFailedError.make({ message: "idempotencyKey is required" });
     }
 
-    const parts = yield* Effect.forEach(
-      input.parts,
-      (part) =>
-        Schema.decodeEffect(MessagePartSchema)(part).pipe(
-          Effect.mapError((cause) =>
-            ValidationFailedError.make({
-              message: `invalid message part: ${formatSchemaError(cause)}`,
-              cause,
-            }),
-          ),
-        ),
-      { concurrency: 1 },
-    );
-
-    if (parts.length === 0) {
-      return yield* ValidationFailedError.make({ message: "parts must be non-empty" });
-    }
-
-    return { streamType, parts };
+    return { streamType, parts: yield* decodeMessageParts(input.parts) };
   });
 
 const appendMessageOp = (deps: MessageDeps) =>
   Effect.fn("messages.append")(function* (
     principal: Principal,
     input: AppendMessageInput,
+    options: WriteOptions = {},
   ): Effect.fn.Return<
     AppendMessageResult,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
@@ -80,7 +66,9 @@ const appendMessageOp = (deps: MessageDeps) =>
     const validated = yield* validateAppendInput(input);
 
     const { result, events } = yield* deps.db.orgTx(principal.orgId, (tx) =>
-      appendMessageInTx(deps, tx, { principal, input, ...validated }),
+      runGuard(tx, options).pipe(
+        Effect.andThen(appendMessageInTx(deps, tx, { principal, input, ...validated })),
+      ),
     );
 
     yield* deps.bus.publishAll(events);
@@ -129,9 +117,11 @@ const redactMessageOp = (deps: MessageDeps) =>
           extra.push(...spent);
         }
 
+        const changedSeq = yield* nextSeqTx(tx, row.stream_id);
+
         yield* tx.query(
-          "UPDATE messages SET redacted=1, redacted_at=?, redacted_by_actor_id=?, redaction_reason=? WHERE id=?",
-          [redactedAt, principal.actorId, resolvedReason, messageId],
+          "UPDATE messages SET redacted=1, redacted_at=?, redacted_by_actor_id=?, redaction_reason=?, changed_seq=? WHERE id=?",
+          [redactedAt, principal.actorId, resolvedReason, changedSeq, messageId],
         );
         yield* tx.query("DELETE FROM message_parts WHERE message_id=?", [messageId]);
         yield* tx.query("DELETE FROM message_targets WHERE message_id=?", [messageId]);
@@ -139,6 +129,7 @@ const redactMessageOp = (deps: MessageDeps) =>
         const redacted = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: row.stream_id,
+          streamSeq: changedSeq,
           eventType: "message.redacted",
           payload: {
             orgId: principal.orgId,
@@ -161,8 +152,18 @@ export type MessageApi = {
   readonly appendMessage: (
     principal: Principal,
     input: AppendMessageInput,
+    options?: WriteOptions,
   ) => Effect.Effect<
     AppendMessageResult,
+    PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
+  >;
+  readonly editMessage: (
+    principal: Principal,
+    messageId: string,
+    parts: readonly MessagePart[],
+    options?: WriteOptions,
+  ) => Effect.Effect<
+    void,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
   >;
   readonly redactMessage: (
@@ -244,6 +245,7 @@ export class MessageService extends Context.Service<MessageService, MessageApi>(
 
     return {
       appendMessage: appendMessageOp(deps),
+      editMessage: editMessageOp(deps),
       redactMessage: redactMessageOp(deps),
       listMessages: listMessagesOp(deps),
       subscribe: subscribeOp(deps),

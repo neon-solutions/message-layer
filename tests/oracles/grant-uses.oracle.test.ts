@@ -213,6 +213,18 @@ const WRITES = [
     },
   },
   {
+    name: "edit a message",
+    needs: [["message:append"]],
+    prepare: async (world, variant) => {
+      // Only the author may edit, so the target is always the deputy's.
+      const target = await append(world, withScopes(world.deputy), world.fresh);
+      const parts: MessagePart[] = [{ type: "text", payload: { text: "edited" } }];
+
+      return async (by) =>
+        world.service.editMessage(by, variant === "failing" ? MISSING : target, parts);
+    },
+  },
+  {
     name: "register an artifact",
     needs: [["artifact:register", "message:append"]],
     prepare: async (world, variant) => async (by) =>
@@ -790,6 +802,14 @@ const constructed = [
         "create a thread",
         "redact a message",
       ),
+    }),
+  },
+  {
+    name: "an edit spends one use",
+    enters: [pays("edit a message")],
+    build: (): UsesHistory => ({
+      grants: [grant("message:append", 1)],
+      ops: plain("edit a message", "edit a message"),
     }),
   },
   {

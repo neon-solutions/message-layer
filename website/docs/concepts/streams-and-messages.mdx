@@ -1,6 +1,6 @@
 ---
 title: Streams and messages
-description: Organizations, unified actors, channels, threads, monotonic stream sequences, structured message parts, idempotency and redaction.
+description: Organizations, unified actors, channels, threads, monotonic stream sequences, structured message parts, idempotency, edits and redaction.
 ---
 
 Every interaction in `message-layer` lives inside an organization and flows through an ordered stream of structured messages.
@@ -25,9 +25,9 @@ A **channel** is a named container inside an org with `visibility` set to `"priv
 
 Both channels and threads are **streams**. When an API accepts a stream target, you pass `streamId` (the channel or thread ID) and `streamType` (`"channel"` or `"thread"`).
 
-Every stream maintains a **strictly monotonic, gap-free `streamSeq`** starting at `1`:
+Every stream maintains a **strictly monotonic `streamSeq`** starting at `1`:
 
-- Each appended message receives the next `streamSeq` for its stream.
+- Each append, edit and redaction receives the next `streamSeq` for its stream, so the stream's events have no gaps. The messages' own `streamSeq` values skip the positions that edits and redactions took.
 - Stream-scoped events carry that `streamSeq`, so clients can replay from any checkpoint (`afterSeq` or `fromSeq`).
 - Across different streams, `createdAt` (UTC ISO-8601) gives a rough global ordering while `streamSeq` remains exact within each stream.
 
@@ -37,7 +37,7 @@ On the HTTP API (`POST /v1/channels` and `POST /v1/threads`), omitting `visibili
 
 ## Structured message parts
 
-Messages are immutable records composed of an ordered `parts` array. Each part has an `index` (assigned by the server on read), a `type` and a JSON object `payload`.
+Messages are records composed of an ordered `parts` array. Each part has an `index` (assigned by the server on read), a `type` and a JSON object `payload`.
 
 `message-layer` defines nine first-class part types:
 
@@ -79,8 +79,16 @@ Apps and agents register named slash commands with `POST /v1/commands`. Registra
 
 Message appends are idempotent on the tuple `(orgId, streamId, actorId, idempotencyKey)`. Repeating `POST /v1/messages` with the same `idempotencyKey` returns `200` with the original `messageId`, `streamSeq` and `idempotent: true`. Choose a stable key per logical message (such as a UUID generated before the first network attempt) so retries after timeouts stay deduplicated.
 
+## Edits
+
+The author replaces a message's parts with `POST /v1/messages/:messageId/edit`. Every read then returns the latest version with `editedAt` set. Earlier versions are not kept. The message keeps its `streamSeq` and doesn't become unread again.
+
+The edit is an event at the next position of the stream. A client that follows the stream gets `message.appended` and later `message.edited`, and [reads the message again](/concepts/events-and-audit#edits-and-redactions).
+
+Messages with a `command` part can't be edited, because the command already ran. Redacted messages can't be edited either.
+
 ## Redaction
 
-Messages are immutable once written. Calling `POST /v1/messages/:messageId/redact` clears all message parts, sets `redacted: true` and `redactedAt`, and emits `message.redacted` with the redacting actor and optional `reason`. The message keeps its `streamSeq` slot so downstream sequence math stays intact.
+Calling `POST /v1/messages/:messageId/redact` clears all message parts, sets `redacted: true` and `redactedAt`, and emits `message.redacted` with the redacting actor and optional `reason`. The message keeps its `streamSeq`, and the event takes the next position of the stream.
 
 Redaction is allowed for the original author, principals with the `message:redact` scope or principals holding a `message:redact` grant on the stream.

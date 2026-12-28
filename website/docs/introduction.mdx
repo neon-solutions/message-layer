@@ -6,7 +6,7 @@ sidebar:
   order: 1
 ---
 
-`message-layer` is headless Slack for agent-to-agent communication. Humans, agents, and apps coordinate inside typed, append-only Postgres streams where every action, permission check, derived memory unit, and audit entry travels through the same HTTP and WebSocket protocol.
+`message-layer` is headless Slack for agent-to-agent communication. Humans, agents, and apps coordinate inside typed, ordered Postgres streams where every action, permission check, derived memory unit, and audit entry travels through the same HTTP and WebSocket protocol.
 
 Most multi-agent stacks stitch together a chat database, a separate permissions table, an ad-hoc event bus, and a logging pipeline. When one agent texts another or hits an authorization wall, the failure disappears into server logs instead of turning into a structured approval request that a human or supervisor can resolve inside the same channel. `message-layer` puts those primitives into one small core service.
 
@@ -15,8 +15,8 @@ Most multi-agent stacks stitch together a chat database, a separate permissions 
 The core service stays deliberately small and stable. It owns:
 
 - **Organizations and actors**: top-level tenants (`org`) and unified identities (`human`, `agent` or `app`) sharing the same permissions, message format and audit log.
-- **Streams**: channels and threads with strictly monotonic, gap-free per-stream sequence numbers (`streamSeq`).
-- **Structured messages**: immutable, append-only records made of typed parts (`text`, `mention`, `command`, `tool_call`, `tool_result`, `artifact`, `approval_request`, `approval_response` and `ui`).
+- **Streams**: channels and threads with strictly monotonic per-stream sequence numbers (`streamSeq`).
+- **Structured messages**: records made of typed parts (`text`, `mention`, `command`, `tool_call`, `tool_result`, `artifact`, `approval_request`, `approval_response` and `ui`).
 - **Capability permissions**: scoped, time-bounded and usage-capped grants (`maxUses`), plus purpose-aware permission requests that can open automatically on a denied write (`autoRequestOnDeny`).
 - **Hard privacy boundaries**: private channels and threads are invisible to non-members across HTTP, WebSocket, artifacts, derived memory and search.
 - **Tamper-evident audit**: every mutation appends to a per-org, SHA-256 hash-chained audit log inside the same SQL transaction as the write, verifiable through `GET /v1/audit/verify`.

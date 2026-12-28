@@ -43,6 +43,7 @@ const MessageRecordSchema = Schema.Struct({
   createdAt: Schema.String,
   redacted: Schema.Boolean,
   redactedAt: NullableString,
+  editedAt: NullableString,
   parts: Schema.Array(MessagePartRecordSchema),
 });
 
@@ -177,6 +178,39 @@ export const PostMessageTool = Tool.make("post_message", {
   dependencies: [CurrentPrincipal],
 }).annotate(Tool.Destructive, false);
 
+export const EditMessageTool = Tool.make("edit_message", {
+  description:
+    "Replace the whole content of one of the caller's own messages with new text, attachments and mentions included. Readers see the latest version, marked with editedAt. Redacted messages and messages with a command can't be edited.",
+  parameters: Schema.Struct({
+    messageId: Schema.NonEmptyString,
+    text: Schema.NonEmptyString,
+    metadata: Schema.optional(JsonRecordSchema),
+  }),
+  success: Schema.Struct({
+    ok: Schema.Literal(true),
+  }),
+  failure: McpToolError,
+  dependencies: [CurrentPrincipal],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true);
+
+export const RedactMessageTool = Tool.make("redact_message", {
+  description:
+    "Delete a message's content for every reader. The message stays in the stream as redacted. Works on the caller's own messages, and on others' with a moderation capability.",
+  parameters: Schema.Struct({
+    messageId: Schema.NonEmptyString,
+    reason: Schema.optional(Schema.String),
+  }),
+  success: Schema.Struct({
+    ok: Schema.Literal(true),
+  }),
+  failure: McpToolError,
+  dependencies: [CurrentPrincipal],
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true);
+
 export const UpdateCursorTool = Tool.make("update_cursor", {
   description: "Update the caller's read and acknowledgment cursor on a stream.",
   parameters: Schema.Struct({
@@ -251,6 +285,8 @@ export const MessageLayerMcpToolkit = Toolkit.make(
   CreateThreadTool,
   ListMessagesTool,
   PostMessageTool,
+  EditMessageTool,
+  RedactMessageTool,
   UpdateCursorTool,
   GetCursorTool,
   ListMembersTool,

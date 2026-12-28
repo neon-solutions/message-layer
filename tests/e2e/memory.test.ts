@@ -297,6 +297,52 @@ describe("memory plugin", () => {
     expect(after.body.units.length).toBe(0);
   });
 
+  test("editing the only source message replaces its memory unit", async () => {
+    const { admin } = await adminFor(h.service, "Edit", ["channel:create", "message:append"]);
+    const channelId = await h.service.createChannel(admin, "edit", "public");
+    const { messageId } = await h.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "the rollout starts on monday" } }],
+      idempotencyKey: "a",
+    });
+    const units = async (expected: string) =>
+      eventually(
+        () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
+        (r) => r.body.units.some((unit) => unit.canonicalText === expected),
+      );
+    const before = await units("the rollout starts on monday");
+    expect(before.body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on monday"]);
+    await h.service.editMessage(admin, messageId, [
+      { type: "text", payload: { text: "the rollout starts on friday" } },
+    ]);
+    const after = await units("the rollout starts on friday");
+    expect(after.body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on friday"]);
+  });
+
+  test("no unit is stored without its source, which a redaction needs to find it", async () => {
+    const { admin, orgId } = await adminFor(h.service, "Atomic", ["channel:create", "message:append"]);
+    const channelId = await h.service.createChannel(admin, "atomic", "public");
+    const other = { ...admin, actorId: await h.service.createActor(orgId, "human", "other") };
+    await h.db.query(
+      `ALTER TABLE memory_source_messages ADD CONSTRAINT no_other CHECK (actor_id <> '${other.actorId}')`,
+    );
+    for (const [author, text] of [[other, "the budget is approved"], [admin, "the rollout starts on monday"]] as const) {
+      await h.service.appendMessage(author, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text } }],
+        idempotencyKey: text,
+      });
+    }
+    // Units are written in the order of the messages.
+    const { body } = await eventually(
+      () => http<{ units: MemoryUnitDto[] }>(h.app, "GET", `/v1/memory?streamId=${channelId}`, admin),
+      (r) => r.body.units.some((unit) => unit.canonicalText === "the rollout starts on monday"),
+    );
+    expect(body.units.map((unit) => unit.canonicalText)).toEqual(["the rollout starts on monday"]);
+  });
+
   test("a message that can't be indexed doesn't stop the ones after it", async () => {
     const { admin } = await adminFor(h.service, "Unindexable");
     const channelId = await h.service.createChannel(admin, "u", "public");

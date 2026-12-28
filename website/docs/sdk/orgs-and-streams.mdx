@@ -152,11 +152,19 @@ const messages = await client.listMessages(channelId, {
 });
 ```
 
-Each `MessageRecord` contains `id`, `streamSeq`, `actorId`, `createdAt`, `redacted`, `redactedAt` and `parts`.
+Each `MessageRecord` contains `id`, `streamSeq`, `actorId`, `createdAt`, `redacted`, `redactedAt`, `editedAt` and `parts`. The parts are always the latest version.
+
+### `editMessage(messageId, parts)`
+
+Replaces all parts of your own message. The stream gets a `message.edited` event. The same parts again change nothing and send no event.
+
+```typescript
+await client.editMessage(messageId, [{ type: "text", payload: { text: "Deploying build 43." } }]);
+```
 
 ### `redactMessage(messageId, reason?)`
 
-Redacts a message's parts while keeping its `streamSeq` slot. Allowed for the author or principals with `message:redact`.
+Redacts a message's parts while keeping its `streamSeq`. Allowed for the author or principals with `message:redact`.
 
 ```typescript
 await client.redactMessage(messageId, "Contained a rotated test token");
@@ -178,7 +186,7 @@ Returns `{ lastSeenSeq, lastAckSeq, updatedAt } | null` for the principal on `st
 
 ### `listStreamEvents(streamId, options?)`
 
-Replays up to 200 durable stream events over HTTP (`GET /v1/streams/:streamId/subscribe`). When a full 200-event page is returned, request the next page with `fromSeq` set to `lastStreamSeq - 1` and deduplicate (`message.appended` by `streamSeq`, `mention.recorded` and `command.invoked` by `(payload.messageId, payload.partIndex)`) so same-`streamSeq` events at the page boundary are not skipped. Useful when a stateless worker needs catch-up replay without opening a WebSocket.
+Replays up to 200 durable stream events over HTTP (`GET /v1/streams/:streamId/subscribe`). A page ends after a complete position, so it can hold a few more than 200. While a page has 200 events or more, request the next one with `fromSeq` set to its last `streamSeq`. Useful when a stateless worker needs catch-up replay without opening a WebSocket.
 
 ```typescript
 const events = await client.listStreamEvents(channelId, { fromSeq: 40 });
