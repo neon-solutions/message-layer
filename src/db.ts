@@ -1,6 +1,7 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { Result, Schema } from "effect";
 import { Pool } from "pg";
+import { listenToBusyConnections } from "./busy-connections.js";
 import { formatSchemaError } from "./core/schemas.js";
 import { CORE_SCHEMA_SQL } from "./db-schema.js";
 
@@ -61,7 +62,8 @@ export type DbClient = {
 
 export type AcquiredTxClient = {
   readonly client: DbClient;
-  readonly release: () => Promise<void>;
+  /** With `discard`, closes the connection: its transaction may still be open. */
+  readonly release: (discard?: boolean) => Promise<void>;
 };
 
 export type SqlDatabase = DbClient & {
@@ -81,12 +83,23 @@ const rewritePositionalParams = (sql: string): string => {
   });
 };
 
-const runInTx = async <T>(
-  acquireTxClient: () => Promise<AcquiredTxClient>,
+/** A connection whose transaction couldn't be rolled back is closed, which ends it on the server. */
+const rollbackAndRelease = async (acquired: AcquiredTxClient): Promise<void> => {
+  try {
+    await acquired.client.query("ROLLBACK");
+  } catch {
+    await acquired.release(true);
+
+    return;
+  }
+
+  await acquired.release();
+};
+
+const commit = async <T>(
+  acquired: AcquiredTxClient,
   fn: (tx: DbClient) => Promise<T>,
 ): Promise<T> => {
-  const acquired = await acquireTxClient();
-
   try {
     await acquired.client.query("BEGIN");
     const output = await fn(acquired.client);
@@ -95,16 +108,22 @@ const runInTx = async <T>(
 
     return output;
   } catch (error) {
-    try {
-      await acquired.client.query("ROLLBACK");
-    } catch {
-      // Preserve the original failure when ROLLBACK also fails on a broken connection.
-    }
+    await rollbackAndRelease(acquired);
 
     throw error;
-  } finally {
-    await acquired.release();
   }
+};
+
+const runInTx = async <T>(
+  acquireTxClient: () => Promise<AcquiredTxClient>,
+  fn: (tx: DbClient) => Promise<T>,
+): Promise<T> => {
+  const acquired = await acquireTxClient();
+  const output = await commit(acquired, fn);
+
+  await acquired.release();
+
+  return output;
 };
 
 class PgliteClient implements SqlDatabase {
@@ -175,6 +194,7 @@ class PostgresClient implements SqlDatabase {
 
   constructor(pool: Pool, ownsPool: boolean) {
     this.pool = pool;
+    listenToBusyConnections(pool);
     this.ownsPool = ownsPool;
   }
 
@@ -206,8 +226,8 @@ class PostgresClient implements SqlDatabase {
 
     return {
       client: txClient,
-      release: async () => {
-        client.release();
+      release: async (discard) => {
+        client.release(discard);
       },
     };
   }
@@ -228,6 +248,17 @@ export type PostgresPoolDatabaseOptions = {
   readonly initializeSchema?: boolean;
 };
 
+/**
+ * Runs on a pool that you made. Without an `error` listener on it, `pg` ends the process when an
+ * idle connection is lost:
+ *
+ * ```ts
+ * pool.on("error", (error) => console.error(error.message)); // the pool opens a new connection
+ * ```
+ *
+ * A connection that is lost while it is checked out raises no error event, for other users of
+ * the pool too. Its next query fails.
+ */
 export const createPostgresDatabaseFromPool = async (
   pool: Pool,
   options?: PostgresPoolDatabaseOptions,
@@ -255,6 +286,12 @@ export const createPostgresDatabase = async (connectionString: string): Promise<
 
   const pool = new Pool({
     connectionString,
+  });
+
+  // The pool replaces an idle connection that the server closed. Unheard, the event would end the
+  // process.
+  pool.on("error", (error) => {
+    console.error(`[db] lost an idle Postgres connection: ${error.message}`);
   });
 
   return createPostgresDatabaseFromPool(pool, { closePool: true, initializeSchema: true });

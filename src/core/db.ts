@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Predicate, Schema, Semaphore } from "effect";
+import { Context, Effect, Exit, Layer, Predicate, Schema, Semaphore } from "effect";
 import type { AcquiredTxClient, DbClient, QueryResultRow, SqlDatabase, SqlValue } from "../db.js";
 import { DatabaseError, PermissionDeniedError } from "./errors.js";
 
@@ -133,8 +133,19 @@ const acquireConnection = (db: SqlDatabase): Effect.Effect<AcquiredTxClient, Dat
     },
   });
 
-const releaseConnection = (acquired: AcquiredTxClient): Effect.Effect<void> =>
-  Effect.promise(async () => acquired.release());
+/** A connection whose transaction couldn't be rolled back is closed, which ends it on the server. */
+const rollbackAndRelease = (acquired: AcquiredTxClient): Effect.Effect<void> =>
+  wrapDbClient(acquired.client)
+    .query("ROLLBACK")
+    .pipe(
+      Effect.matchEffect({
+        onFailure: (error) =>
+          Effect.promise(async () => acquired.release(true)).pipe(
+            Effect.andThen(Effect.logWarning("db.tx rollback failed", error.message)),
+          ),
+        onSuccess: () => Effect.promise(async () => acquired.release()),
+      }),
+    );
 
 // Under a stricter server default, a transaction that waited for the org would go on reading the
 // state from before its wait.
@@ -154,14 +165,12 @@ const runTransaction = <A, E>(
       return tx.query(begin).pipe(
         Effect.andThen(fn(tx)),
         Effect.tap(() => tx.query("COMMIT")),
-        Effect.onError(() =>
-          tx
-            .query("ROLLBACK")
-            .pipe(Effect.catch((error) => Effect.logWarning("db.tx rollback failed", error.message))),
-        ),
       );
     },
-    releaseConnection,
+    (acquired, exit) =>
+      Exit.isSuccess(exit)
+        ? Effect.promise(async () => acquired.release())
+        : rollbackAndRelease(acquired),
   ).pipe(Effect.withSpan("db.tx"));
 
 const runOrgTransaction = <A, E>(

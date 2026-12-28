@@ -13,6 +13,7 @@ import { formatErrorDetail } from "../transports/neon-durable-streams/errors.js"
 import { normalizeBasePath } from "../transports/neon-durable-streams/protocol.js";
 
 export type NeonDurableStreamsPluginOptions = {
+  /** Add an `error` listener to it: `pg` ends the process when an idle connection is lost. */
   readonly pool?: Pool;
   readonly connectionString?: string;
   readonly schema?: string;
@@ -57,6 +58,11 @@ const resolvePluginPool = (
     connectionString,
     connectionTimeoutMillis: 10_000,
     query_timeout: 10_000,
+  });
+
+  // Unheard, the loss of an idle connection would end the process.
+  managedPool.on("error", (error) => {
+    ctx.logger(`[neon-durable-streams] lost an idle Postgres connection: ${error.message}`);
   });
 
   return { pool: managedPool, managedPool };
