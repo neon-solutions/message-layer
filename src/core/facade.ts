@@ -239,12 +239,7 @@ export class MessageLayer {
     );
   }
 
-  public async updateCursor(
-    principal: Principal,
-    streamId: string,
-    lastSeenSeq: number,
-    lastAckSeq: number,
-  ) {
+  public async updateCursor(principal: Principal, streamId: string, lastSeenSeq: number, lastAckSeq: number) {
     return this.runEffect(
       Effect.flatMap(MessageService, (svc) =>
         svc.updateCursor(principal, streamId, lastSeenSeq, lastAckSeq),
@@ -452,9 +447,7 @@ export class MessageLayer {
   }
 
   public async messageVersions(principal: Principal, messageId: string) {
-    return this.runEffect(
-      Effect.flatMap(MessageService, (svc) => svc.messageVersions(principal, messageId)),
-    );
+    return this.runEffect(Effect.flatMap(MessageService, (svc) => svc.messageVersions(principal, messageId)));
   }
 
   public async auditRows(
