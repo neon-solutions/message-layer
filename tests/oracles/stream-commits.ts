@@ -65,7 +65,7 @@ export type StreamState = {
   readonly status: "open" | "closed" | "committed";
   readonly chunks: readonly string[];
   readonly message: string | null;
-  /** The text of the backup, or the number of chunks where a manifest only counts them. */
+  /** The backup's status and text, or the number of chunks where a manifest only counts them. */
   readonly backup: string | number | null;
 };
 
@@ -81,8 +81,11 @@ type Step = { readonly outcome: string; readonly state: StreamState };
 const chunkTexts = (label: string, count: number): string[] =>
   Array.from({ length: count }, (_, index) => `[${label}.${index}]`);
 
-const backupOf = (store: Store, chunks: readonly string[]): string | number =>
-  store === "rows" ? chunks.join("") : chunks.length;
+const backupOf = (
+  store: Store,
+  status: StreamState["status"],
+  chunks: readonly string[],
+): string | number => (store === "rows" ? `${status}: ${chunks.join("")}` : chunks.length);
 
 const step = (store: Store, state: StreamState, op: StreamOp, label: string): Step => {
   switch (op.kind) {
@@ -98,7 +101,7 @@ const step = (store: Store, state: StreamState, op: StreamOp, label: string): St
     case "close": {
       const closed: StreamState =
         state.status === "open"
-          ? { ...state, status: "closed", backup: backupOf(store, state.chunks) }
+          ? { ...state, status: "closed", backup: backupOf(store, "closed", state.chunks) }
           : state;
 
       return { outcome: `${closed.status} with ${closed.chunks.length}`, state: closed };
@@ -116,7 +119,10 @@ const step = (store: Store, state: StreamState, op: StreamOp, label: string): St
                 ...state,
                 status: "committed",
                 message: state.chunks.join(""),
-                backup: store === "rows" ? backupOf(store, state.chunks) : state.backup,
+                backup:
+                  store === "rows"
+                    ? (state.backup ?? backupOf(store, "committed", state.chunks))
+                    : state.backup,
               }
             : state,
       };
@@ -403,6 +409,10 @@ export const openServers = async (
 };
 
 const ChunksSchema = Schema.Struct({ chunks: Schema.Array(Schema.Struct({ text: Schema.String })) });
+const BackupSchema = Schema.Struct({
+  stream: Schema.Struct({ status: Schema.String }),
+  ...ChunksSchema.fields,
+});
 const ManifestSchema = Schema.Struct({ chunkCount: Schema.Finite });
 const TextPayloadSchema = Schema.Struct({ text: Schema.String });
 
@@ -436,11 +446,13 @@ const readBackup = async (
 
   const parsed: unknown = JSON.parse(object.content.toString("utf8"));
 
-  return store === "rows"
-    ? Schema.decodeUnknownSync(ChunksSchema)(parsed)
-        .chunks.map(({ text }) => text)
-        .join("")
-    : Schema.decodeUnknownSync(ManifestSchema)(parsed).chunkCount;
+  if (store === "objects") {
+    return Schema.decodeUnknownSync(ManifestSchema)(parsed).chunkCount;
+  }
+
+  const { stream, chunks } = Schema.decodeUnknownSync(BackupSchema)(parsed);
+
+  return `${stream.status}: ${chunks.map(({ text }) => text).join("")}`;
 };
 
 export const createWriters = async (service: MessageLayer) => {
