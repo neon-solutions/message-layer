@@ -55,8 +55,8 @@ Downloads raw artifact bytes. Requires read access to the owning stream. Deleted
 
 **Response headers**
 
-- `Content-Type`: stored MIME type
-- `Content-Disposition`: `attachment; filename="<sanitized>"`
+- `Content-Type`: stored MIME type, or `application/octet-stream` when the stored text can't be sent in a header
+- `Content-Disposition`: `attachment; filename="<sanitized>"`, plus `filename*=UTF-8''<percent-encoded>` for a name with characters outside Latin-1
 - `X-Content-Type-Options`: `nosniff`
 - `x-artifact-id`, `x-artifact-size`, `x-artifact-sha256`
 
