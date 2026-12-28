@@ -1,13 +1,31 @@
 import { Effect, Schema } from "effect";
 import type { SqlTransaction } from "./db.js";
 import { PermissionDeniedError } from "./errors.js";
-import type { CommandPartInput, MentionPartInput } from "./messages-parts.js";
+import type { DatabaseError, ValidationFailedError } from "./errors.js";
+import {
+  assertMentionable,
+  buildAppendRequestContext,
+  buildCommandInvokeRequestContext,
+  parseMessageTargets,
+  resolveCommands,
+} from "./messages-parts.js";
+import type { CommandPartInput, MentionPartInput, MessageTargets } from "./messages-parts.js";
 import type { MessageDeps } from "./messages-read.js";
 import type { MessagePart, Principal, StreamType } from "./schemas.js";
-import type { AppendMessageInput, AppendMessageSuccess, DomainEvent } from "./types.js";
+import type {
+  AppendMessageInput,
+  AppendMessageResult,
+  AppendMessageSuccess,
+  DomainEvent,
+} from "./types.js";
 import { stableJson } from "./utils.js";
 
-export const ExistingMessageRowSchema = Schema.Struct({
+type AppendOutcome = {
+  readonly result: AppendMessageResult;
+  readonly events: readonly DomainEvent[];
+};
+
+const ExistingMessageRowSchema = Schema.Struct({
   id: Schema.String,
   stream_seq: Schema.Finite,
 });
@@ -126,56 +144,48 @@ const emitAppendEventsInTx = (
     return allEvents;
   });
 
+type AppendParams = {
+  readonly principal: Principal;
+  readonly input: AppendMessageInput;
+  readonly streamType: StreamType;
+  readonly parts: readonly MessagePart[];
+  readonly targets: MessageTargets;
+};
+
+type AppendPayment =
+  | { readonly missing: "command:invoke" | "message:append" }
+  | { readonly missing: null; readonly events: readonly DomainEvent[] };
+
+/** Spends one use of each capability the append needs, or names the first one that is missing. */
 const consumeAppendGrantsInTx = (
   deps: MessageDeps,
   tx: SqlTransaction,
-  params: {
-    readonly principal: Principal;
-    readonly streamId: string;
-    readonly streamType: StreamType;
-    readonly hasCommands: boolean;
-  },
-) =>
+  { principal, input, streamType, targets }: AppendParams,
+): Effect.Effect<AppendPayment, DatabaseError | ValidationFailedError> =>
   Effect.gen(function* () {
-    const consume = yield* deps.grants.consumeGrantInTx(tx, {
-      principal: params.principal,
-      capability: "message:append",
-      resourceType: params.streamType,
-      resourceId: params.streamId,
-    });
+    const events: DomainEvent[] = [];
 
-    if (!consume.consumed) {
-      return yield* PermissionDeniedError.make({
-        message: "missing message:append",
-        capability: "message:append",
-        resourceType: params.streamType,
-        resourceId: params.streamId,
-      });
-    }
+    const needed =
+      targets.commands.length > 0
+        ? (["message:append", "command:invoke"] as const)
+        : (["message:append"] as const);
 
-    const extraEvents: DomainEvent[] = [...consume.events];
-
-    if (params.hasCommands) {
-      const cmdConsume = yield* deps.grants.consumeGrantInTx(tx, {
-        principal: params.principal,
-        capability: "command:invoke",
-        resourceType: params.streamType,
-        resourceId: params.streamId,
+    for (const capability of needed) {
+      const consume = yield* deps.grants.consumeGrantInTx(tx, {
+        principal,
+        capability,
+        resourceType: streamType,
+        resourceId: input.streamId,
       });
 
-      if (!cmdConsume.consumed) {
-        return yield* PermissionDeniedError.make({
-          message: "missing command:invoke",
-          capability: "command:invoke",
-          resourceType: params.streamType,
-          resourceId: params.streamId,
-        });
+      if (!consume.consumed) {
+        return { missing: capability };
       }
 
-      extraEvents.push(...cmdConsume.events);
+      events.push(...consume.events);
     }
 
-    return extraEvents;
+    return { missing: null, events };
   });
 
 const insertMessagePartsInTx = (
@@ -255,50 +265,61 @@ const insertMessageTargetsInTx = (
     );
   });
 
-export const insertMessageInTx = (
-  deps: MessageDeps,
-  tx: SqlTransaction,
-  params: {
-    readonly principal: Principal;
-    readonly input: AppendMessageInput;
-    readonly streamType: StreamType;
-    readonly parts: readonly MessagePart[];
-    readonly mentions: readonly MentionPartInput[];
-    readonly commands: readonly CommandPartInput[];
-  },
-) =>
-  Effect.gen(function* () {
-    const existing = yield* tx.queryRowOne(
+/** The message this idempotency key already names, for the author and stream it was first used in. */
+const findReplayedMessage = (tx: SqlTransaction, principal: Principal, input: AppendMessageInput) =>
+  tx
+    .queryRowOne(
       "SELECT id,stream_seq FROM messages WHERE org_id=? AND stream_id=? AND actor_id=? AND idempotency_key=?",
-      [
-        params.principal.orgId,
-        params.input.streamId,
-        params.principal.actorId,
-        params.input.idempotencyKey,
-      ],
+      [principal.orgId, input.streamId, principal.actorId, input.idempotencyKey],
       ExistingMessageRowSchema,
+    )
+    .pipe(
+      Effect.map((row): AppendMessageSuccess | null =>
+        row === null
+          ? null
+          : { messageId: row.id, streamSeq: row.stream_seq, idempotent: true },
+      ),
     );
 
-    if (existing !== null) {
-      const emptyEvents: readonly DomainEvent[] = [];
-
-      return {
-        result: {
-          messageId: existing.id,
-          streamSeq: existing.stream_seq,
-          idempotent: true,
-        } satisfies AppendMessageSuccess,
-        events: emptyEvents,
-      };
-    }
-
-    const extraEvents = yield* consumeAppendGrantsInTx(deps, tx, {
+/** Opens the permission request that `autoRequestOnDeny` asks for in place of a denial. */
+const requestCapabilityInTx = (
+  deps: MessageDeps,
+  tx: SqlTransaction,
+  params: AppendParams,
+  capability: "command:invoke" | "message:append",
+) =>
+  deps.requests
+    .insertRequestInTx(tx, {
       principal: params.principal,
-      streamId: params.input.streamId,
-      streamType: params.streamType,
-      hasCommands: params.commands.length > 0,
-    });
+      action: capability,
+      resourceType: params.streamType,
+      resourceId: params.input.streamId,
+      context:
+        capability === "message:append"
+          ? buildAppendRequestContext(params.input, params.parts)
+          : buildCommandInvokeRequestContext(params.input, params.targets.commands),
+    })
+    .pipe(
+      Effect.map(({ requestId, event }): AppendOutcome => ({
+        result: {
+          denied: true,
+          requestId,
+          capability,
+          resourceType: params.streamType,
+          resourceId: params.input.streamId,
+        },
+        events: [event],
+      })),
+    );
 
+const insertMessageInTx = (
+  deps: MessageDeps,
+  tx: SqlTransaction,
+  params: AppendParams,
+  commands: readonly CommandPartInput[],
+) =>
+  Effect.gen(function* () {
+    const { mentions } = params.targets;
     const messageId = yield* deps.clockId.nextId;
     const streamSeq = yield* nextSeqTx(tx, params.input.streamId);
     const createdAt = yield* deps.clockId.nowIso;
@@ -323,8 +344,8 @@ export const insertMessageInTx = (
       orgId: params.principal.orgId,
       streamId: params.input.streamId,
       messageId,
-      mentions: params.mentions,
-      commands: params.commands,
+      mentions,
+      commands,
     });
 
     const emitted = yield* emitAppendEventsInTx(deps, tx, {
@@ -335,14 +356,76 @@ export const insertMessageInTx = (
       streamSeq,
       createdAt,
       partCount: params.parts.length,
-      mentions: params.mentions,
-      commands: params.commands,
+      mentions,
+      commands,
     });
 
-    const allEvents: readonly DomainEvent[] = [...emitted, ...extraEvents];
-
     return {
-      result: { messageId, streamSeq, idempotent: false } satisfies AppendMessageSuccess,
-      events: allEvents,
-    };
+      result: { messageId, streamSeq, idempotent: false },
+      events: emitted,
+    } satisfies AppendOutcome;
+  });
+
+export const appendMessageInTx = (
+  deps: MessageDeps,
+  tx: SqlTransaction,
+  request: Omit<AppendParams, "targets">,
+) =>
+  Effect.gen(function* () {
+    const { principal, input, streamType, parts } = request;
+
+    const resolved = yield* deps.privacy.assertStreamReadable(
+      principal,
+      input.streamId,
+      streamType,
+      tx,
+    );
+
+    const targets = yield* parseMessageTargets(parts);
+    const params = { ...request, targets };
+
+    // A retry gets the original message back even when its targets no longer resolve or its
+    // author's last use is spent.
+    const replayed = yield* findReplayedMessage(tx, principal, input);
+
+    if (replayed !== null) {
+      return { result: replayed, events: [] } satisfies AppendOutcome;
+    }
+
+    yield* assertMentionable({
+      db: tx,
+      principal,
+      resolved,
+      mentions: targets.mentions,
+    });
+
+    const commands = yield* resolveCommands(tx, principal, resolved.channelId, targets.commands);
+    const autoRequest = input.autoRequestOnDeny === true;
+
+    if (autoRequest) {
+      yield* tx.query("SAVEPOINT append_grants");
+    }
+
+    const paid = yield* consumeAppendGrantsInTx(deps, tx, params);
+
+    if (paid.missing === null) {
+      const inserted = yield* insertMessageInTx(deps, tx, params, commands);
+
+      return { ...inserted, events: [...inserted.events, ...paid.events] };
+    }
+
+    if (!autoRequest) {
+      return yield* PermissionDeniedError.make({
+        message: `missing ${paid.missing}`,
+        capability: paid.missing,
+        resourceType: streamType,
+        resourceId: input.streamId,
+      });
+    }
+
+    // `message:append` is already spent when `command:invoke` is the one missing. The request
+    // replaces the append, so it must not keep that use.
+    yield* tx.query("ROLLBACK TO SAVEPOINT append_grants");
+
+    return yield* requestCapabilityInTx(deps, tx, params, paid.missing);
   });

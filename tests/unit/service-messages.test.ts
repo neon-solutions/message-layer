@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { bootstrapOrg, createServiceHarness, principalFor } from "../helpers/harness.js";
 import { PermissionError, ValidationError } from "../../src/types.js";
+import type { MessagePart } from "../../src/types.js";
 
 let harness: Awaited<ReturnType<typeof createServiceHarness>>;
 
@@ -45,6 +46,22 @@ describe("service.appendMessage", () => {
     expect(b.streamSeq).toBe(2);
     expect(c.idempotent).toBe(true);
     expect(c.messageId).toBe(a.messageId);
+  });
+
+  test("rejects a malformed mention or command even under a key that was used before", async () => {
+    const { admin, channelId } = await bootstrapChannel();
+    const append = async (part: { type: "command" | "mention" | "text"; payload: { text?: string } }) =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [part],
+        idempotencyKey: "k",
+      });
+
+    await append({ type: "text", payload: { text: "hi" } });
+
+    await expect(append({ type: "mention", payload: {} })).rejects.toBeInstanceOf(ValidationError);
+    await expect(append({ type: "command", payload: {} })).rejects.toBeInstanceOf(ValidationError);
   });
 
   test("rejects unknown part type", async () => {
@@ -207,6 +224,49 @@ describe("service.appendMessage", () => {
         idempotencyKey: "mention-private-non-member",
       }),
     ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  test("of several mentions, the first one that is not allowed names the refusal", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel("private");
+    const member = await principalFor(harness.service, orgId, "member");
+    await harness.service.addChannelMember(admin, channelId, member.actorId);
+    const nonMember = await principalFor(harness.service, orgId, "non-member");
+
+    const mention = (...actorIds: readonly string[]) =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: actorIds.map((actorId) => ({ type: "mention" as const, payload: { actorId } })),
+        idempotencyKey: `mentions-${actorIds.join("-")}`,
+      });
+
+    await expect(mention(member.actorId, nonMember.actorId, "missing")).rejects.toThrow(
+      `cannot mention actor without private stream access: ${nonMember.actorId}`,
+    );
+    await expect(mention(member.actorId, "missing", nonMember.actorId)).rejects.toThrow(
+      "mentioned actor is not in principal org: missing",
+    );
+    await expect(mention(member.actorId, member.actorId)).resolves.toMatchObject({ streamSeq: 1 });
+  });
+
+  test("an unpaired surrogate names no actor and no command", async () => {
+    const { admin, channelId } = await bootstrapChannel("public");
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const send = (part: MessagePart) =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [part],
+        idempotencyKey: `surrogate-${part.type}`,
+      });
+
+    await expect(send({ type: "mention", payload: { actorId: "\ud800" } })).rejects.toBeInstanceOf(
+      ValidationError,
+    );
+    await expect(send({ type: "command", payload: { command: "\ud800" } })).resolves.toMatchObject({
+      streamSeq: 1,
+    });
   });
 
   test("requires command:invoke for command parts", async () => {

@@ -1,6 +1,6 @@
 import { Context, Effect, Layer, Schema } from "effect";
 import { DatabaseService } from "./db.js";
-import type { DatabaseApi } from "./db.js";
+import type { SqlReader } from "./db.js";
 import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { formatSchemaError, PrincipalSchema, StreamTypeSchema, VisibilitySchema } from "./schemas.js";
@@ -87,7 +87,7 @@ export const decodeVisibility = (
     ),
   );
 
-const loadChannelQuery = (db: DatabaseApi, channelId: string) =>
+const loadChannelQuery = (db: SqlReader, channelId: string) =>
   db
     .queryRowOne(
       "SELECT id,org_id,visibility,created_by_actor_id FROM channels WHERE id=?",
@@ -108,7 +108,7 @@ const loadChannelQuery = (db: DatabaseApi, channelId: string) =>
       Effect.withSpan("privacy.load_channel"),
     );
 
-const loadThreadQuery = (db: DatabaseApi, threadId: string) =>
+const loadThreadQuery = (db: SqlReader, threadId: string) =>
   db
     .queryRowOne(
       "SELECT id,org_id,channel_id,visibility,parent_message_id,created_by_actor_id FROM threads WHERE id=?",
@@ -132,7 +132,7 @@ const loadThreadQuery = (db: DatabaseApi, threadId: string) =>
     );
 
 const inferStreamTypeQuery = Effect.fn("privacy.infer_stream_type")(function* (
-  db: DatabaseApi,
+  db: SqlReader,
   streamId: string,
 ) {
   const channel = yield* db.queryOne("SELECT 1 FROM channels WHERE id=?", [streamId]);
@@ -150,7 +150,7 @@ const inferStreamTypeQuery = Effect.fn("privacy.infer_stream_type")(function* (
   return yield* ResourceNotFoundError.make({ message: `stream not found: ${streamId}` });
 });
 
-const isChannelMemberQuery = (db: DatabaseApi, orgId: string, actorId: string, channelId: string) =>
+const isChannelMemberQuery = (db: SqlReader, orgId: string, actorId: string, channelId: string) =>
   db
     .queryOne(
       "SELECT 1 FROM memberships WHERE org_id=? AND actor_id=? AND channel_id=? LIMIT 1",
@@ -162,7 +162,7 @@ const isChannelMemberQuery = (db: DatabaseApi, orgId: string, actorId: string, c
     );
 
 const resolveStreamChannelQuery = (
-  db: DatabaseApi,
+  db: SqlReader,
   streamId: string,
   streamType: StreamType,
 ): Effect.Effect<ResolvedStreamChannel | null, DatabaseError> =>
@@ -192,7 +192,7 @@ const resolveStreamChannelQuery = (
   }).pipe(Effect.withSpan("privacy.resolve_stream_channel"));
 
 const assertOrgActorQuery = Effect.fn("privacy.assert_org_actor")(function* (
-  db: DatabaseApi,
+  db: SqlReader,
   principal: Principal,
 ) {
   const validated = yield* parsePrincipal(principal);
@@ -210,7 +210,7 @@ const assertOrgActorQuery = Effect.fn("privacy.assert_org_actor")(function* (
 });
 
 const assertStreamReadableQuery = Effect.fn("privacy.assert_stream_readable")(function* (
-  db: DatabaseApi,
+  db: SqlReader,
   principal: Principal,
   streamId: string,
   streamType: StreamType,
@@ -248,8 +248,12 @@ const assertStreamReadableQuery = Effect.fn("privacy.assert_stream_readable")(fu
 export type PrivacyApi = {
   readonly assertOrgActor: (
     principal: Principal,
+    reader?: SqlReader,
   ) => Effect.Effect<Principal, PermissionDeniedError | ValidationFailedError | DatabaseError>;
-  readonly loadChannel: (channelId: string) => Effect.Effect<LoadedChannel | null, DatabaseError>;
+  readonly loadChannel: (
+    channelId: string,
+    reader?: SqlReader,
+  ) => Effect.Effect<LoadedChannel | null, DatabaseError>;
   readonly loadThread: (threadId: string) => Effect.Effect<LoadedThread | null, DatabaseError>;
   readonly isChannelMember: (
     orgId: string,
@@ -258,6 +262,7 @@ export type PrivacyApi = {
   ) => Effect.Effect<boolean, DatabaseError>;
   readonly inferStreamType: (
     streamId: string,
+    reader?: SqlReader,
   ) => Effect.Effect<StreamType, ResourceNotFoundError | DatabaseError>;
   readonly resolveStreamChannel: (
     streamId: string,
@@ -267,6 +272,7 @@ export type PrivacyApi = {
     principal: Principal,
     streamId: string,
     streamType: StreamType,
+    reader?: SqlReader,
   ) => Effect.Effect<
     ResolvedStreamChannel,
     PermissionDeniedError | ResourceNotFoundError | DatabaseError
@@ -299,16 +305,23 @@ export class PrivacyService extends Context.Service<PrivacyService, PrivacyApi>(
       streamType === undefined ? inferStreamTypeQuery(db, streamId) : decodeStreamType(streamType);
 
     return {
-      assertOrgActor: (principal: Principal) => assertOrgActorQuery(db, principal),
-      loadChannel: (channelId: string) => loadChannelQuery(db, channelId),
+      assertOrgActor: (principal: Principal, reader: SqlReader = db) =>
+        assertOrgActorQuery(reader, principal),
+      loadChannel: (channelId: string, reader: SqlReader = db) =>
+        loadChannelQuery(reader, channelId),
       loadThread: (threadId: string) => loadThreadQuery(db, threadId),
       isChannelMember: (orgId: string, actorId: string, channelId: string) =>
         isChannelMemberQuery(db, orgId, actorId, channelId),
-      inferStreamType: (streamId: string) => inferStreamTypeQuery(db, streamId),
+      inferStreamType: (streamId: string, reader: SqlReader = db) =>
+        inferStreamTypeQuery(reader, streamId),
       resolveStreamChannel: (streamId: string, streamType: StreamType) =>
         resolveStreamChannelQuery(db, streamId, streamType),
-      assertStreamReadable: (principal: Principal, streamId: string, streamType: StreamType) =>
-        assertStreamReadableQuery(db, principal, streamId, streamType),
+      assertStreamReadable: (
+        principal: Principal,
+        streamId: string,
+        streamType: StreamType,
+        reader: SqlReader = db,
+      ) => assertStreamReadableQuery(reader, principal, streamId, streamType),
       assertCanReadStream: Effect.fn("privacy.assert_can_read_stream")(function* (
         principal: Principal,
         streamId: string,

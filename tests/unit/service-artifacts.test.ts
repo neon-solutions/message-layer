@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { InMemoryStorageAdapter } from "../../src/storage.js";
 import { NotFoundError, PermissionError, ValidationError } from "../../src/types.js";
-import { bootstrapOrg, createServiceHarness, principalFor } from "../helpers/harness.js";
+import { atEveryDelay, bootstrapOrg, createServiceHarness, principalFor } from "../helpers/harness.js";
 
 let harness: Awaited<ReturnType<typeof createServiceHarness>>;
 
@@ -20,6 +20,64 @@ async function bootstrapChannel(scoped: "public" | "private" = "public") {
 }
 
 describe("service.registerArtifact", () => {
+  test("a registration that overlaps its channel's deletion finds the channel or reports it missing", async () => {
+    const { service, db } = harness;
+    const { orgId, admin } = await bootstrapOrg(service);
+    const author = await principalFor(service, orgId, "author");
+
+    const results = await atEveryDelay(db, async () => {
+      const channelId = await service.createChannel(admin, "short-lived", "public");
+      await service.createGrant(admin, author.actorId, "channel", channelId, "artifact:register");
+
+      return {
+        write: async () =>
+          service.registerArtifact(author, {
+            streamId: channelId,
+            streamType: "channel",
+            filename: "a.txt",
+            contentType: "text/plain",
+            content: Buffer.from("a"),
+          }),
+        other: async () => service.deleteChannel(admin, channelId),
+      };
+    });
+
+    const refusals = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+
+    expect(refusals.length).toBeGreaterThan(0);
+    expect(refusals.filter((error) => !(error instanceof NotFoundError))).toEqual([]);
+  });
+
+  test("a registration that overlaps its org's deletion finds the org or is refused", async () => {
+    const { service, db } = harness;
+
+    const results = await atEveryDelay(db, async () => {
+      const { orgId, admin } = await bootstrapOrg(service);
+      const channelId = await service.createChannel(admin, "general", "public");
+
+      return {
+        write: async () =>
+          service.registerArtifact(admin, {
+            streamId: channelId,
+            streamType: "channel",
+            filename: "a.txt",
+            contentType: "text/plain",
+            content: Buffer.from("a"),
+          }),
+        other: async () => service.deleteOrg({ ...admin, scopes: ["org:admin"] }, orgId),
+      };
+    });
+
+    const refusals = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+
+    expect(refusals.length).toBeGreaterThan(0);
+    expect(refusals.filter((error) => !(error instanceof PermissionError))).toEqual([]);
+  });
+
   test("stores bytes, persists metadata, and emits artifact.registered", async () => {
     const { admin, channelId } = await bootstrapChannel();
     const content = Buffer.from("hello world", "utf8");

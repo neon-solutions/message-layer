@@ -317,6 +317,30 @@ describe("command invocation — short/long form resolution", () => {
     ).rejects.toBeInstanceOf(ValidationError);
   });
 
+  test("a retry returns the original message after its command became ambiguous", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel();
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+    const first = await principalFor(harness.service, orgId, "first", "agent");
+    const second = await principalFor(harness.service, orgId, "second", "agent");
+    const register = async (owner: typeof first) => {
+      const { requestId } = await harness.service.registerCommand(owner, { name: "deploy" });
+      await harness.service.resolvePermissionRequest(admin, requestId, true);
+    };
+    const invoke = async () =>
+      harness.service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "command", payload: { command: "deploy" } }],
+        idempotencyKey: "deploy-1",
+      });
+
+    await register(first);
+    const original = await invoke();
+    await register(second);
+
+    expect(await invoke()).toEqual({ ...original, idempotent: true });
+  });
+
   test("long-form resolves unambiguously even when short-form is ambiguous", async () => {
     const { orgId, admin, channelId } = await bootstrapChannel("public");
 
@@ -342,6 +366,80 @@ describe("command invocation — short/long form resolution", () => {
 
     const invoked = received.find((e) => e.type === "command.invoked");
     expect(invoked?.payload.ownerActorId).toBe(app1.actorId);
+  });
+
+  test("long-form finds the command whichever of two actors with one display name owns it", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel("public");
+    const twins = [
+      await principalFor(harness.service, orgId, "bot", "app"),
+      await principalFor(harness.service, orgId, "bot", "app"),
+    ];
+    const names = ["first", "second"];
+    for (const [index, twin] of twins.entries()) {
+      const { requestId } = await harness.service.registerCommand(twin, { name: names[index]! });
+      await harness.service.resolvePermissionRequest(admin, requestId, true);
+    }
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const owners: unknown[] = [];
+    harness.bus.subscribe((e) => {
+      if (e.type === "command.invoked") owners.push(e.payload.ownerActorId);
+    });
+
+    await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: names.map((name) => ({ type: "command" as const, payload: { command: `bot:${name}` } })),
+      idempotencyKey: "shared-display-name",
+    });
+
+    expect(owners).toEqual(twins.map((twin) => twin.actorId));
+  });
+
+  test("every command of one message is resolved on its own", async () => {
+    const { orgId, admin, channelId } = await bootstrapChannel("public");
+    const bot1 = await principalFor(harness.service, orgId, "bot1", "app");
+    const bot2 = await principalFor(harness.service, orgId, "bot2", "app");
+
+    const register = async (owner: typeof bot1, name: string, scope?: string) => {
+      const { commandId, requestId } = await harness.service.registerCommand(owner, {
+        name,
+        ...(scope === undefined ? {} : { channelId: scope }),
+      });
+      await harness.service.resolvePermissionRequest(admin, requestId, true);
+      return commandId;
+    };
+
+    const orgPing = await register(bot1, "ping");
+    const channelPing = await register(bot2, "ping", channelId);
+    const deploy = await register(bot2, "deploy");
+    await harness.service.createGrant(admin, admin.actorId, "channel", channelId, "command:invoke");
+
+    const invoked: Array<[unknown, unknown, unknown]> = [];
+    harness.bus.subscribe((e) => {
+      if (e.type === "command.invoked") {
+        invoked.push([e.payload.command, e.payload.commandId, e.payload.ownerActorId]);
+      }
+    });
+
+    await harness.service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: ["deploy", "ping", "bot1:ping", "bot1:deploy", "missing", "deploy"].map((command) => ({
+        type: "command" as const,
+        payload: { command },
+      })),
+      idempotencyKey: "several-commands",
+    });
+
+    expect(invoked).toEqual([
+      ["deploy", deploy, bot2.actorId],
+      ["ping", channelPing, bot2.actorId],
+      ["bot1:ping", orgPing, bot1.actorId],
+      ["bot1:deploy", null, null],
+      ["missing", null, null],
+      ["deploy", deploy, bot2.actorId],
+    ]);
   });
 
   test("unregistered command passes through with null commandId and ownerActorId (backward compat)", async () => {
@@ -425,6 +523,28 @@ describe("command invocation — short/long form resolution", () => {
         idempotencyKey: "badlong-1",
       }),
     ).rejects.toBeInstanceOf(ValidationError);
+  });
+
+  test("a malformed command is refused under a used key too, and after the channel is looked up", async () => {
+    const { admin, channelId } = await bootstrapChannel("public");
+
+    const append = async (streamId: string, command: string) =>
+      harness.service.appendMessage(
+        { ...admin, scopes: [...admin.scopes, "command:invoke"] },
+        {
+          streamId,
+          streamType: "channel",
+          parts: [{ type: "command", payload: { command } }],
+          idempotencyKey: "used",
+        },
+      );
+
+    await append(channelId, "deploy");
+
+    await expect(append(channelId, "bot:")).rejects.toBeInstanceOf(ValidationError);
+    await expect(append(channelId, "")).rejects.toBeInstanceOf(ValidationError);
+    await expect(append("no-such-channel", "bot:")).rejects.toBeInstanceOf(NotFoundError);
+    await expect(append("no-such-channel", "")).rejects.toBeInstanceOf(NotFoundError);
   });
 
   test("long-form with empty owner name (leading colon) is treated as short form and passes as unregistered", async () => {

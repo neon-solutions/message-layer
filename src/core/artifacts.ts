@@ -33,6 +33,38 @@ type ArtifactDeps = {
   readonly grants: GrantApi;
 };
 
+/**
+ * Refuses a registration before its content is uploaded. Persisting checks again, because the
+ * channel can go or the grant can be spent during the upload.
+ */
+const assertRegisterAllowed = (
+  deps: ArtifactDeps,
+  principal: Principal,
+  streamId: string,
+  streamType: StreamType,
+) =>
+  deps.db.snapshot((tx) =>
+    Effect.gen(function* () {
+      yield* deps.privacy.assertOrgActor(principal, tx);
+      yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+
+      const target = { principal, resourceType: streamType, resourceId: streamId };
+
+      const allowed =
+        (yield* deps.grants.hasGrant({ ...target, capability: "artifact:register" }, tx)) ||
+        (yield* deps.grants.hasGrant({ ...target, capability: "message:append" }, tx));
+
+      if (!allowed) {
+        return yield* PermissionDeniedError.make({
+          message: "missing artifact:register",
+          capability: "artifact:register",
+          resourceType: streamType,
+          resourceId: streamId,
+        });
+      }
+    }),
+  );
+
 const persistArtifactInTx = (
   deps: ArtifactDeps,
   params: {
@@ -42,12 +74,20 @@ const persistArtifactInTx = (
     readonly computedSha: string;
     readonly artifactId: string;
     readonly storageKey: string;
-    readonly createdAt: string;
     readonly size: number;
   },
 ) =>
-  deps.db.tx((tx) =>
+  deps.db.orgTx(params.principal.orgId, (tx) =>
     Effect.gen(function* () {
+      const createdAt = yield* deps.clockId.nowIso;
+
+      yield* deps.privacy.assertStreamReadable(
+        params.principal,
+        params.input.streamId,
+        params.streamType,
+        tx,
+      );
+
       const first = yield* deps.grants.consumeGrantInTx(tx, {
         principal: params.principal,
         capability: "artifact:register",
@@ -90,7 +130,7 @@ const persistArtifactInTx = (
           params.size,
           params.computedSha,
           params.principal.actorId,
-          params.createdAt,
+          createdAt,
         ],
       );
 
@@ -111,7 +151,7 @@ const persistArtifactInTx = (
         },
       });
 
-      return [...consume.events, registered];
+      return { createdAt, events: [...consume.events, registered] };
     }),
   );
 
@@ -121,34 +161,10 @@ const registerArtifactOp = (deps: ArtifactDeps) =>
 
     const validated = yield* validateRegisterInput(input, deps.storage.maxArtifactBytes);
 
-    yield* deps.privacy.assertStreamReadable(principal, input.streamId, validated.streamType);
-
-    const hasRegister = yield* deps.grants.hasGrant({
-      principal,
-      capability: "artifact:register",
-      resourceType: validated.streamType,
-      resourceId: input.streamId,
-    });
-
-    const hasAppend = yield* deps.grants.hasGrant({
-      principal,
-      capability: "message:append",
-      resourceType: validated.streamType,
-      resourceId: input.streamId,
-    });
-
-    if (!hasRegister && !hasAppend) {
-      return yield* PermissionDeniedError.make({
-        message: "missing artifact:register",
-        capability: "artifact:register",
-        resourceType: validated.streamType,
-        resourceId: input.streamId,
-      });
-    }
+    yield* assertRegisterAllowed(deps, principal, input.streamId, validated.streamType);
 
     const artifactId = yield* deps.clockId.nextId;
     const storageKey = deriveStorageKey(principal.orgId, artifactId);
-    const createdAt = yield* deps.clockId.nowIso;
     const size = input.content.byteLength;
 
     yield* deps.storage.put({
@@ -157,14 +173,13 @@ const registerArtifactOp = (deps: ArtifactDeps) =>
       contentType: input.contentType,
     });
 
-    const events = yield* persistArtifactInTx(deps, {
+    const { createdAt, events } = yield* persistArtifactInTx(deps, {
       principal,
       input,
       streamType: validated.streamType,
       computedSha: validated.computedSha,
       artifactId,
       storageKey,
-      createdAt,
       size,
     }).pipe(
       Effect.onError(() =>
@@ -273,38 +288,42 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
     yield* deps.privacy.assertOrgActor(principal);
 
     const resolvedReason = reason ?? "";
-    const row = yield* loadArtifactRow(deps.db, principal.orgId, artifactId);
 
-    if (row.deleted) {
-      return;
-    }
-
-    const hasAdmin = yield* deps.grants.hasGrant({
-      principal,
-      capability: "artifact:admin",
-      resourceType: row.streamType,
-      resourceId: row.streamId,
-    });
-
-    if (row.createdByActorId !== principal.actorId && !hasAdmin) {
-      return yield* PermissionDeniedError.make({
-        message: "missing artifact:admin",
-        capability: "artifact:admin",
-        resourceType: row.streamType,
-        resourceId: row.streamId,
-      });
-    }
-
-    const deletedAt = yield* deps.clockId.nowIso;
-
-    const event = yield* deps.db.tx((tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const deletedAt = yield* deps.clockId.nowIso;
+
+        const row = yield* loadArtifactRow(tx, principal.orgId, artifactId);
+
+        if (row.deleted) {
+          return [];
+        }
+
+        const hasAdmin = yield* deps.grants.hasGrant(
+          {
+            principal,
+            capability: "artifact:admin",
+            resourceType: row.streamType,
+            resourceId: row.streamId,
+          },
+          tx,
+        );
+
+        if (row.createdByActorId !== principal.actorId && !hasAdmin) {
+          return yield* PermissionDeniedError.make({
+            message: "missing artifact:admin",
+            capability: "artifact:admin",
+            resourceType: row.streamType,
+            resourceId: row.streamId,
+          });
+        }
+
         yield* tx.query(
           "UPDATE artifacts SET deleted=1, deleted_at=?, deleted_by_actor_id=? WHERE id=? AND org_id=?",
           [deletedAt, principal.actorId, artifactId, principal.orgId],
         );
 
-        return yield* deps.emitter.emit(tx, {
+        const deleted = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: row.streamId,
           eventType: "artifact.deleted",
@@ -318,10 +337,12 @@ const deleteArtifactOp = (deps: ArtifactDeps) =>
             reason: resolvedReason,
           },
         });
+
+        return [deleted];
       }),
     );
 
-    yield* deps.bus.publish(event);
+    yield* deps.bus.publishAll(events);
   });
 
 export type ArtifactApi = {

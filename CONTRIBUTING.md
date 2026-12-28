@@ -47,6 +47,16 @@ pnpm run test:live:neon
 
 When `NEON_TEST_DATABASE_URL` is not set, the test provisions a claimable database from `neon.new`.
 
+### Concurrency on Postgres
+
+PGlite runs one transaction at a time, so a race between two transactions shows up only on a Postgres server. CI runs these tests against a Postgres container. Locally, point them at an empty database:
+
+```bash
+docker run --rm -d --name message-layer-pg -p 127.0.0.1:5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17
+docker exec message-layer-pg sh -c 'for i in $(seq 60); do pg_isready -q -h 127.0.0.1 && exit; sleep 1; done; exit 1'
+POSTGRES_TEST_URL=postgres://postgres@127.0.0.1:5432/postgres pnpm run test:postgres
+```
+
 ## Publishing to npm
 
 Every merge to `main` automatically publishes a new version to npm and creates a matching GitHub Release via `.github/workflows/release.yml` once `verify` passes:
@@ -86,6 +96,8 @@ tests/
   helpers/              Shared harness (createServiceHarness, startServer)
   unit/                 Per-function tests against real PGlite
   e2e/                  Full-stack tests across HTTP + WS + plugins
+  oracles/              Property tests that compare the core with a small model (@tanstack/oracles)
+  postgres/             Overlapping transactions on a real Postgres server
 
 clients/
   terminal/             Interactive REPL and smoke-test runner
@@ -107,6 +119,7 @@ website/                Blume documentation site (guides, SDK, API reference and
 
 - **Never bypass `MessageLayer`.** HTTP, WS, the SDK, and the agent kernel all go through it. Plugins consume its `EventBus`. Direct DB access outside the class violates AGENTS.md rule #4.
 - **Every mutation emits a domain event** and appends to the per-org audit log inside the same transaction. Do not split those.
+- **Core writes use `db.orgTx(orgId, …)`**, which runs one write per org at a time. Read what the write depends on through its `tx`; a check made before it can be stale when the write commits.
 - **Tests may not mock the DB, service, or HTTP app.** Use `createServiceHarness()` / `startServer()` from the helpers.
 - **Privacy is enforced in the service layer**, not the HTTP layer. `assertStreamReadable` is the single source of truth.
 - **Errors are typed:** `PermissionError`, `ValidationError`, `NotFoundError`. The HTTP layer maps them to 403/400/404.

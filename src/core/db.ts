@@ -1,6 +1,6 @@
-import { Context, Effect, Layer, Predicate, Schema } from "effect";
+import { Context, Effect, Layer, Predicate, Schema, Semaphore } from "effect";
 import type { AcquiredTxClient, DbClient, QueryResultRow, SqlDatabase, SqlValue } from "../db.js";
-import { DatabaseError } from "./errors.js";
+import { DatabaseError, PermissionDeniedError } from "./errors.js";
 
 const toSanitizedDbCause = (cause: unknown): { readonly code?: string; readonly message: string } => {
   const message = cause instanceof Error ? cause.message : String(cause);
@@ -34,6 +34,9 @@ export type SqlTransaction = {
   ) => Effect.Effect<A | null, DatabaseError>;
   readonly rawClient: DbClient;
 };
+
+/** The reads that behave the same on the pool and inside a transaction. */
+export type SqlReader = Omit<SqlTransaction, "rawClient">;
 
 const decodeRow = <A, I>(
   row: QueryResultRow,
@@ -133,8 +136,14 @@ const acquireConnection = (db: SqlDatabase): Effect.Effect<AcquiredTxClient, Dat
 const releaseConnection = (acquired: AcquiredTxClient): Effect.Effect<void> =>
   Effect.promise(async () => acquired.release());
 
+// Under a stricter server default, a transaction that waited for the org would go on reading the
+// state from before its wait.
+const WRITE = "BEGIN ISOLATION LEVEL READ COMMITTED";
+const READ_SNAPSHOT = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
 const runTransaction = <A, E>(
   db: SqlDatabase,
+  begin: typeof READ_SNAPSHOT | typeof WRITE,
   fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
 ): Effect.Effect<A, E | DatabaseError> =>
   Effect.acquireUseRelease(
@@ -142,7 +151,7 @@ const runTransaction = <A, E>(
     (acquired) => {
       const tx = wrapDbClient(acquired.client);
 
-      return tx.query("BEGIN").pipe(
+      return tx.query(begin).pipe(
         Effect.andThen(fn(tx)),
         Effect.tap(() => tx.query("COMMIT")),
         Effect.onError(() =>
@@ -154,6 +163,57 @@ const runTransaction = <A, E>(
     },
     releaseConnection,
   ).pipe(Effect.withSpan("db.tx"));
+
+const runOrgTransaction = <A, E>(
+  db: SqlDatabase,
+  orgId: string,
+  fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
+): Effect.Effect<A, E | DatabaseError | PermissionDeniedError> =>
+  runTransaction(db, WRITE, (tx) =>
+    // NO KEY UPDATE conflicts with itself but not with the KEY SHARE lock that a foreign key to
+    // the org takes, so plugin tables that reference organizations don't wait for core writes.
+    Effect.gen(function* () {
+      const org = yield* tx.queryOne(
+        "SELECT 1 FROM organizations WHERE id=? FOR NO KEY UPDATE",
+        [orgId],
+      );
+
+      if (org === null) {
+        return yield* PermissionDeniedError.make({ message: "actor is not in org" });
+      }
+
+      return yield* fn(tx);
+    }),
+  );
+
+/**
+ * Lets one write per org past at a time. A write that waits for the org's row holds a connection,
+ * so without this a few writes to one org could take the whole pool from every other org.
+ */
+const makeOrgQueue = () => {
+  const queues = new Map<string, { readonly semaphore: Semaphore.Semaphore; writes: number }>();
+
+  return <A, E>(orgId: string, write: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        const queue = queues.get(orgId) ?? { semaphore: Semaphore.makeUnsafe(1), writes: 0 };
+
+        queue.writes += 1;
+        queues.set(orgId, queue);
+
+        return queue;
+      }),
+      (queue) => queue.semaphore.withPermit(write),
+      (queue) =>
+        Effect.sync(() => {
+          queue.writes -= 1;
+
+          if (queue.writes === 0) {
+            queues.delete(orgId);
+          }
+        }),
+    );
+};
 
 export type DatabaseApi = {
   readonly raw: SqlDatabase;
@@ -178,6 +238,19 @@ export type DatabaseApi = {
   readonly tx: <A, E>(
     fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
   ) => Effect.Effect<A, E | DatabaseError>;
+  /** Runs `fn` on one state of the database. It can only read, and doesn't take an org. */
+  readonly snapshot: <A, E>(
+    fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E | DatabaseError>;
+  /**
+   * Runs `fn` while no other `orgTx` of the same org runs. Every event extends the org's audit
+   * hash chain, so two writes of one org can never commit side by side. What `fn` reads through
+   * `tx` stays true until it commits; a check made before `orgTx` can be stale by then.
+   */
+  readonly orgTx: <A, E>(
+    orgId: string,
+    fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
+  ) => Effect.Effect<A, E | DatabaseError | PermissionDeniedError>;
 };
 
 export class DatabaseService extends Context.Service<DatabaseService, DatabaseApi>()(
@@ -186,6 +259,7 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
   static readonly make = (db: SqlDatabase) =>
     Effect.sync(() => {
       const base = wrapDbClient(db);
+      const inOrgQueue = makeOrgQueue();
 
       return {
         raw: db,
@@ -193,7 +267,12 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
         queryOne: base.queryOne,
         queryRows: base.queryRows,
         queryRowOne: base.queryRowOne,
-        tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) => runTransaction(db, fn),
+        tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+          runTransaction(db, WRITE, fn),
+        snapshot: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+          runTransaction(db, READ_SNAPSHOT, fn),
+        orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+          inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)).pipe(Effect.withSpan("db.org_tx")),
       };
     });
 

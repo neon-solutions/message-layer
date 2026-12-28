@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
-import { bootstrapOrg, createServiceHarness } from "../helpers/harness.js";
-import { NotFoundError, ValidationError } from "../../src/types.js";
+import { atEveryDelay, bootstrapOrg, createServiceHarness } from "../helpers/harness.js";
+import { NotFoundError, PermissionError, ValidationError } from "../../src/types.js";
 
 let harness: Awaited<ReturnType<typeof createServiceHarness>>;
 
@@ -23,6 +23,27 @@ describe("service.updateCursor / getCursor", () => {
     const read = await harness.service.getCursor(admin, channelId);
     expect(read).toEqual({ lastSeenSeq: 5, lastAckSeq: 4, updatedAt: expect.any(String) });
     expect(received).toEqual([5]);
+  });
+
+  test("an update that overlaps its org's deletion finds the org or is refused", async () => {
+    const { service, db } = harness;
+
+    const results = await atEveryDelay(db, async () => {
+      const { orgId, admin } = await bootstrapOrg(service);
+      const channelId = await service.createChannel(admin, "general", "public");
+
+      return {
+        write: async () => service.updateCursor(admin, channelId, 1, 1),
+        other: async () => service.deleteOrg({ ...admin, scopes: ["org:admin"] }, orgId),
+      };
+    });
+
+    const refusals = results.flatMap((result) =>
+      result.status === "rejected" ? [result.reason] : [],
+    );
+
+    expect(refusals.length).toBeGreaterThan(0);
+    expect(refusals.filter((error) => !(error instanceof PermissionError))).toEqual([]);
   });
 
   test("validates non-negative seq values", async () => {

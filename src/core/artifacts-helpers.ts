@@ -1,5 +1,5 @@
 import { Effect, Schema } from "effect";
-import type { DatabaseApi } from "./db.js";
+import type { SqlReader } from "./db.js";
 import { ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { decodeStreamType } from "./privacy.js";
 import { StreamTypeSchema } from "./schemas.js";
@@ -41,7 +41,7 @@ export const mapArtifactRow = (row: typeof ArtifactRowSchema.Type): ArtifactReco
   deletedByActorId: row.deleted_by_actor_id,
 });
 
-export const loadArtifactRow = (db: DatabaseApi, orgId: string, artifactId: string) =>
+export const loadArtifactRow = (db: SqlReader, orgId: string, artifactId: string) =>
   Effect.gen(function* () {
     const row = yield* db.queryRowOne(
       `SELECT id,org_id,stream_id,stream_type,storage_kind,storage_key,filename,content_type,size,sha256,

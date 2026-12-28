@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { bootstrapOrg, createServiceHarness } from "../helpers/harness.js";
-import { NotFoundError, ValidationError } from "../../src/types.js";
+import { NotFoundError, PermissionError, ValidationError } from "../../src/types.js";
 
 let harness: Awaited<ReturnType<typeof createServiceHarness>>;
 
@@ -23,6 +23,29 @@ describe("service.createOrg", () => {
 
   test("rejects empty name", async () => {
     await expect(harness.service.createOrg("")).rejects.toBeInstanceOf(ValidationError);
+  });
+});
+
+describe("service.deleteOrg", () => {
+  test("a write that overlaps the deletion leaves nothing behind", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+
+    // Either may win. A registration that comes second finds no org to register in.
+    const [deleted, registered] = await Promise.allSettled([
+      harness.service.deleteOrg({ ...admin, scopes: ["org:admin"] }, orgId),
+      harness.service.registerClient(admin, "https://client.example"),
+    ]);
+
+    expect(deleted.status).toBe("fulfilled");
+
+    if (registered.status === "rejected") {
+      expect(registered.reason).toBeInstanceOf(PermissionError);
+    }
+
+    for (const table of ["clients", "events", "audit_events"]) {
+      const { rows } = await harness.db.query(`SELECT 1 FROM ${table} WHERE org_id=?`, [orgId]);
+      expect(rows).toEqual([]);
+    }
   });
 });
 

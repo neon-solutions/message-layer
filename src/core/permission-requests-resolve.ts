@@ -1,7 +1,6 @@
 import { Effect, Predicate, Schema } from "effect";
 import type { RuntimeClockIdApi } from "./clock-id.js";
-import type { DatabaseApi } from "./db.js";
-import { ValidationFailedError } from "./errors.js";
+import type { DatabaseApi, SqlTransaction } from "./db.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
 import type { PrivacyApi } from "./privacy.js";
@@ -9,10 +8,6 @@ import { PermissionRequestStatusSchema } from "./schemas.js";
 import type { PermissionRequestStatus, Principal } from "./schemas.js";
 import type { ApprovalOptions, DomainEvent, PermissionRequestContext } from "./types.js";
 import { normalizeGrantLimits } from "./utils.js";
-
-const IdRowSchema = Schema.Struct({
-  id: Schema.String,
-});
 
 export const FullRequestRowSchema = Schema.Struct({
   id: Schema.String,
@@ -42,10 +37,17 @@ export type ResolvePermissionRequestResult = {
   readonly commandId: string | null;
 };
 
+type ResolvedRequest = {
+  readonly result: ResolvePermissionRequestResult;
+  readonly events: readonly DomainEvent[];
+};
+
+/** Approves or denies a `command:register` request that `tx` has read as open. */
 export const resolveCommandRegisterRequest = Effect.fn(
   "permission_requests.resolve_command_register",
 )(function* (
   deps: RequestDeps,
+  tx: SqlTransaction,
   input: {
     readonly principal: Principal;
     readonly requestId: string;
@@ -58,67 +60,58 @@ export const resolveCommandRegisterRequest = Effect.fn(
   const commandId = Predicate.isString(input.context.commandId) ? input.context.commandId : null;
   const now = yield* deps.clockId.nowIso;
 
-  const events = yield* deps.db.tx((tx) =>
-    Effect.gen(function* () {
-      const updated = yield* tx.queryRows(
-        "UPDATE permission_requests SET status=?,resolution_notes=?,resolver_actor_id=?,resolved_at=? WHERE id=? AND org_id=? AND status='open' RETURNING id",
-        [status, input.notes, input.principal.actorId, now, input.requestId, input.principal.orgId],
-        IdRowSchema,
-      );
-
-      if (updated.length === 0) {
-        return yield* ValidationFailedError.make({ message: "request not open" });
-      }
-
-      if (commandId !== null) {
-        yield* tx.query("UPDATE registered_commands SET status=? WHERE id=?", [
-          input.approve ? "active" : "disabled",
-          commandId,
-        ]);
-      }
-
-      const resolvedEvent = yield* deps.emitter.emit(tx, {
-        orgId: input.principal.orgId,
-        eventType: "permission_request.resolved",
-        payload: {
-          orgId: input.principal.orgId,
-          requestId: input.requestId,
-          status,
-          grantId: null,
-          commandId,
-          resolverActorId: input.principal.actorId,
-        },
-      });
-
-      if (input.approve && commandId !== null) {
-        const registeredEvent = yield* deps.emitter.emit(tx, {
-          orgId: input.principal.orgId,
-          eventType: "command.registered",
-          payload: {
-            orgId: input.principal.orgId,
-            commandId,
-            requestId: input.requestId,
-            name: input.context.name ?? null,
-            channelId: input.context.channelId ?? null,
-            ownerActorId: input.context.ownerActorId ?? null,
-            resolverActorId: input.principal.actorId,
-          },
-        });
-
-        return [resolvedEvent, registeredEvent];
-      }
-
-      return [resolvedEvent];
-    }),
+  yield* tx.query(
+    "UPDATE permission_requests SET status=?,resolution_notes=?,resolver_actor_id=?,resolved_at=? WHERE id=? AND org_id=?",
+    [status, input.notes, input.principal.actorId, now, input.requestId, input.principal.orgId],
   );
 
-  yield* deps.bus.publishAll(events);
+  if (commandId !== null) {
+    yield* tx.query("UPDATE registered_commands SET status=? WHERE id=?", [
+      input.approve ? "active" : "disabled",
+      commandId,
+    ]);
+  }
 
-  return { status, grantId: null, commandId } satisfies ResolvePermissionRequestResult;
+  const resolvedEvent = yield* deps.emitter.emit(tx, {
+    orgId: input.principal.orgId,
+    eventType: "permission_request.resolved",
+    payload: {
+      orgId: input.principal.orgId,
+      requestId: input.requestId,
+      status,
+      grantId: null,
+      commandId,
+      resolverActorId: input.principal.actorId,
+    },
+  });
+
+  const result: ResolvePermissionRequestResult = { status, grantId: null, commandId };
+
+  if (!input.approve || commandId === null) {
+    return { result, events: [resolvedEvent] } satisfies ResolvedRequest;
+  }
+
+  const registeredEvent = yield* deps.emitter.emit(tx, {
+    orgId: input.principal.orgId,
+    eventType: "command.registered",
+    payload: {
+      orgId: input.principal.orgId,
+      commandId,
+      requestId: input.requestId,
+      name: input.context.name ?? null,
+      channelId: input.context.channelId ?? null,
+      ownerActorId: input.context.ownerActorId ?? null,
+      resolverActorId: input.principal.actorId,
+    },
+  });
+
+  return { result, events: [resolvedEvent, registeredEvent] } satisfies ResolvedRequest;
 });
 
+/** Approves or denies a request for a grant that `tx` has read as open. */
 export const resolveStandardRequest = Effect.fn("permission_requests.resolve_standard")(function* (
   deps: RequestDeps,
+  tx: SqlTransaction,
   input: {
     readonly principal: Principal;
     readonly requestId: string;
@@ -138,68 +131,58 @@ export const resolveStandardRequest = Effect.fn("permission_requests.resolve_sta
   const newGrantId = input.approve ? yield* deps.clockId.nextId : null;
   const now = yield* deps.clockId.nowIso;
 
-  const events = yield* deps.db.tx((tx) =>
-    Effect.gen(function* () {
-      const updated = yield* tx.queryRows(
-        "UPDATE permission_requests SET status=?,resolution_notes=?,resolver_actor_id=?,grant_id=?,resolved_at=? WHERE id=? AND org_id=? AND status='open' RETURNING id",
-        [
-          status,
-          input.notes,
-          input.principal.actorId,
-          newGrantId,
-          now,
-          input.requestId,
-          input.principal.orgId,
-        ],
-        IdRowSchema,
-      );
-
-      if (updated.length === 0) {
-        return yield* ValidationFailedError.make({ message: "request not open" });
-      }
-
-      const txEvents: DomainEvent[] = [];
-
-      if (input.approve && newGrantId !== null) {
-        const grantCreatedEvent = yield* deps.grants.insertGrantInTx(tx, {
-          grantId: newGrantId,
-          orgId: input.principal.orgId,
-          actorId: input.req.actor_id,
-          resourceType: input.req.resource_type,
-          resourceId: input.req.resource_id,
-          capability: input.req.action,
-          expiresAt: limits.normalizedExpiresAt,
-          constraints: {},
-          maxUses: limits.maxUses,
-          createdByActorId: input.principal.actorId,
-          createdAt: now,
-        });
-
-        txEvents.push(grantCreatedEvent);
-      }
-
-      const resolvedEvent = yield* deps.emitter.emit(tx, {
-        orgId: input.principal.orgId,
-        eventType: "permission_request.resolved",
-        payload: {
-          orgId: input.principal.orgId,
-          requestId: input.requestId,
-          status,
-          grantId: newGrantId,
-          commandId: null,
-          expiresAt: limits.normalizedExpiresAt,
-          maxUses: limits.maxUses,
-          resolverActorId: input.principal.actorId,
-        },
-      });
-
-      txEvents.push(resolvedEvent);
-
-      return txEvents;
-    }),
+  yield* tx.query(
+    "UPDATE permission_requests SET status=?,resolution_notes=?,resolver_actor_id=?,grant_id=?,resolved_at=? WHERE id=? AND org_id=?",
+    [
+      status,
+      input.notes,
+      input.principal.actorId,
+      newGrantId,
+      now,
+      input.requestId,
+      input.principal.orgId,
+    ],
   );
 
-  yield* deps.bus.publishAll(events);
+  const events: DomainEvent[] = [];
 
-  return { status, grantId: newGrantId, commandId: null } satisfies ResolvePermissionRequestResult;
+  if (newGrantId !== null) {
+    const grantCreatedEvent = yield* deps.grants.insertGrantInTx(tx, {
+      grantId: newGrantId,
+      orgId: input.principal.orgId,
+      actorId: input.req.actor_id,
+      resourceType: input.req.resource_type,
+      resourceId: input.req.resource_id,
+      capability: input.req.action,
+      expiresAt: limits.normalizedExpiresAt,
+      constraints: {},
+      maxUses: limits.maxUses,
+      createdByActorId: input.principal.actorId,
+      createdAt: now,
+    });
+
+    events.push(grantCreatedEvent);
+  }
+
+  const resolvedEvent = yield* deps.emitter.emit(tx, {
+    orgId: input.principal.orgId,
+    eventType: "permission_request.resolved",
+    payload: {
+      orgId: input.principal.orgId,
+      requestId: input.requestId,
+      status,
+      grantId: newGrantId,
+      commandId: null,
+      expiresAt: limits.normalizedExpiresAt,
+      maxUses: limits.maxUses,
+      resolverActorId: input.principal.actorId,
+    },
+  });
+
+  events.push(resolvedEvent);
+
+  return {
+    result: { status, grantId: newGrantId, commandId: null },
+    events,
+  } satisfies ResolvedRequest;
 });

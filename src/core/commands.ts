@@ -2,7 +2,7 @@ import { Context, Effect, Layer, Schema } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import type { RuntimeClockIdApi } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
-import type { DatabaseApi } from "./db.js";
+import type { DatabaseApi, SqlTransaction } from "./db.js";
 import type { DatabaseError } from "./errors.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import { EventBusService, EventEmitterService } from "./events.js";
@@ -54,7 +54,7 @@ type CommandDeps = {
 };
 
 const assertUniqueCommandRegistration = (
-  deps: CommandDeps,
+  tx: SqlTransaction,
   principal: Principal,
   name: string,
   channelId: string | null,
@@ -62,14 +62,14 @@ const assertUniqueCommandRegistration = (
   Effect.gen(function* () {
     const existing =
       channelId === null
-        ? yield* deps.db.queryOne(
+        ? yield* tx.queryOne(
             `SELECT id FROM registered_commands
               WHERE org_id=? AND owner_actor_id=? AND name=? AND channel_id IS NULL
                 AND status IN ('pending', 'active')
               LIMIT 1`,
             [principal.orgId, principal.actorId, name],
           )
-        : yield* deps.db.queryOne(
+        : yield* tx.queryOne(
             `SELECT id FROM registered_commands
               WHERE org_id=? AND owner_actor_id=? AND name=? AND channel_id=?
                 AND status IN ('pending', 'active')
@@ -102,16 +102,9 @@ const registerCommandOp = (deps: CommandDeps) =>
 
     const channelId = input.channelId ?? null;
 
-    if (channelId !== null) {
-      yield* deps.privacy.assertStreamReadable(principal, channelId, "channel");
-    }
-
-    yield* assertUniqueCommandRegistration(deps, principal, name, channelId);
-
     const argsSchema = input.argsSchema ?? {};
     const commandId = yield* deps.clockId.nextId;
     const requestId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
     const context: PermissionRequestContext = {
       kind: "command.register",
@@ -122,8 +115,16 @@ const registerCommandOp = (deps: CommandDeps) =>
       ownerActorId: principal.actorId,
     };
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
+        if (channelId !== null) {
+          yield* deps.privacy.assertStreamReadable(principal, channelId, "channel", tx);
+        }
+
+        yield* assertUniqueCommandRegistration(tx, principal, name, channelId);
+
         yield* tx.query(
           `INSERT INTO registered_commands(id,org_id,channel_id,name,owner_actor_id,description,args_schema_json,status,permission_request_id,created_at)
            VALUES (?,?,?,?,?,?,?,?,?,?)`,
@@ -223,47 +224,53 @@ const deleteCommandOp = (deps: CommandDeps) =>
   Effect.fn("commands.delete")(function* (principal: Principal, commandId: string) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const row = yield* deps.db.queryRowOne(
-      "SELECT id,org_id,channel_id,owner_actor_id,name FROM registered_commands WHERE id=?",
-      [commandId],
-      DeleteCommandRowSchema,
-    );
-
-    if (row === null) {
-      return yield* ResourceNotFoundError.make({ message: `command not found: ${commandId}` });
-    }
-
-    if (row.org_id !== principal.orgId) {
-      return yield* PermissionDeniedError.make({ message: "command not in principal org" });
-    }
-
-    const isOwner = row.owner_actor_id === principal.actorId;
-
-    const hasGrantAdmin = yield* deps.grants.hasGrant({
-      principal,
-      capability: "grant:create",
-      resourceType: "org",
-      resourceId: principal.orgId,
-    });
-
-    const hasChannelAdmin =
-      row.channel_id === null
-        ? false
-        : yield* deps.grants.hasGrant({
-            principal,
-            capability: "channel:admin",
-            resourceType: "channel",
-            resourceId: row.channel_id,
-          });
-
-    if (!isOwner && !hasGrantAdmin && !hasChannelAdmin) {
-      return yield* PermissionDeniedError.make({
-        message: "must be command owner or admin to delete a command",
-      });
-    }
-
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const row = yield* tx.queryRowOne(
+          "SELECT id,org_id,channel_id,owner_actor_id,name FROM registered_commands WHERE id=?",
+          [commandId],
+          DeleteCommandRowSchema,
+        );
+
+        if (row === null) {
+          return yield* ResourceNotFoundError.make({ message: `command not found: ${commandId}` });
+        }
+
+        if (row.org_id !== principal.orgId) {
+          return yield* PermissionDeniedError.make({ message: "command not in principal org" });
+        }
+
+        const isOwner = row.owner_actor_id === principal.actorId;
+
+        const hasGrantAdmin = yield* deps.grants.hasGrant(
+          {
+            principal,
+            capability: "grant:create",
+            resourceType: "org",
+            resourceId: principal.orgId,
+          },
+          tx,
+        );
+
+        const hasChannelAdmin =
+          row.channel_id === null
+            ? false
+            : yield* deps.grants.hasGrant(
+                {
+                  principal,
+                  capability: "channel:admin",
+                  resourceType: "channel",
+                  resourceId: row.channel_id,
+                },
+                tx,
+              );
+
+        if (!isOwner && !hasGrantAdmin && !hasChannelAdmin) {
+          return yield* PermissionDeniedError.make({
+            message: "must be command owner or admin to delete a command",
+          });
+        }
+
         yield* tx.query("UPDATE registered_commands SET status='disabled' WHERE id=?", [commandId]);
 
         return yield* deps.emitter.emit(tx, {

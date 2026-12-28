@@ -1,6 +1,6 @@
 import { Effect, Schema } from "effect";
 import type { RuntimeClockIdApi } from "./clock-id.js";
-import type { DatabaseApi } from "./db.js";
+import type { DatabaseApi, SqlTransaction } from "./db.js";
 import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
@@ -49,12 +49,12 @@ export type ChannelDeps = {
 };
 
 const validateThreadParent = Effect.fn("channels.validate_thread_parent")(function* (
-  deps: ChannelDeps,
+  tx: SqlTransaction,
   principal: Principal,
   channelId: string,
   parentMessageId: string,
 ) {
-  const parent = yield* deps.db.queryRowOne(
+  const parent = yield* tx.queryRowOne(
     "SELECT id, stream_id FROM messages WHERE id=? AND org_id=?",
     [parentMessageId, principal.orgId],
     ParentMessageRowSchema,
@@ -83,47 +83,27 @@ export const createThreadOp = (deps: ChannelDeps) =>
     yield* deps.privacy.assertOrgActor(principal);
 
     const validatedVis = yield* decodeVisibility(visibility ?? "private");
-    const channel = yield* deps.privacy.loadChannel(channelId);
-
-    if (channel === null) {
-      return yield* ResourceNotFoundError.make({ message: `channel not found: ${channelId}` });
-    }
-
-    if (channel.orgId !== principal.orgId) {
-      return yield* PermissionDeniedError.make({ message: "channel not in principal org" });
-    }
-
-    yield* deps.privacy.assertStreamReadable(principal, channelId, "channel");
-
-    if (channel.visibility === "private" && validatedVis === "public") {
-      return yield* ValidationFailedError.make({
-        message: "cannot create a public thread inside a private channel",
-      });
-    }
-
-    yield* validateThreadParent(deps, principal, channelId, parentMessageId);
-
-    const canCreate = yield* deps.grants.hasGrant({
-      principal,
-      capability: "thread:create",
-      resourceType: "channel",
-      resourceId: channelId,
-    });
-
-    if (!canCreate) {
-      return yield* PermissionDeniedError.make({
-        message: "missing thread:create",
-        capability: "thread:create",
-        resourceType: "channel",
-        resourceId: channelId,
-      });
-    }
-
     const threadId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
-    const events = yield* deps.db.tx((tx) =>
+    const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
+        const channel = yield* deps.privacy.assertStreamReadable(
+          principal,
+          channelId,
+          "channel",
+          tx,
+        );
+
+        if (channel.visibility === "private" && validatedVis === "public") {
+          return yield* ValidationFailedError.make({
+            message: "cannot create a public thread inside a private channel",
+          });
+        }
+
+        yield* validateThreadParent(tx, principal, channelId, parentMessageId);
+
         const consume = yield* deps.grants.consumeGrantInTx(tx, {
           principal,
           capability: "thread:create",

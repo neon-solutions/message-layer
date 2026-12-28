@@ -172,15 +172,16 @@ export const updateCursorOp = (deps: MessageDeps) =>
       return yield* ValidationFailedError.make({ message: "lastAckSeq must be >= 0" });
     }
 
-    const streamType = yield* deps.privacy.inferStreamType(streamId);
-
-    yield* deps.privacy.assertStreamReadable(principal, streamId, streamType);
-
     const cursorId = yield* deps.clockId.nextId;
-    const now = yield* deps.clockId.nowIso;
 
-    const event = yield* deps.db.tx((tx) =>
+    const event = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
+        const now = yield* deps.clockId.nowIso;
+
+        const streamType = yield* deps.privacy.inferStreamType(streamId, tx);
+
+        yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+
         yield* tx.query(
           `INSERT INTO cursors(id,org_id,actor_id,stream_id,last_seen_seq,last_ack_seq,updated_at)
            VALUES (?,?,?,?,?,?,?)

@@ -1,7 +1,7 @@
 import { Context, Effect, Layer } from "effect";
 import { RuntimeClockId } from "./clock-id.js";
 import { DatabaseService } from "./db.js";
-import type { SqlTransaction } from "./db.js";
+import type { SqlReader, SqlTransaction } from "./db.js";
 import type {
   DatabaseError,
   PermissionDeniedError,
@@ -37,9 +37,13 @@ export type {
 } from "./grants-ops.js";
 
 export type GrantApi = {
-  readonly hasGrant: (input: GrantLookupInput) => Effect.Effect<boolean, DatabaseError>;
+  readonly hasGrant: (
+    input: GrantLookupInput,
+    reader?: SqlReader,
+  ) => Effect.Effect<boolean, DatabaseError>;
   readonly requireGrantCreate: (
     principal: Principal,
+    reader?: SqlReader,
   ) => Effect.Effect<void, PermissionDeniedError | DatabaseError>;
   readonly insertGrantInTx: (
     tx: SqlTransaction,

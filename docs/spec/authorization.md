@@ -36,11 +36,12 @@ resource type in general).
 Every capability-backed mutation (append a message, create a channel, upload
 an artifact, redact someone else's message) consumes **exactly one use** of
 a matching grant inside the same SQL transaction as the action's own write.
-The consume is an atomic
-`UPDATE grants SET uses_count = uses_count + 1 WHERE … RETURNING id`, so
-two concurrent consumers of a `maxUses: 1` grant can never both succeed —
-the second sees a filtered-out row and the action rolls back with
-`PERMISSION_DENIED`.
+Writes to one org commit one at a time, so two concurrent consumers of a
+`maxUses: 1` grant can never both succeed: the second sees a spent grant and
+the action rolls back with `PERMISSION_DENIED`, or opens a permission request
+when it is an append with `autoRequestOnDeny`. Every write checks what it
+relies on (grants, membership, the stream itself) in that same transaction, so
+a revocation that commits first always applies.
 
 Scopes (principal-carried capabilities) bypass the counter entirely. They
 model admin sessions and service accounts, which aren't rate-limited.

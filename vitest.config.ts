@@ -28,7 +28,7 @@ export default defineConfig({
   },
   test: {
     include: ["tests/**/*.test.ts"],
-    exclude: ["tests/live/**"],
+    exclude: ["tests/live/**", "tests/postgres/**"],
     testTimeout: 30_000,
     coverage: {
       provider: "v8",
