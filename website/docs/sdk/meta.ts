@@ -7,6 +7,7 @@ export default defineMeta({
     "orgs-and-streams",
     "permissions-and-governance",
     "realtime-and-plugins",
+    "effect",
     "embedding-core",
   ],
 });

@@ -1,6 +1,6 @@
 {
   "name": "message-layer",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "license": "MIT",
   "type": "module",
   "description": "Headless messaging and coordination layer for humans, agents, and apps",
@@ -26,6 +26,10 @@
     "./sdk": {
       "import": "./dist/sdk/index.js",
       "types": "./dist/sdk/index.d.ts"
+    },
+    "./sdk/effect": {
+      "import": "./dist/sdk/effect.js",
+      "types": "./dist/sdk/effect.d.ts"
     },
     "./mcp": {
       "import": "./dist/mcp/index.js",
@@ -124,6 +128,8 @@
     "test:coverage": "vitest run --coverage",
     "test:live:neon": "vitest run --config vitest.live.config.ts",
     "test:postgres": "vitest run --config vitest.postgres.config.ts",
+    "bench:messaging": "tsx bench/messaging.ts",
+    "bench:fanout": "tsx bench/fanout.ts",
     "bench:memory": "tsx bench/memory.ts",
     "bench:search": "tsx bench/search.ts",
     "test:oracles": "vitest run tests/oracles",
@@ -149,10 +155,10 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1030.0",
-    "@effect/platform-node": "4.2.0",
+    "@effect/platform-node": "4.2.2",
     "@electric-sql/pglite": "0.3.11",
     "@neon/durable-streams": "0.0.2",
-    "effect": "4.2.0",
+    "effect": "^4.2.2",
     "pg": "^8.20.0",
     "ws": "8.18.3"
   },

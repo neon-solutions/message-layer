@@ -1,204 +1,124 @@
-import { Result, Schema } from "effect";
+import { Effect, Redacted, Schema } from "effect";
 import { formatSchemaError } from "../core/schemas.js";
 import type { Principal } from "../types.js";
-import { WebSocketFrameSchema } from "./schemas.js";
-import type { MessageLayerClientOptions, WebSocketEvent, WebSocketHandle } from "./types.js";
 
-export class MessageLayerHttpError extends Error {
-  readonly status: number;
-  readonly body: string;
-
-  constructor(status: number, bodyText: string) {
-    super(`message-layer ${status}: ${bodyText}`);
-    this.name = "MessageLayerHttpError";
-    this.status = status;
-    this.body = bodyText;
-  }
-}
+export type SdkConnection = {
+  readonly baseUrl: string;
+  readonly principal: Principal | undefined;
+  readonly apiKey: Redacted.Redacted | undefined;
+  readonly apiKeyHeader: string;
+};
 
 export type RequestOptions = {
-  readonly method?: string;
+  readonly method?: "GET" | "POST" | "PATCH" | "DELETE";
   readonly body?: object;
   readonly noAuth?: boolean;
 };
 
-export type SubscribeOptions = {
-  readonly streamType?: "channel" | "thread";
-  readonly fromSeq?: number;
-  readonly onEvent: (event: WebSocketEvent) => void;
-  readonly onError?: (error: Error) => void;
-  readonly onClose?: () => void;
-  readonly WebSocket?: typeof globalThis.WebSocket;
-};
+export type Reply<R> = { readonly response: R; readonly text: string };
 
-const toWebSocketBaseUrl = (baseUrl: string): string => {
-  if (baseUrl.startsWith("https://")) {
-    return `wss://${baseUrl.slice("https://".length)}`;
-  }
-
-  if (baseUrl.startsWith("http://")) {
-    return `ws://${baseUrl.slice("http://".length)}`;
-  }
-
-  return baseUrl;
-};
-
-const parseRawResponse = (
-  text: string,
-): { readonly ok: true; readonly value: unknown } | { readonly ok: false } => {
-  if (text.length === 0) {
-    return { ok: true, value: {} };
-  }
-
-  try {
-    return { ok: true, value: JSON.parse(text) };
-  } catch {
-    return { ok: false };
-  }
-};
-
-export class SdkTransport {
-  readonly baseUrl: string;
-  readonly principal: Principal | undefined;
-  readonly apiKey: string | undefined;
-  readonly apiKeyHeader: string;
-  private readonly fetchImpl: typeof globalThis.fetch;
-
-  constructor(options: MessageLayerClientOptions) {
-    this.baseUrl = options.baseUrl.replace(/\/$/u, "");
-    this.principal = options.principal;
-    this.apiKey = options.apiKey;
-    this.apiKeyHeader = options.apiKeyHeader ?? "x-api-key";
-    this.fetchImpl = options.fetch ?? globalThis.fetch;
-  }
-
-  private buildHeaders(noAuth: boolean): Headers {
-    const headers = new Headers({ "content-type": "application/json" });
-
-    if (!noAuth && this.principal !== undefined) {
-      headers.set("x-principal", JSON.stringify(this.principal));
-    }
-
-    if (this.apiKey !== undefined && this.apiKey.length > 0) {
-      headers.set(this.apiKeyHeader, this.apiKey);
-    }
-
-    return headers;
-  }
-
-  async requestRaw(path: string, options: RequestOptions = {}): Promise<string> {
-    const response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method: options.method ?? "GET",
-      headers: this.buildHeaders(options.noAuth === true),
-      body: options.body === undefined ? undefined : JSON.stringify(options.body),
-    });
-
-    const text = await response.text();
-
-    if (response.ok) {
-      return text;
-    }
-
-    const parsed = parseRawResponse(text);
-    const formatted = parsed.ok ? JSON.stringify(parsed.value) : JSON.stringify({ raw: text });
-
-    throw new MessageLayerHttpError(response.status, formatted);
-  }
-
-  async requestJson<A, I>(
+export type SdkTransport<E> = {
+  readonly requestJson: <A, I>(
     path: string,
     schema: Schema.Codec<A, I>,
-    options: RequestOptions = {},
-  ): Promise<A> {
-    const text = await this.requestRaw(path, options);
-    const parsed = parseRawResponse(text);
+    options?: RequestOptions,
+  ) => Effect.Effect<A, E>;
+  /** A `GET` that answers null for a 404. */
+  readonly findJson: <A, I>(
+    path: string,
+    schema: Schema.Codec<A, I>,
+  ) => Effect.Effect<A | null, E>;
+  readonly requestVoid: (path: string, options?: RequestOptions) => Effect.Effect<void, E>;
+};
 
-    if (!parsed.ok) {
-      throw new Error(`message-layer invalid JSON response from ${path}`);
-    }
+const JsonTextSchema = Schema.fromJsonString(Schema.Unknown);
 
-    const decoded = Schema.decodeUnknownResult(schema)(parsed.value);
+export const buildConnection = (options: {
+  readonly baseUrl: string;
+  readonly principal?: Principal | undefined;
+  readonly apiKey?: Redacted.Redacted | undefined;
+  readonly apiKeyHeader?: string | undefined;
+}): SdkConnection => ({
+  baseUrl: options.baseUrl.replace(/\/$/u, ""),
+  principal: options.principal,
+  // An environment variable that is set to nothing is no key.
+  apiKey:
+    options.apiKey === undefined || Redacted.value(options.apiKey).length === 0
+      ? undefined
+      : options.apiKey,
+  apiKeyHeader: options.apiKeyHeader ?? "x-api-key",
+});
 
-    if (Result.isFailure(decoded)) {
-      throw new Error(
-        `message-layer unexpected response shape from ${path}: ${formatSchemaError(decoded.failure)}`,
-      );
-    }
+export const requestHeaders = (
+  { apiKey, apiKeyHeader, principal }: SdkConnection,
+  options: RequestOptions,
+): Headers => {
+  const headers = new Headers({ "content-type": "application/json" });
 
-    return decoded.success;
+  if (options.noAuth !== true && principal !== undefined) {
+    headers.set("x-principal", JSON.stringify(principal));
   }
 
-  async requestVoid(path: string, options: RequestOptions = {}): Promise<void> {
-    await this.requestRaw(path, options);
+  if (apiKey !== undefined) {
+    headers.set(apiKeyHeader, Redacted.value(apiKey));
   }
 
-  subscribe(streamId: string, options: SubscribeOptions): WebSocketHandle {
-    const wsBase = toWebSocketBaseUrl(this.baseUrl);
-    const params = new URLSearchParams();
+  return headers;
+};
 
-    if (this.principal !== undefined) {
-      params.set("principal", JSON.stringify(this.principal));
-    }
+/** Both clients read answers in the same way. They differ in how they send, and in their errors. */
+export const buildTransport = <R extends { readonly status: number }, E>(client: {
+  readonly send: (path: string, options: RequestOptions) => Effect.Effect<Reply<R>, E>;
+  /** The error for a response that is not 2xx. */
+  readonly refused: (reply: Reply<R>) => E;
+  readonly unreadable: (reply: Reply<R>, description: string, cause: Schema.SchemaError) => E;
+}): SdkTransport<E> => {
+  const accept = (reply: Reply<R>): Effect.Effect<Reply<R>, E> =>
+    reply.response.status >= 200 && reply.response.status < 300
+      ? Effect.succeed(reply)
+      : Effect.fail(client.refused(reply));
 
-    if (this.apiKey !== undefined && this.apiKey.length > 0) {
-      params.set(this.apiKeyHeader, this.apiKey);
-    }
+  const decode = <A, I>(
+    path: string,
+    schema: Schema.Codec<A, I>,
+    reply: Reply<R>,
+  ): Effect.Effect<A, E> => {
+    // The query can contain what somebody searches for.
+    const address = path.replace(/\?.*$/su, "");
 
-    const qs = params.toString();
-    const WsCtor = options.WebSocket ?? globalThis.WebSocket;
-    const ws = new WsCtor(`${wsBase}/v1/ws${qs.length > 0 ? `?${qs}` : ""}`);
+    return Schema.decodeEffect(JsonTextSchema)(reply.text.length === 0 ? "{}" : reply.text).pipe(
+      Effect.mapError((cause) =>
+        client.unreadable(reply, `message-layer invalid JSON response from ${address}`, cause),
+      ),
+      Effect.flatMap((json) =>
+        Schema.decodeUnknownEffect(schema)(json).pipe(
+          Effect.mapError((cause) =>
+            client.unreadable(
+              reply,
+              `message-layer unexpected response shape from ${address}: ${formatSchemaError(cause)}`,
+              cause,
+            ),
+          ),
+        ),
+      ),
+    );
+  };
 
-    ws.addEventListener("open", () => {
-      ws.send(
-        JSON.stringify({
-          type: "subscribe",
-          streamId,
-          streamType: options.streamType ?? "channel",
-          fromSeq: options.fromSeq ?? 0,
-        }),
-      );
-    });
-
-    ws.addEventListener("message", (msg: MessageEvent) => {
-      const parsed = parseRawResponse(String(msg.data));
-
-      if (!parsed.ok) {
-        options.onError?.(new Error("WebSocket received invalid JSON frame"));
-
-        return;
-      }
-
-      const decoded = Schema.decodeUnknownResult(WebSocketFrameSchema)(parsed.value);
-
-      if (Result.isFailure(decoded)) {
-        options.onError?.(
-          new Error(`WebSocket received unexpected frame: ${formatSchemaError(decoded.failure)}`),
-        );
-
-        return;
-      }
-
-      const frame = decoded.success;
-
-      if (frame.type === "event" && frame.event !== undefined) {
-        options.onEvent(frame.event);
-      } else if (frame.type === "error" && options.onError !== undefined) {
-        options.onError(new Error(frame.error ?? "WebSocket error"));
-      }
-    });
-
-    ws.addEventListener("error", () => {
-      options.onError?.(new Error("WebSocket connection error"));
-    });
-
-    ws.addEventListener("close", () => {
-      options.onClose?.();
-    });
-
-    return {
-      close: () => {
-        ws.close();
-      },
-    };
-  }
-}
+  return {
+    requestJson: (path, schema, options = {}) =>
+      client.send(path, options).pipe(
+        Effect.flatMap(accept),
+        Effect.flatMap((reply) => decode(path, schema, reply)),
+      ),
+    findJson: (path, schema) =>
+      client.send(path, {}).pipe(
+        Effect.flatMap((reply) =>
+          reply.response.status === 404
+            ? Effect.succeed(null)
+            : Effect.flatMap(accept(reply), (accepted) => decode(path, schema, accepted)),
+        ),
+      ),
+    requestVoid: (path, options = {}) =>
+      client.send(path, options).pipe(Effect.flatMap(accept), Effect.asVoid),
+  };
+};

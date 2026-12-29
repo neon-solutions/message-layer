@@ -26,7 +26,7 @@ type AppendAuditInput = {
   readonly tx: SqlTransaction;
   readonly orgId: string;
   readonly eventType: EventType;
-  readonly payload: JsonObject;
+  readonly payloadJson: string;
   readonly createdAt: string;
   readonly auditId: string;
 };
@@ -51,7 +51,7 @@ const appendAuditRow = Effect.fn("audit.append")(function* (input: AppendAuditIn
   );
 
   const prevHash = prev?.event_hash ?? "";
-  const payloadJson = stableJson(input.payload);
+  const { payloadJson } = input;
 
   const eventHash = computeAuditEventHash({
     prevHash,
@@ -129,16 +129,18 @@ export class EventEmitterService extends Context.Service<EventEmitterService, Ev
       const streamId = input.streamId ?? null;
       const streamSeq = input.streamSeq ?? null;
 
+      const payloadJson = stableJson(input.payload);
+
       yield* tx.query(
         "INSERT INTO events(id,org_id,stream_id,event_type,payload_json,stream_seq,created_at) VALUES (?,?,?,?,?,?,?)",
-        [eventId, input.orgId, streamId, eventType, stableJson(input.payload), streamSeq, createdAt],
+        [eventId, input.orgId, streamId, eventType, payloadJson, streamSeq, createdAt],
       );
 
       yield* appendAuditRow({
         tx,
         orgId: input.orgId,
         eventType,
-        payload: input.payload,
+        payloadJson,
         createdAt,
         auditId,
       });

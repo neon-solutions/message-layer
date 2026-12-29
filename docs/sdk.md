@@ -12,6 +12,9 @@ npm install message-layer
 import { MessageLayerClient } from "message-layer/sdk";
 ```
 
+`message-layer/sdk/effect` has the same methods as Effects, see
+[the Effect client](../website/docs/sdk/effect.mdx).
+
 ---
 
 ## `MessageLayerClient`

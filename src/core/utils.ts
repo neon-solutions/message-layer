@@ -31,13 +31,15 @@ export const stableJson = (input: SerializableValue): string => {
   return `{${sorted.map(([k, v]) => `${JSON.stringify(k)}:${stableJson(v)}`).join(",")}}`;
 };
 
+const decodeJsonRecord = Schema.decodeResult(Schema.fromJsonString(JsonRecordSchema));
+
 export const parseJsonRecord = (value: string | JsonObject | null | undefined): JsonObject => {
   if (Predicate.isString(value)) {
     if (value.length === 0) {
       return {};
     }
 
-    const decoded = Schema.decodeResult(Schema.fromJsonString(JsonRecordSchema))(value);
+    const decoded = decodeJsonRecord(value);
 
     return Result.isSuccess(decoded) ? decoded.success : {};
   }
