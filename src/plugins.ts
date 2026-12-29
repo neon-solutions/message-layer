@@ -1,5 +1,5 @@
 import type { Server as HttpServer } from "node:http";
-import { Predicate, Result, Schema } from "effect";
+import { Effect, Exit, Predicate, Result, Schema } from "effect";
 import type { ServerConfig } from "./config.js";
 import { formatSchemaError, NonNegativeIntSchema, PositiveIntSchema } from "./core/schemas.js";
 import type { JsonObject } from "./core/schemas.js";
@@ -319,37 +319,44 @@ export const applyPluginsToApp = async (
     },
   };
 
-  const unsubs = plugins.flatMap((plugin) => {
-    if (plugin.onEvent === undefined) {
-      return [];
-    }
+  const cleanup: Effect.Effect<void>[] = [];
 
-    const handler = plugin.onEvent.bind(plugin);
+  const dispose = Effect.forEach(cleanup, Effect.exit, { concurrency: 1 }).pipe(
+    Effect.flatMap(Exit.asVoidAll),
+  );
 
-    return [
-      ctx.bus.subscribe(async (event) => {
+  const subscribe = (plugin: ServerPlugin) => {
+    if (plugin.onEvent !== undefined) {
+      const handler = plugin.onEvent.bind(plugin);
+
+      const unsubscribe = ctx.bus.subscribe(async (event) => {
         await handler(event, runtimeCtx);
-      }),
-    ];
-  });
+      });
 
-  await runSequentially(plugins, async (plugin) => {
-    await plugin.setup?.(runtimeCtx);
-  });
+      cleanup.push(Effect.sync(unsubscribe));
+    }
+  };
 
-  await runSequentially(plugins, async (plugin) => {
-    await plugin.registerRoutes?.(runtimeCtx);
-  });
-
-  return async () => {
-    for (const unsub of unsubs) {
-      unsub();
+  const setup = Effect.promise(async () => {
+    for (const plugin of plugins) {
+      subscribe(plugin);
     }
 
     await runSequentially(plugins, async (plugin) => {
-      await plugin.dispose?.();
+      cleanup.push(Effect.promise(async () => plugin.dispose?.()));
+      await plugin.setup?.(runtimeCtx);
     });
-  };
+
+    await runSequentially(plugins, async (plugin) => {
+      await plugin.registerRoutes?.(runtimeCtx);
+    });
+  });
+
+  const release = await ctx.service.runtime.runPromise(
+    setup.pipe(Effect.onError(() => dispose), Effect.andThen(Effect.cached(dispose))),
+  );
+
+  return async () => ctx.service.runtime.runPromise(release);
 };
 
 export const notifyPluginsServerBound = async (

@@ -79,7 +79,13 @@ const start = async (
     void writes.enqueue(async () => changed(memoryIds));
   };
 
-  const worker = createMemoryWorker({ db, engine, logger, onStored: tellChanged });
+  const worker = createMemoryWorker({
+    db,
+    runtime: ctx.service.runtime,
+    engine,
+    logger,
+    onStored: tellChanged,
+  });
 
   const forgot = async (streamId: string, forgotten: Forgotten): Promise<void> => {
     await deleted(forgotten.deleted);

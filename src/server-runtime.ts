@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 import type { Server as HttpServer, RequestListener } from "node:http";
 import { NodeHttpServer } from "@effect/platform-node";
 import { Effect, Exit, Predicate, Schema, Scope } from "effect";
+import { runPromise } from "effect/Effect";
 import { loadServerConfig } from "./config.js";
 import type { ServerConfig } from "./config.js";
 import { connect } from "./db.js";
@@ -9,6 +10,7 @@ import type { SqlDatabase } from "./db.js";
 import { InProcessEventBus } from "./event-bus.js";
 import type { EventBus } from "./event-bus.js";
 import { createApp, registerNodeRequestAbortSignal, toEffectWebHandler } from "./http.js";
+import type { MessageLayerHttpApp } from "./http.js";
 import {
   applyPluginSchemas,
   applyPluginsToApp,
@@ -258,27 +260,25 @@ export const resolveBoundPort = (httpServer: HttpServer, fallbackPort: number): 
     : fallbackPort;
 };
 
-export const createServerMainProgram = (options?: StartServerOptions) =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const server = yield* Effect.acquireRelease(
-        Effect.promise(async () => startServer(options)),
-        (running) => Effect.promise(async () => running.close()),
-      );
+const bindServer = Effect.fn("server.listen")(function* (app: MessageLayerHttpApp, port: number) {
+  const scope = yield* Effect.scope;
+  const handlerScope = yield* Scope.fork(scope);
 
-      const wsEnabled = server.config.plugins.some((plugin) =>
-        Predicate.isString(plugin) ? plugin === "websocket" : plugin.name === "websocket",
-      );
+  const nodeHandler = yield* NodeHttpServer.makeHandler(toEffectWebHandler(app), {
+    scope: handlerScope,
+  });
 
-      yield* Effect.logInfo(
-        `message-layer listening on ${server.address} adapter=${server.config.storage.adapter} ws=${wsEnabled ? "on" : "off"}`,
-      );
+  const httpServer = createHttpServer(nodeHandler);
 
-      return yield* Effect.never;
-    }),
+  yield* Effect.acquireRelease(
+    Effect.promise(async () => listenServer(httpServer, port)),
+    () => Effect.promise(async () => closeServer(httpServer)),
   );
 
-export const startServer = async (options: StartServerOptions = {}): Promise<RunningServer> => {
+  return httpServer;
+});
+
+const acquireServer = Effect.fn("server.start")(function* (options: StartServerOptions = {}) {
   const env = options.env ?? process.env;
   const config = resolveConfig(options, env);
   const plugins = resolvePlugins(config.plugins);
@@ -289,41 +289,54 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
       console.log(msg);
     });
 
-  // Before the database, which a start that fails on its options would leave open.
-  const storage = options.storage ?? (await resolveStorageAdapter(config.artifacts));
-  const db = options.db ?? (await connect(config.storage.path, config.storage.adapter));
+  const storage =
+    options.storage ?? (yield* Effect.promise(async () => resolveStorageAdapter(config.artifacts)));
+
+  const db =
+    options.db ??
+    (yield* Effect.acquireRelease(
+      Effect.promise(async () => connect(config.storage.path, config.storage.adapter)),
+      (owned) => Effect.promise(async () => owned.close?.()),
+    ));
 
   const bus = new InProcessEventBus((m) => {
     logger(`[event-bus] ${m}`);
   });
 
-  const service = new MessageLayer(db, {
-    bus,
-    storage,
-    maxArtifactBytes: config.artifacts.maxBytes,
-  });
-
-  const app = createApp(service);
-
-  await applyPluginSchemas(db, plugins, logger);
-
-  const disposePlugins = await applyPluginsToApp(
-    { app, db, service, bus, logger, env, config },
-    plugins,
+  const service = yield* Effect.acquireRelease(
+    Effect.sync(
+      () => new MessageLayer(db, { bus, storage, maxArtifactBytes: config.artifacts.maxBytes }),
+    ),
+    (layer) => layer.runtime.disposeEffect,
   );
 
-  const serverScope = Scope.makeUnsafe();
-
-  const nodeHandler = await service.runtime.runPromise(
-    NodeHttpServer.makeHandler(toEffectWebHandler(app), { scope: serverScope }),
+  const app = yield* Effect.acquireRelease(
+    Effect.sync(() => createApp(service)),
+    (application) => Effect.promise(async () => application.dispose()),
   );
 
-  const httpServer = createHttpServer(nodeHandler);
+  yield* Effect.promise(async () => applyPluginSchemas(db, plugins, logger));
+
+  // WebSocket plugins must release upgraded connections before HTTP shutdown can finish.
+  const scope = yield* Effect.scope;
+  const transport = yield* Scope.fork(scope);
+
+  const disposePlugins = yield* Effect.acquireRelease(
+    Effect.promise(async () =>
+      applyPluginsToApp({ app, db, service, bus, logger, env, config }, plugins),
+    ),
+    (dispose) => Effect.promise(dispose),
+  );
 
   const port = options.port ?? config.port;
+  const context = yield* service.runtime.contextEffect;
 
-  await listenServer(httpServer, port);
-  await notifyPluginsServerBound(plugins, httpServer);
+  const httpServer = yield* bindServer(app, port).pipe(
+    Effect.provide(context),
+    Scope.provide(transport),
+  );
+
+  yield* Effect.promise(async () => notifyPluginsServerBound(plugins, httpServer));
   attachUnclaimedUpgradeFallback(httpServer);
 
   const resolvedPort = resolveBoundPort(httpServer, port);
@@ -337,16 +350,49 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
     address: `http://127.0.0.1:${resolvedPort}`,
     httpServer,
     disposePlugins,
-    close: async () => {
-      await disposePlugins();
-      await closeServer(httpServer);
-      await service.runtime.runPromise(Scope.close(serverScope, Exit.void));
-      await app.dispose();
-      await service.dispose();
+  };
+});
 
-      if (options.db === undefined) {
-        await db.close?.();
+export const createServerMainProgram = (options?: StartServerOptions) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const server = yield* Effect.uninterruptible(acquireServer(options));
+
+      const wsEnabled = server.config.plugins.some((plugin) =>
+        Predicate.isString(plugin) ? plugin === "websocket" : plugin.name === "websocket",
+      );
+
+      yield* Effect.logInfo(
+        `message-layer listening on ${server.address} adapter=${server.config.storage.adapter} ws=${wsEnabled ? "on" : "off"}`,
+      );
+
+      return yield* Effect.never;
+    }),
+  );
+
+export const startServer = async (options?: StartServerOptions): Promise<RunningServer> => {
+  const scope = Scope.makeUnsafe();
+
+  const server = await runPromise(
+    acquireServer(options).pipe(
+      Scope.provide(scope),
+      Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+    ),
+  );
+
+  let closing: Promise<void> | undefined = undefined;
+
+  return {
+    ...server,
+    close: async () => {
+      if (closing !== undefined) {
+        await closing;
+
+        return closeServer(server.httpServer);
       }
+
+      closing = runPromise(Scope.close(scope, Exit.void));
+      await closing;
     },
   };
 };

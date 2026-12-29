@@ -9,9 +9,6 @@
     "once": "tsx --env-file-if-exists=.env src/weather.ts --once",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
-    "zod": "3.25.76"
-  },
   "devDependencies": {
     "@types/node": "22.16.5",
     "tsx": "4.20.3",
