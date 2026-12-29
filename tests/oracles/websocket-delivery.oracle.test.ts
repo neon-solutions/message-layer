@@ -812,6 +812,12 @@ const constructed = [
       history(append, holdAnswer, subscribe, { op: "unsubscribe" }, release, append),
   },
   {
+    name: "access is lost after an unsubscribe that waits for the replay",
+    enters: ["unsubscribe during a replay"],
+    build: (): History =>
+      history(holdAnswer, subscribe, { op: "unsubscribe" }, { op: "lose access" }, release),
+  },
+  {
     name: "an unsubscribe while an event waits for its check",
     enters: ["unsubscribe while an event waits"],
     build: (): History =>
