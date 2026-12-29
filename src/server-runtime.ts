@@ -46,8 +46,25 @@ const CONFIG_KEYS = {
   plugins: true,
 } satisfies Record<keyof ServerConfig, true>;
 
+const STORAGE_KEYS = { adapter: true, path: true } satisfies Record<
+  keyof ServerConfig["storage"],
+  true
+>;
+
+const ARTIFACT_KEYS = {
+  kind: true,
+  basePath: true,
+  s3Options: true,
+  maxBytes: true,
+} satisfies Record<keyof StorageConfig, true>;
+
 const optionKeys = Object.keys(OPTION_KEYS);
-const configKeys = Object.keys(CONFIG_KEYS);
+
+const PLUGINS_HINT =
+  '"plugins" belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } }).';
+
+const unknownKeys = (value: object | undefined, known: readonly string[]): string[] =>
+  Object.keys(value ?? {}).filter((key) => !known.includes(key));
 
 const unknownOptionsError = (keys: readonly string[], hint: string): Error =>
   new Error(
@@ -57,26 +74,33 @@ const unknownOptionsError = (keys: readonly string[], hint: string): Error =>
 // TypeScript catches these, and JavaScript callers would get a server without the plugins that they
 // passed, auth included.
 const rejectUnknownOptions = (options: StartServerOptions): void => {
-  const unknown = Object.keys(options).filter((key) => !optionKeys.includes(key));
+  const unknown = unknownKeys(options, optionKeys);
 
   if (unknown.length > 0) {
-    throw unknownOptionsError(
-      unknown,
-      unknown.includes("plugins")
-        ? "It belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } })"
-        : `It takes ${optionKeys.join(", ")}.`,
-    );
+    const hint = unknown.includes("plugins") ? `${PLUGINS_HINT} ` : "";
+
+    throw unknownOptionsError(unknown, `${hint}It takes ${optionKeys.join(", ")}.`);
   }
 
-  const unknownInConfig = Object.keys(options.config ?? {}).filter(
-    (key) => !configKeys.includes(key),
-  );
+  const parts = [
+    { path: "config", value: options.config, known: Object.keys(CONFIG_KEYS) },
+    { path: "config.storage", value: options.config?.storage, known: Object.keys(STORAGE_KEYS) },
+    {
+      path: "config.artifacts",
+      value: options.config?.artifacts,
+      known: Object.keys(ARTIFACT_KEYS),
+    },
+  ];
 
-  if (unknownInConfig.length > 0) {
-    throw unknownOptionsError(
-      unknownInConfig.map((key) => `config.${key}`),
-      `config takes ${configKeys.join(", ")}.`,
-    );
+  for (const { path, value, known } of parts) {
+    const unknownInPart = unknownKeys(value, known);
+
+    if (unknownInPart.length > 0) {
+      throw unknownOptionsError(
+        unknownInPart.map((key) => `${path}.${key}`),
+        `${path} takes ${known.join(", ")}.`,
+      );
+    }
   }
 };
 
@@ -116,7 +140,9 @@ const S3OptionsSchema = Schema.Struct({
 const resolveStorageAdapter = async (config: StorageConfig): Promise<StorageAdapter> => {
   if (config.kind === "s3") {
     const { S3StorageAdapter } = await import("./storage/s3.js");
-    const s3Opts = await Schema.decodeUnknownPromise(S3OptionsSchema)(config.s3Options);
+    const s3Opts = await Schema.decodeUnknownPromise(S3OptionsSchema, {
+      onExcessProperty: "error",
+    })(config.s3Options);
 
     return new S3StorageAdapter(s3Opts);
   }
@@ -243,6 +269,7 @@ export const createServerMainProgram = (options?: StartServerOptions) =>
 export const startServer = async (options: StartServerOptions = {}): Promise<RunningServer> => {
   const env = options.env ?? process.env;
   const config = resolveConfig(options, env);
+  const plugins = resolvePlugins(config.plugins);
 
   const logger: PluginLogger =
     options.logger ??
@@ -265,7 +292,6 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
   });
 
   const app = createApp(service);
-  const plugins = resolvePlugins(config.plugins);
 
   await applyPluginSchemas(db, plugins, logger);
 

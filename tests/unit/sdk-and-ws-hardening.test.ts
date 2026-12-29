@@ -175,6 +175,28 @@ describe("SDK decomposition, plugin validation, and WebSocket hardening", () => 
       instantiatePlugins([{ name: "api-key-header-auth", options: { stict: true } }]),
     ).toThrow(/invalid options for plugin "api-key-header-auth": .*stict/u);
 
+    for (const name of [
+      "webhooks",
+      "durable-streams",
+      "durable-streams-storage",
+      "telegram-bridge",
+    ]) {
+      expect(() => instantiatePlugins([{ name, options: { mountPaht: "/x" } }])).toThrow(
+        new RegExp(`invalid options for plugin "${name}": .*mountPaht`, "u"),
+      );
+      expect(instantiatePlugins([{ name, options: { mountPath: "/x" } }])[0]?.name).toBe(name);
+    }
+
+    expect(() => instantiatePlugins([{ name: "memory", options: { engine: "mastra" } }])).toThrow(
+      'plugin "memory" takes no options by name, and got "engine". Pass memoryPlugin({ ... }) in config.plugins instead',
+    );
+    expect(() =>
+      instantiatePlugins([{ name: "search", options: { index: "lakebase", limit: 5 } }]),
+    ).toThrow('plugin "search" takes no options by name, and got "index", "limit".');
+    expect(
+      instantiatePlugins(["memory", { name: "search", options: {} }]).map((plugin) => plugin.name),
+    ).toEqual(["memory", "search"]);
+
     expect(() =>
       parseServerConfig({
         MESSAGE_LAYER_CONFIG: JSON.stringify({ port: "not-a-number" }),
