@@ -9,6 +9,7 @@ import {
   driveSerialWrites,
   historyArb,
   initialState,
+  writePairs,
 } from "../oracles/serial-writes.js";
 import type { WriteHistory } from "../oracles/serial-writes.js";
 
@@ -45,6 +46,8 @@ const expectSerial = async (history: WriteHistory): Promise<void> => {
 };
 
 describe("concurrent writes on Postgres match some one-at-a-time order", () => {
+  test.each(writePairs)("$name", async ({ history }) => expectSerial(history));
+
   test.each(constructedHistories)("$name", async ({ build }) => {
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await expectSerial(build());

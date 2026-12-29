@@ -123,4 +123,4 @@ export const decodeStrictBase64 = (
 };
 
 export const sanitizeDispositionFilename = (name: string): string =>
-  Array.from(name, (ch) => (ch < " " || ch === "\u007F" || ch === '"' || ch === "\\" ? "_" : ch)).join("");
+  name.replaceAll(/[\p{Cc}"\\]/gu, "_");

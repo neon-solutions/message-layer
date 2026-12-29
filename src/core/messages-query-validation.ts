@@ -149,7 +149,7 @@ const validateOptionalNonEmptyString = (
 
 const validateOptionalIsoTimestamp = (
   value: string | undefined,
-  name: string,
+  name: "since" | "until",
 ): Effect.Effect<string | undefined, ValidationFailedError> => {
   if (value === undefined) {
     return Effect.undefined;
@@ -166,7 +166,11 @@ const validateOptionalIsoTimestamp = (
     );
   }
 
-  return Effect.succeed(new Date(parsed).toISOString());
+  // Date.parse truncates to milliseconds. Only the inclusive lower bound must
+  // advance when the supplied instant falls between two stored timestamps.
+  const roundUp = name === "since" && /\.\d{3}\d*[1-9]/u.test(trimmed);
+
+  return Effect.succeed(new Date(parsed + (roundUp ? 1 : 0)).toISOString());
 };
 
 const validateOptionalCommandName = (
@@ -325,7 +329,10 @@ export const validateMessageQueryFilter = (
     const since = yield* validateOptionalIsoTimestamp(filter.since, "since");
     const until = yield* validateOptionalIsoTimestamp(filter.until, "until");
 
+    // UTC conversion or rounding can cross into year +010000. Its leading
+    // plus sorts before every four-digit year in the stored timestamp text.
     const empty =
+      since?.startsWith("+") === true ||
       (streamIds !== undefined && streamIds.length === 0) ||
       (streamTypes !== undefined && streamTypes.length === 0) ||
       (partTypes !== undefined && partTypes.length === 0);
@@ -344,7 +351,7 @@ export const validateMessageQueryFilter = (
       commandName,
       targetActorId,
       since,
-      until,
+      until: until?.startsWith("+") === true ? undefined : until,
       includeRedacted: filter.includeRedacted === true,
       empty,
     };

@@ -1,7 +1,8 @@
+import type { Arbitrary } from "fast-check";
 import { array, constant, constantFrom, oneof, record, string } from "fast-check";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Observation } from "@tanstack/oracles";
-import { Cause, Effect, Exit } from "effect";
+import { Cause, Effect, Exit, Predicate } from "effect";
 import { Pool } from "pg";
 import { InProcessEventBus } from "../../src/event-bus.js";
 import { MessageLayer } from "../../src/service.js";
@@ -27,6 +28,8 @@ type StreamOp =
       readonly actor: "alice" | "bob" | "outsider";
       readonly channel: "pub" | "priv";
     }
+  | { readonly kind: "edit"; readonly channel: "pub" | "priv" }
+  | { readonly kind: "redact"; readonly channel: "pub" | "priv" }
   | { readonly kind: "addBobToPriv" }
   | { readonly kind: "removeBobFromPriv" }
   | { readonly kind: "deletePubChannel" };
@@ -37,7 +40,7 @@ type ReadStepOutcome = {
   readonly actor: "alice" | "bob" | "outsider";
   readonly channel: "pub" | "priv";
   readonly status: number;
-  readonly seqs: readonly number[];
+  readonly events: readonly string[];
 };
 
 type DeleteStepOutcome = {
@@ -49,7 +52,8 @@ type DeleteStepOutcome = {
 type StepOutcome = ReadStepOutcome | DeleteStepOutcome;
 
 const simulateModel = (ops: readonly StreamOp[]): readonly StepOutcome[] => {
-  const counts: Record<"pub" | "priv", number> = { pub: 0, priv: 0 };
+  const history: Record<"pub" | "priv", string[]> = { pub: [], priv: [] };
+  const visible: Record<"pub" | "priv", number[]> = { pub: [], priv: [] };
   const aliceReadUpTo: Record<"pub" | "priv", number> = { pub: 0, priv: 0 };
   let bobInPriv = false;
   let pubDeleted = false;
@@ -68,7 +72,23 @@ const simulateModel = (ops: readonly StreamOp[]): readonly StepOutcome[] => {
         continue;
       }
 
-      counts[op.channel] += op.texts.length;
+      const stream = history[op.channel];
+
+      for (const _text of op.texts) {
+        const seq = stream.length + 1;
+        visible[op.channel].push(seq);
+        stream.push(`${seq} message.appended ${op.channel}:${seq}`);
+      }
+    } else if (op.kind === "edit" || op.kind === "redact") {
+      const stream = history[op.channel];
+      const ids = visible[op.channel];
+      const target = op.kind === "edit" ? ids.at(-1) : ids.pop();
+
+      if (target !== undefined) {
+        const type = op.kind === "edit" ? "message.edited" : "message.redacted";
+
+        stream.push(`${stream.length + 1} ${type} ${op.channel}:${target}`);
+      }
     } else if (op.kind === "addBobToPriv") {
       bobInPriv = true;
     } else if (op.kind === "removeBobFromPriv") {
@@ -97,28 +117,22 @@ const simulateModel = (ops: readonly StreamOp[]): readonly StepOutcome[] => {
           actor: op.actor,
           channel: op.channel,
           status: 403,
-          seqs: [],
+          events: [],
         });
       } else if (op.actor === "alice") {
-        const start = aliceReadUpTo[op.channel] + 1;
-        const end = counts[op.channel];
-        const seqs: number[] = [];
+        const events = history[op.channel].slice(aliceReadUpTo[op.channel]);
 
-        for (let seq = start; seq <= end; seq += 1) {
-          seqs.push(seq);
-        }
-
-        aliceReadUpTo[op.channel] = end;
+        aliceReadUpTo[op.channel] = history[op.channel].length;
         outcomes.push({
           kind: "read",
           opIndex,
           actor: op.actor,
           channel: op.channel,
           status: 200,
-          seqs,
+          events,
         });
       } else {
-        const seqs = Array.from({ length: counts[op.channel] }, (_, idx) => idx + 1);
+        const events = [...history[op.channel]];
 
         outcomes.push({
           kind: "read",
@@ -126,7 +140,7 @@ const simulateModel = (ops: readonly StreamOp[]): readonly StepOutcome[] => {
           actor: op.actor,
           channel: op.channel,
           status: 200,
-          seqs,
+          events,
         });
       }
     }
@@ -154,7 +168,10 @@ const corruptPrivacyTrace = (observations: readonly Observation[]): readonly Obs
     ) {
       mutated = true;
 
-      return { ...obs, value: { ...obs.value, status: 200, seqs: [1] } };
+      return {
+        ...obs,
+        value: { ...obs.value, status: 200, events: [`1 message.appended ${obs.value.channel}:1`] },
+      };
     }
 
     return obs;
@@ -171,16 +188,16 @@ const corruptOrderTrace = (observations: readonly Observation[]): readonly Obser
       isStepOutcome(obs.value) &&
       obs.value.kind === "read" &&
       obs.value.status === 200 &&
-      obs.value.seqs.length > 0
+      obs.value.events.length > 0
     ) {
       mutated = true;
 
-      const mutatedSeqs =
-        obs.value.seqs.length > 1
-          ? [...obs.value.seqs].reverse()
-          : obs.value.seqs.slice(0, obs.value.seqs.length - 1);
+      const mutatedEvents =
+        obs.value.events.length > 1
+          ? [...obs.value.events.slice(1), ...obs.value.events.slice(0, 1)]
+          : obs.value.events.slice(0, -1);
 
-      return { ...obs, value: { ...obs.value, seqs: mutatedSeqs } };
+      return { ...obs, value: { ...obs.value, events: mutatedEvents } };
     }
 
     return obs;
@@ -206,7 +223,7 @@ const corruptDeleteTrace = (observations: readonly Observation[]): readonly Obse
   });
 };
 
-const opArb = oneof<StreamOp[]>(
+const opArb: Arbitrary<StreamOp> = oneof(
   record({
     kind: constant("appendBatch" as const),
     channel: constantFrom("pub" as const, "priv" as const),
@@ -215,6 +232,10 @@ const opArb = oneof<StreamOp[]>(
   record({
     kind: constant("read" as const),
     actor: constantFrom("alice" as const, "bob" as const, "outsider" as const),
+    channel: constantFrom("pub" as const, "priv" as const),
+  }),
+  record({
+    kind: constantFrom("edit" as const, "redact" as const),
     channel: constantFrom("pub" as const, "priv" as const),
   }),
   record({ kind: constant("addBobToPriv" as const) }),
@@ -226,7 +247,7 @@ oracleProperty({
   id: "ml-neon-durable-streams",
   law: {
     statement:
-      "Mirrored durable streams preserve strict per-stream FIFO event order across offset-resumed reads, " +
+      "Mirrored durable streams preserve per-stream FIFO order and message identity through edits, redactions and offset-resumed reads, " +
       "enforce dynamic private-channel membership and cross-org isolation with HTTP 403, and delete mirrored streams on channel deletion.",
     authority:
       "src/transports/neon-durable-streams/adapter.ts, src/transports/neon-durable-streams/mirror.ts, src/transports/neon-durable-streams/protocol.ts",
@@ -244,12 +265,31 @@ oracleProperty({
     fixedSeeds: [2026],
     states: [
       "resumed-offset-read",
+      "redaction-after-edit",
       "private-denied-403",
       "outsider-denied-403",
       "bob-granted-and-revoked",
       "deleted-channel-cleaned",
     ],
     constructed: [
+      {
+        name: "resume after edit, empty read, revoke, redact and restore access",
+        enters: ["redaction-after-edit", "resumed-offset-read", "bob-granted-and-revoked"],
+        build: (): StreamOp[] => [
+          { kind: "appendBatch", channel: "priv", texts: ["a", "b"] },
+          { kind: "addBobToPriv" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "edit", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "removeBobFromPriv" },
+          { kind: "redact", channel: "priv" },
+          { kind: "read", actor: "bob", channel: "priv" },
+          { kind: "addBobToPriv" },
+          { kind: "read", actor: "bob", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "priv" },
+        ],
+      },
       {
         name: "fifo append batch, offset resumption, dynamic private membership grant/revoke, and outsider 403",
         enters: [
@@ -276,8 +316,10 @@ oracleProperty({
         enters: ["deleted-channel-cleaned"],
         build: (): StreamOp[] => [
           { kind: "appendBatch", channel: "pub", texts: ["hello"] },
+          { kind: "appendBatch", channel: "priv", texts: ["secret"] },
           { kind: "read", actor: "alice", channel: "pub" },
           { kind: "deletePubChannel" },
+          { kind: "read", actor: "alice", channel: "priv" },
         ],
       },
     ],
@@ -357,8 +399,61 @@ oracleProperty({
           pub: undefined,
           priv: undefined,
         };
+
+        const active = { pub: new Map<number, string>(), priv: new Map<number, string>() };
+        const positions = new Map<string, string>();
+        const edited = new Set<string>();
         let bobWasGranted = false;
         let pubDeleted = false;
+
+        const write = async (
+          op: Extract<StreamOp, { kind: "appendBatch" | "edit" | "redact" }>,
+          opIndex: number,
+        ) => {
+          if (op.channel === "pub" && pubDeleted) {
+            return;
+          }
+
+          if (op.kind === "appendBatch") {
+            const appended = await Promise.all(
+              op.texts.map(async (text, idx) =>
+                service.appendMessage(principals.alice, {
+                  streamType: "channel",
+                  streamId: channels[op.channel],
+                  idempotencyKey: `oracle-${opIndex}-${idx}`,
+                  parts: [{ type: "text", payload: { text } }],
+                }),
+              ),
+            );
+
+            for (const item of appended) {
+              active[op.channel].set(item.streamSeq, item.messageId);
+              positions.set(item.messageId, `${op.channel}:${item.streamSeq}`);
+            }
+          } else {
+            const ids = active[op.channel];
+            const latest = Math.max(...ids.keys());
+            const target = ids.get(latest);
+
+            if (target === undefined) {
+              return;
+            }
+
+            if (op.kind === "edit") {
+              await service.editMessage(principals.alice, target, [
+                { type: "text", payload: { text: `edited-${opIndex}` } },
+              ]);
+              edited.add(target);
+            } else {
+              await service.redactMessage(principals.alice, target);
+              ids.delete(latest);
+
+              if (edited.has(target)) {
+                observe("reach", "redaction-after-edit");
+              }
+            }
+          }
+        };
 
         for (let i = 0; i < ops.length; i += 1) {
           const op = ops[i];
@@ -368,21 +463,8 @@ oracleProperty({
             continue;
           }
 
-          if (op.kind === "appendBatch") {
-            if (op.channel === "pub" && pubDeleted) {
-              continue;
-            }
-
-            await Promise.all(
-              op.texts.map((text, idx) =>
-                service.appendMessage(principals.alice, {
-                  streamType: "channel",
-                  streamId: channels[op.channel],
-                  idempotencyKey: `oracle-${opIndex}-${idx}`,
-                  parts: [{ type: "text", payload: { text } }],
-                }),
-              ),
-            );
+          if (op.kind === "appendBatch" || op.kind === "edit" || op.kind === "redact") {
+            await write(op, opIndex);
           } else if (op.kind === "addBobToPriv") {
             await service.addChannelMember(principals.alice, channels.priv, bobId);
             bobWasGranted = true;
@@ -443,7 +525,7 @@ oracleProperty({
                 actor: op.actor,
                 channel: op.channel,
                 status,
-                seqs: [],
+                events: [],
               } satisfies ReadStepOutcome);
 
               if (status === 403) {
@@ -457,9 +539,17 @@ oracleProperty({
                 observe("reach", "resumed-offset-read");
               }
 
-              const seqs = exit.value.events
-                .filter((evt) => evt.type === "message.appended" && evt.streamSeq !== null)
-                .map((evt) => evt.streamSeq as number);
+              const events = exit.value.events
+                .filter((event) => event.streamSeq !== null)
+                .map(({ type, streamSeq, streamId: id, orgId, payload }) => {
+                  if (id !== streamId || payload.streamId !== streamId || orgId !== org1) {
+                    return "wrong stream or organization";
+                  }
+
+                  const messageId = Predicate.isString(payload.messageId) ? payload.messageId : "";
+
+                  return `${streamSeq} ${type} ${positions.get(messageId)}`;
+                });
 
               if (op.actor === "alice" && exit.value.nextOffset !== null) {
                 savedOffsets[op.channel] = exit.value.nextOffset;
@@ -471,7 +561,7 @@ oracleProperty({
                 actor: op.actor,
                 channel: op.channel,
                 status: 200,
-                seqs,
+                events,
               } satisfies ReadStepOutcome);
             }
           }
@@ -493,6 +583,40 @@ oracleProperty({
     return differs("steps", "ml-neon-durable-streams", actual, expected) ?? pass;
   },
   calibrations: [
+    {
+      name: "rejects a private message ID at the same position in a public stream",
+      law: "ml-neon-durable-streams",
+      history: { constructed: "channel deletion removes mirrored stream" },
+      corrupt: (trace) => trace.map((entry) => {
+        const { value } = entry;
+
+        if (!isStepOutcome(value) || value.kind !== "read" || value.channel !== "pub") {
+          return entry;
+        }
+
+        const events = value.events.map((event) => event.replace("pub:1", "priv:1"));
+
+        return { ...entry, value: { ...value, events } };
+      }),
+    },
+    {
+      name: "rejects a redaction linked to the wrong message",
+      law: "ml-neon-durable-streams",
+      history: { constructed: "resume after edit, empty read, revoke, redact and restore access" },
+      corrupt: (trace) => trace.map((entry) => {
+        const { value } = entry;
+
+        if (!isStepOutcome(value) || value.kind !== "read") {
+          return entry;
+        }
+
+        const events = value.events.map((event) =>
+          event.replace("message.redacted priv:2", "message.redacted priv:1"),
+        );
+
+        return { ...entry, value: { ...value, events } };
+      }),
+    },
     {
       name: "catches unauthorized private-channel read returning 200",
       law: "ml-neon-durable-streams",

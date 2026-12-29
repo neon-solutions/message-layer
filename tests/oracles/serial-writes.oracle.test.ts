@@ -58,6 +58,7 @@ import {
   outcomesAt,
   reachedStates,
   settledAt,
+  writePairs,
 } from "./serial-writes.js";
 import type { StreamView } from "./serial-writes.js";
 
@@ -125,6 +126,7 @@ oracleProperty({
     fixedSeeds: [7, 2026],
     states: declaredStates,
     constructed: constructedHistories,
+    fixed: writePairs,
     bases: 1,
   },
   model: initialState,

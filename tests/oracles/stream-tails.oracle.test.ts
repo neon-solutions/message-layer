@@ -18,14 +18,15 @@
  * The server's timeout here is ten minutes, so a reader that misses a write is still waiting when
  * the driver gives up on it. A history starts some readers, lets a few statements pass, and then
  * sends its writes at once, which on PGlite interleaves with the readers' own statements. The
- * chunks of concurrent appends have no fixed order, so the model is the stream itself, read back
- * after the last write. What a stream accepts is `stream-commits.oracle.test.ts`.
+ * chunks of concurrent appends have no fixed order. The offsets returned to the writers determine
+ * what both the live readers and a later read must see.
  *
  * Not here: a reader on another server than the writer. It learns of a write after its timeout.
  */
+import { setImmediate } from "node:timers/promises";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
-import { Schema } from "effect";
+import { Predicate, Schema } from "effect";
 import type { Arbitrary } from "fast-check";
 import { array, constantFrom, record } from "fast-check";
 import { afterAll } from "vitest";
@@ -34,6 +35,7 @@ import { createPgliteDatabase } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
 import { createApp } from "../../src/http.js";
 import { durableStreamsStoragePlugin } from "../../src/plugins/durable-streams-storage.js";
+import { StreamWaiterRegistry } from "../../src/plugins/durable-streams/shared.js";
 import { durableStreamsPlugin } from "../../src/plugins/durable-streams.js";
 import { applyPluginSchemas, applyPluginsToApp } from "../../src/plugins.js";
 import { MessageLayer } from "../../src/service.js";
@@ -129,18 +131,22 @@ afterAll(async () => {
   await (await world)?.close();
 });
 
+const Chunk = Schema.Struct({ offset: Schema.Finite, text: Schema.String });
+const chunkLabel = ({ offset, text }: typeof Chunk.Type): string => `${offset}: ${text}`;
 const decode = {
   created: Schema.decodeUnknownSync(Schema.Struct({ durableStreamId: Schema.String })),
+  appended: Schema.is(Schema.Struct({ offset: Schema.Finite })),
+  refused: Schema.is(Schema.Struct({ error: Schema.String })),
   page: Schema.decodeUnknownSync(
     Schema.Struct({
       status: Schema.String,
       nextOffset: Schema.Finite,
       upToDate: Schema.Boolean,
-      chunks: Schema.Array(Schema.Struct({ text: Schema.String })),
+      chunks: Schema.Array(Chunk),
     }),
   ),
   batch: Schema.decodeUnknownSync(
-    Schema.Struct({ items: Schema.Array(Schema.Struct({ text: Schema.String })) }),
+    Schema.Struct({ items: Schema.Array(Chunk) }),
   ),
 };
 
@@ -167,7 +173,7 @@ const followTail: Follow = async ({ get }, path, got, signal) => {
       const [name, data] = event.split("\n").map((line) => line.slice(line.indexOf(" ") + 1));
 
       if (name === "chunks") {
-        got.push(...decode.batch(JSON.parse(data ?? "")).items.map((item) => item.text));
+        got.push(...decode.batch(JSON.parse(data ?? "")).items.map(chunkLabel));
       } else if (name !== "ready") {
         got.push(String(name));
       }
@@ -182,7 +188,7 @@ const followReads: Follow = async ({ get }, path, got, signal) => {
     const response = await get(`${path}/read?live=true&limit=2&offset=${offset}`, signal);
     const page = decode.page(await response.json());
 
-    got.push(...page.chunks.map(({ text }) => text));
+    got.push(...page.chunks.map(chunkLabel));
     offset = page.nextOffset;
 
     if (page.status !== "open" && page.upToDate) {
@@ -219,12 +225,6 @@ const drive = async (
     }
   };
 
-  const texts = async (): Promise<string[]> => {
-    const response = await get(`${path}/read`);
-
-    return decode.page(await response.json()).chunks.map(({ text }) => text);
-  };
-
   const earliest = Math.max(...readers.map(({ lead }) => lead));
   const giveUp = new AbortController();
   const received = readers.map((): string[] => []);
@@ -241,42 +241,79 @@ const drive = async (
 
   await waitStatements(earliest);
 
-  await Promise.all(
-    writes.map(async (write, index) =>
-      write === "append"
-        ? post(`${path}/chunks`, { chunks: [{ text: `${index}` }] })
-        : post(`${path}/close`),
-    ),
-  );
+  try {
+    const replies = await Promise.all(
+      writes.map(async (write, index) => {
+        if (write === "close") {
+          const reply = await post(`${path}/close`);
 
-  // The close would wake a reader that slept through a chunk, so what it has is observed before.
-  const stream = await texts();
+          return reply.status === 200 ? "closed" : "failed";
+        }
 
-  await waitFor(() => received.every((got) => got.length >= stream.length));
-  observe(
-    "received",
-    received.map((got) => got.filter((text) => text !== "eof")),
-  );
+        const reply = await post(`${path}/chunks`, { chunks: [{ text: String(index) }] });
+        const body: unknown = await reply.json();
 
-  await post(`${path}/close`);
-  await waitFor(() => received.every((got) => got.includes("eof")));
-  observe("ended", structuredClone(received));
-  observe("stream", await texts());
+        if (reply.status === 400 && decode.refused(body)) {
+          return body.error;
+        }
 
-  giveUp.abort();
-  await following;
+        return reply.status === 200 && decode.appended(body) ? body.offset : "failed";
+      }),
+    );
+
+    observe("replies", replies);
+    const count = replies.filter(Predicate.isNumber).length;
+
+    // A second close could wake a reader that missed the first one.
+    if (!writes.includes("close")) {
+      await waitFor(() => received.every((got) => got.length >= count));
+      observe("received", structuredClone(received));
+      await post(`${path}/close`);
+    }
+
+    await waitFor(() => received.every((got) => got.includes("eof")));
+    observe("ended", structuredClone(received));
+    const response = await get(`${path}/read`);
+    observe("stream", decode.page(await response.json()).chunks.map(chunkLabel));
+  } finally {
+    giveUp.abort();
+    await following;
+  }
 };
 
 const at = (trace: readonly Observation[], checkpoint: string): unknown =>
   trace.find((observation) => observation.checkpoint === checkpoint)?.value;
 
-const decodeTexts = Schema.decodeUnknownSync(Schema.Array(Schema.String));
+const decodeReplies = Schema.decodeUnknownSync(
+  Schema.Array(Schema.Union([Schema.String, Schema.Finite])),
+);
 
-const check = ({ readers }: History, trace: readonly Observation[]): Verdict => {
-  const stream = decodeTexts(at(trace, "stream"));
+const check = ({ readers, writes }: History, trace: readonly Observation[]): Verdict => {
+  const replies = decodeReplies(at(trace, "replies"));
+
+  const accepted = replies
+    .flatMap((reply, index) =>
+      Predicate.isNumber(reply) ? [{ offset: reply, text: String(index) }] : [],
+    )
+    .toSorted((a, b) => a.offset - b.offset);
+
+  const stream = accepted.map((chunk) => chunkLabel(chunk));
+  const closed = writes.includes("close");
+
+  const expected = writes.map((write, index) => {
+    if (write === "close") {
+      return "closed";
+    }
+
+    const position = accepted.findIndex(({ text }) => text === String(index));
+
+    return position === -1 && closed ? "stream is closed" : position + 1;
+  });
 
   return (
-    differs("received", LAW, at(trace, "received"), readers.map(() => stream)) ??
+    differs("replies", LAW, replies, expected) ??
+    differs("stream", LAW, at(trace, "stream"), stream) ??
+    (closed ? undefined : differs("received", LAW, at(trace, "received"), readers.map(() => stream))) ??
     differs("ended", LAW, at(trace, "ended"), readers.map(() => [...stream, "eof"])) ??
     pass
   );
@@ -293,6 +330,24 @@ type Landing = keyof typeof WRITES;
 
 const stores = ["rows", "objects"] as const;
 const vias = ["tail", "read"] as const;
+
+// Alternate the two live protocols across the nine leads for every triple of writes.
+const operations = ["append", "close"] as const;
+
+const triples = stores.flatMap((store) =>
+  operations.flatMap((a) =>
+    operations.flatMap((b) =>
+      operations.map((c) => ({
+        name: `${store}: ${a}, ${b}, ${c}`,
+        history: {
+          store,
+          readers: LEADS.map((lead) => ({ via: lead % 2 === 0 ? "tail" : "read", lead })),
+          writes: [a, b, c],
+        } satisfies History,
+      })),
+    ),
+  ),
+);
 
 const landingOf = (writes: readonly Write[]): Landing | null => {
   const appends = writes.filter((write) => write === "append").length;
@@ -342,6 +397,60 @@ const firstReader =
         : observation,
     );
 
+const WAKE = "ml-stream-wake";
+
+oracleProperty({
+  id: WAKE,
+  law: {
+    statement: "A write wakes every live reader of its stream, including readers still checking for chunks.",
+    authority: "docs/spec/http-api.md (Durable Streams, live reads and tail)",
+    limits: "One notification, two readers and an unrelated stream on one server.",
+  },
+  owns: [
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.listen",
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.notify",
+  ],
+  histories: {
+    enumerated: ["before wait", "during wait"] as const,
+    states: ["before wait", "during wait"],
+  },
+  label: (when) => when,
+  model: () => [0, 1],
+  driver: async (when, observe) => {
+    const registry = new StreamWaiterRegistry();
+    const cancel = new AbortController();
+    const woke: number[] = [];
+
+    const readers = ["active", "active", "other"].map((stream, index) =>
+      registry.listen(stream, async (news) => {
+        if (when === "before wait") {
+          await setImmediate();
+        }
+
+        await news(TEN_MINUTES, cancel.signal);
+        woke.push(index);
+      }),
+    );
+
+    try {
+      registry.notify("active");
+      await setImmediate();
+      observe("reach", when);
+      observe("woke", woke.toSorted());
+    } finally {
+      cancel.abort();
+      await Promise.all(readers);
+    }
+  },
+  check: (_when, trace, expected) => differs("woke", WAKE, at(trace, "woke"), expected) ?? pass,
+  calibrations: [{
+    name: "rejects a missed wakeup during the initial read",
+    law: WAKE,
+    history: { enumerated: 0 },
+    corrupt: (trace) => trace.map((item) => item.checkpoint === "woke" ? { ...item, value: [0] } : item),
+  }],
+});
+
 oracleProperty({
   id: LAW,
   law: {
@@ -352,7 +461,8 @@ oracleProperty({
     limits: "Readers and writers on one server, and PGlite, which runs one statement at a time.",
   },
   owns: [
-    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry",
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.listen",
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.notify",
     "src/plugins/durable-streams/routes.ts#readStreamWithLiveWait",
     "src/plugins/durable-streams/routes.ts#handleTail",
     "src/plugins/durable-streams-storage/routes.ts#readDssWithLiveWait",
@@ -364,6 +474,7 @@ oracleProperty({
     fixedSeeds: [7, 2026],
     states: constructed.flatMap(({ enters }) => enters),
     constructed,
+    fixed: triples,
     bases: 1,
   },
   model: () => null,
@@ -371,6 +482,34 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a gap in the offsets returned to the writers",
+      law: LAW,
+      history: { constructed: "a chunk during a tail of rows" },
+      corrupt: (trace) =>
+        trace.map((observation) =>
+          observation.checkpoint === "replies" ? { ...observation, value: [2] } : observation,
+        ),
+    },
+    {
+      name: "rejects a stream and live readers that all lost an acknowledged chunk",
+      law: LAW,
+      history: { constructed: "a chunk during a tail of rows" },
+      corrupt: (trace) =>
+        trace.map((observation) => {
+          if (observation.checkpoint === "stream") {
+            return { ...observation, value: [] };
+          }
+
+          if (observation.checkpoint === "replies") {
+            return observation;
+          }
+
+          const got = observation.checkpoint === "ended" ? ["eof"] : [];
+
+          return { ...observation, value: LEADS.map(() => got) };
+        }),
+    },
     {
       name: "rejects a tail that sleeps through a chunk",
       law: LAW,

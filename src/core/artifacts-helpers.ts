@@ -6,6 +6,12 @@ import { StreamTypeSchema } from "./schemas.js";
 import type { ArtifactRecord, RegisterArtifactInput } from "./types.js";
 import { sha256Hex } from "./utils.js";
 
+// PGlite consumes a leading U+FEFF when decoding a text column. JSON quotes keep it inside the
+// string, and both database drivers decode the JSON columns back to strings.
+export const ARTIFACT_COLUMNS = `id, org_id, stream_id, stream_type, storage_kind, storage_key,
+  to_json(filename) AS filename, to_json(content_type) AS content_type, size, sha256,
+  created_by_actor_id, created_at, deleted, deleted_at, deleted_by_actor_id`;
+
 export const ArtifactRowSchema = Schema.Struct({
   id: Schema.String,
   org_id: Schema.String,
@@ -44,8 +50,7 @@ export const mapArtifactRow = (row: typeof ArtifactRowSchema.Type): ArtifactReco
 export const loadArtifactRow = (db: SqlReader, orgId: string, artifactId: string) =>
   Effect.gen(function* () {
     const row = yield* db.queryRowOne(
-      `SELECT id,org_id,stream_id,stream_type,storage_kind,storage_key,filename,content_type,size,sha256,
-              created_by_actor_id,created_at,deleted,deleted_at,deleted_by_actor_id
+      `SELECT ${ARTIFACT_COLUMNS}
        FROM artifacts WHERE id=? AND org_id=?`,
       [artifactId, orgId],
       ArtifactRowSchema,

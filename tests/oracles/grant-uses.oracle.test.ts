@@ -28,8 +28,9 @@
  * every write, so no write fails because an earlier one took its target away.
  *
  * Not covered: writes that overlap (serial-writes.oracle.test.ts), expiry and revocation
- * (authorization.oracle.test.ts), threads as targets, and the capabilities that plugins check.
+ * (authorization.oracle.test.ts), and the capabilities that plugins check.
  */
+import { isDeepStrictEqual } from "node:util";
 import { array, constantFrom, oneof, record } from "fast-check";
 import type { Arbitrary } from "fast-check";
 import type { Observation, Verdict } from "@tanstack/oracles";
@@ -86,7 +87,7 @@ const CAPABILITIES = [
  * input that the write refuses. `scoped`: by a principal whose scopes are just enough. Of the
  * capabilities that a write accepts, they carry the last one, and a grant may have another.
  */
-type Variant = "plain" | "own" | "repeat" | "failing" | "scoped";
+type Variant = "plain" | "own" | "repeat" | "failing" | "scoped" | "request" | "appendScope" | "commandScope";
 
 type World = {
   readonly service: MessageLayer;
@@ -95,6 +96,7 @@ type World = {
   readonly member: Principal;
   readonly channel: string;
   readonly message: string;
+  readonly thread: string;
   /** A different name for every write. */
   readonly fresh: string;
 };
@@ -105,6 +107,7 @@ type Write = {
   readonly needs: readonly (readonly Capability[])[];
   /** Whether the target is a channel of its own, which only a grant for every channel covers. */
   readonly otherChannel?: true;
+  readonly thread?: true;
   readonly free?: "own" | "repeat";
   /** Prepares the target, and returns the write that `by` sends. */
   readonly prepare: (world: World, variant: Variant) => Promise<(by: Principal) => Promise<unknown>>;
@@ -193,12 +196,27 @@ const WRITES = [
     },
   },
   {
+    name: "append to a thread",
+    needs: [["message:append"]],
+    thread: true,
+    prepare: async ({ service, thread, fresh }, variant) => async (by) =>
+      service.appendMessage(by, {
+        streamType: "thread",
+        streamId: thread,
+        idempotencyKey: fresh,
+        parts: [variant === "failing" ? { type: "mention", payload: { actorId: MISSING } } : text],
+      }),
+  },
+  {
     name: "invoke a command",
     needs: [["message:append"], ["command:invoke"]],
-    prepare: async (world, variant) => async (by) =>
-      append(world, by, world.fresh, {
-        type: "command",
-        payload: { command: variant === "failing" ? "" : "deploy" },
+    prepare: async ({ service, channel, fresh }, variant) => async (by) =>
+      service.appendMessage(by, {
+        streamType: "channel",
+        streamId: channel,
+        idempotencyKey: fresh,
+        autoRequestOnDeny: variant === "request",
+        parts: [{ type: "command", payload: { command: variant === "failing" ? "" : "deploy" } }],
       }),
   },
   {
@@ -380,7 +398,7 @@ type GrantSpec = {
   readonly capability: Capability;
   readonly maxUses: 1 | 2 | 6 | null;
   /** The channel or org the writes act on, every resource of the type, or an unrelated one. */
-  readonly on: "target" | "any" | "elsewhere";
+  readonly on: "target" | "any" | "elsewhere" | "thread" | "anyThread";
 };
 
 type WriteOp = { readonly write: WriteName; readonly variant: Variant };
@@ -395,6 +413,13 @@ const freeFor = (variant: "own" | "repeat"): WriteName[] =>
   );
 
 const opArb: Arbitrary<WriteOp> = oneof(
+  {
+    weight: 2,
+    arbitrary: record({
+      write: constantFrom("invoke a command" as const),
+      variant: constantFrom("request" as const, "appendScope" as const, "commandScope" as const),
+    }),
+  },
   {
     weight: 4,
     arbitrary: record({
@@ -420,11 +445,18 @@ const opArb: Arbitrary<WriteOp> = oneof(
 
 const historyArb: Arbitrary<UsesHistory> = record({
   grants: array(
-    record({
-      capability: constantFrom(...CAPABILITIES),
-      maxUses: constantFrom(1 as const, 2 as const, 6 as const, null),
-      on: constantFrom("target" as const, "any" as const, "elsewhere" as const),
-    }),
+    oneof(
+      record({
+        capability: constantFrom("message:append" as const),
+        maxUses: constantFrom(1 as const, 2 as const, null),
+        on: constantFrom("thread" as const, "anyThread" as const, "target" as const),
+      }),
+      record({
+        capability: constantFrom(...CAPABILITIES),
+        maxUses: constantFrom(1 as const, 2 as const, 6 as const, null),
+        on: constantFrom("target" as const, "any" as const, "elsewhere" as const),
+      }),
+    ),
     { maxLength: 5 },
   ),
   ops: array(opArb, { minLength: 1, maxLength: 7 }),
@@ -438,7 +470,9 @@ type Uses = readonly number[];
 
 const covers = (grant: GrantSpec, write: Write, capability: Capability): boolean =>
   grant.capability === capability &&
-  (grant.on === "any" || (grant.on === "target" && write.otherChannel === undefined));
+  (write.thread === true
+    ? grant.on === "thread" || grant.on === "anyThread"
+    : grant.on === "any" || (grant.on === "target" && write.otherChannel === undefined));
 
 /** Every use count that paying for `write` may leave. Empty when the grants can't pay. */
 const paid = (grants: readonly GrantSpec[], write: Write, before: Uses): readonly Uses[] =>
@@ -457,18 +491,29 @@ const paid = (grants: readonly GrantSpec[], write: Write, before: Uses): readonl
     [before],
   );
 
-type Expected = { readonly outcome: "done" | "refused"; readonly uses: readonly Uses[] };
+type Expected = { readonly outcome: "done" | "refused" | "requested"; readonly uses: readonly Uses[] };
 
 const expectedOf = (grants: readonly GrantSpec[], op: WriteOp, before: Uses): Expected => {
   if (op.variant === "failing") {
     return { outcome: "refused", uses: [before] };
   }
 
-  if (op.variant !== "plain") {
+  if (op.variant === "own" || op.variant === "repeat" || op.variant === "scoped") {
     return { outcome: "done", uses: [before] };
   }
 
-  const uses = paid(grants, writeNamed(op.write), before);
+  const write = writeNamed(op.write);
+
+  const needs = write.needs.filter((alternatives) =>
+    !(op.variant === "appendScope" && alternatives.includes("message:append")) &&
+    !(op.variant === "commandScope" && alternatives.includes("command:invoke")),
+  );
+
+  const uses = paid(grants, { ...write, needs }, before);
+
+  if (op.variant === "request" && uses.length === 0) {
+    return { outcome: "requested", uses: [before] };
+  }
 
   return uses.length === 0 ? { outcome: "refused", uses: [before] } : { outcome: "done", uses };
 };
@@ -487,6 +532,8 @@ const StepViewSchema = Schema.Struct({
   /** The grants an admin still sees as effective, and those announced as used up by this write. */
   effective: Schema.Array(Schema.Finite),
   announced: Schema.Array(Schema.Finite),
+  remaining: Schema.Finite.pipe(Schema.NullOr, Schema.Array),
+  events: Schema.Array(Schema.String),
 });
 
 type StepView = typeof StepViewSchema.Type;
@@ -499,7 +546,30 @@ const stepsOf = (history: UsesHistory, trace: readonly Observation[]): readonly 
     decodeStep(trace.find(({ checkpoint }) => checkpoint === stepAt(index))?.value),
   );
 
-const same = (left: Uses, right: Uses): boolean => left.join() === right.join();
+const same = (left: Uses, right: Uses): boolean => isDeepStrictEqual(left, right);
+
+const expectedEvents = (
+  grants: readonly GrantSpec[],
+  op: WriteOp,
+  before: Uses,
+  outcome: Expected["outcome"],
+): string[] => {
+  if (outcome === "requested") {
+    const canAppend = paid(grants, writeNamed("append a message"), before).length > 0;
+
+    return [canAppend ? "request:command:invoke" : "request:message:append"];
+  }
+
+  if (outcome === "refused" || op.variant === "repeat") {
+    return [];
+  }
+
+  if (op.write === "invoke a command") {
+    return ["message.appended", "command.invoked"];
+  }
+
+  return op.write === "append a message" || op.write === "append to a thread" ? ["message.appended"] : [];
+};
 
 const check = (history: UsesHistory, trace: readonly Observation[], start: Uses): Verdict => {
   let before = start;
@@ -514,16 +584,25 @@ const check = (history: UsesHistory, trace: readonly Observation[], start: Uses)
     const expected = expectedOf(history.grants, op, before);
     const uses = expected.uses.find((candidate) => same(candidate, step.uses));
     const spentBefore = usedUp(history.grants, before);
-    const spent = usedUp(history.grants, uses ?? expected.uses[0] ?? before);
+    const counts = uses ?? expected.uses[0] ?? before;
+    const spent = usedUp(history.grants, counts);
+
+    const effective = history.grants.flatMap((_, grant) => (spent.includes(grant) ? [] : [grant]));
 
     const wanted: StepView = {
       outcome: expected.outcome,
-      uses: uses ?? expected.uses[0] ?? before,
-      effective: history.grants.flatMap((_, grant) => (spent.includes(grant) ? [] : [grant])),
+      uses: counts,
+      effective,
+      remaining: effective.map((grant) => {
+        const cap = history.grants[grant]?.maxUses ?? null;
+
+        return cap === null ? null : cap - (counts[grant] ?? 0);
+      }),
+      events: expectedEvents(history.grants, op, before, expected.outcome),
       announced: spent.filter((grant) => !spentBefore.includes(grant)),
     };
 
-    if (JSON.stringify(step) !== JSON.stringify(wanted)) {
+    if (!isDeepStrictEqual(step, wanted)) {
       return violation(
         stepAt(index),
         `"${op.write}" (${op.variant}) has another price than the contract gives it`,
@@ -543,6 +622,10 @@ const check = (history: UsesHistory, trace: readonly Observation[], start: Uses)
 // ---------------------------------------------------------------------------
 
 const pays = (name: WriteName): string => `${name}: paid`;
+
+const isCommandRollback = (grants: readonly GrantSpec[], op: WriteOp, before: Uses, payable: boolean) =>
+  op.variant === "plain" && op.write === "invoke a command" && !payable &&
+  paid(grants, writeNamed("append a message"), before).length > 0;
 
 const reached = (history: UsesHistory, trace: readonly Observation[]): Set<string> => {
   const states = new Set<string>();
@@ -565,7 +648,19 @@ const reached = (history: UsesHistory, trace: readonly Observation[]): Set<strin
       states.add("write after the last use");
     }
 
-    if (op.variant !== "plain" && payable) {
+    if (op.variant === "request" && step.events.includes("request:command:invoke")) {
+      states.add("append rolled back for command request");
+    }
+
+    if (isCommandRollback(history.grants, op, before, payable)) {
+      states.add("append rolled back for command denial");
+    }
+
+    if (["appendScope", "commandScope"].includes(op.variant) && step.outcome === "done") {
+      states.add(op.variant);
+    }
+
+    if (["own", "repeat", "failing", "scoped"].includes(op.variant) && payable) {
       states.add(`${op.variant} write while a grant could pay`);
     }
 
@@ -611,17 +706,27 @@ const createWorld = async (service: MessageLayer): Promise<World> => {
     member: await principal("member"),
     channel,
     message: "",
+    thread: "",
     fresh: "",
   };
 
-  return { ...world, message: await append(world, admin, "seed") };
+  const message = await append(world, admin, "seed");
+  const thread = await service.createThread(admin, channel, message, "public");
+
+  return { ...world, message, thread };
 };
+
+const isRequest = Schema.is(Schema.Struct({
+  denied: Schema.Literal(true),
+  requestId: Schema.String,
+  capability: Schema.String,
+}));
 
 const outcomeOf = async (write: () => Promise<unknown>): Promise<string> => {
   try {
-    await write();
+    const result = await write();
 
-    return "done";
+    return isRequest(result) ? "requested" : "done";
   } catch (error) {
     return error instanceof PermissionError ||
       error instanceof NotFoundError ||
@@ -651,6 +756,22 @@ type Core = {
   readonly service: MessageLayer;
 };
 
+const callerFor = (deputy: Principal, write: Write, variant: Variant): Principal => {
+  if (variant === "scoped") {
+    return withJustEnough(deputy, write);
+  }
+
+  if (variant === "appendScope") {
+    return { ...deputy, scopes: ["message:append"] };
+  }
+
+  if (variant === "commandScope") {
+    return { ...deputy, scopes: ["command:invoke"] };
+  }
+
+  return deputy;
+};
+
 const sendWrites = async (
   { db, bus, service }: Core,
   history: UsesHistory,
@@ -659,8 +780,15 @@ const sendWrites = async (
   const world = await createWorld(service);
   const grantIds: string[] = [];
   let announced: unknown[] = [];
+  let events: string[] = [];
 
   bus.subscribe(({ type, payload }) => {
+    if (type === "message.appended" || type === "command.invoked") {
+      events.push(type);
+    } else if (type === "permission_request.created") {
+      events.push(`request:${Schema.is(Schema.String)(payload.action) ? payload.action : "missing"}`);
+    }
+
     if (type === "grant.revoked" && payload.autoRevoked === true) {
       announced.push(payload.grantId);
     }
@@ -669,17 +797,22 @@ const sendWrites = async (
   const targets = {
     org: { target: world.admin.orgId, any: null, elsewhere: "elsewhere" },
     channel: { target: world.channel, any: null, elsewhere: "elsewhere" },
+    thread: { thread: world.thread, anyThread: null },
   };
 
   for (const { capability, maxUses, on } of history.grants) {
-    const type = RESOURCE_TYPES[capability];
+    const type = on === "thread" || on === "anyThread" ? "thread" : RESOURCE_TYPES[capability];
+
+    const resourceId = on === "thread" || on === "anyThread"
+      ? targets.thread[on]
+      : targets[RESOURCE_TYPES[capability]][on];
 
     grantIds.push(
       await service.createGrant(
         world.admin,
         world.deputy.actorId,
         type,
-        targets[type][on],
+        resourceId,
         capability,
         null,
         {},
@@ -696,10 +829,9 @@ const sendWrites = async (
     const send = await write.prepare({ ...world, fresh: `write-${index}` }, op.variant);
 
     announced = [];
+    events = [];
 
-    const outcome = await outcomeOf(async () =>
-      send(op.variant === "scoped" ? withJustEnough(world.deputy, write) : world.deputy),
-    );
+    const outcome = await outcomeOf(async () => send(callerFor(world.deputy, write, op.variant)));
 
     const { rows } = await db.query("SELECT id, uses_count FROM grants WHERE actor_id=?", [
       world.deputy.actorId,
@@ -712,6 +844,12 @@ const sendWrites = async (
       uses: grantIds.map((id) => Number(rows.find((row) => row.id === id)?.uses_count ?? -1)),
       effective: positions(effective.map(({ grantId }) => grantId)),
       announced: positions(announced),
+      remaining: grantIds.flatMap((id) => {
+        const grant = effective.find(({ grantId }) => grantId === id);
+
+        return grant === undefined ? [] : [grant.remainingUses];
+      }),
+      events,
     });
   }
 };
@@ -729,7 +867,46 @@ const grant = (capability: Capability, maxUses: GrantSpec["maxUses"]): GrantSpec
 const plain = (...names: readonly WriteName[]): WriteOp[] =>
   names.map((write) => ({ write, variant: "plain" }));
 
+const ROLLBACK = "missing command capability rolls back the last append use";
+
 const constructed = [
+  {
+    name: ROLLBACK,
+    enters: ["append rolled back for command denial", "append rolled back for command request"],
+    build: (): UsesHistory => ({
+      grants: [{ capability: "message:append", maxUses: 1, on: "target" }],
+      ops: [
+        ...plain("invoke a command"),
+        { write: "invoke a command", variant: "request" },
+        ...plain("append a message"),
+        { write: "invoke a command", variant: "request" },
+      ],
+    }),
+  },
+  {
+    name: "a command spends only its unscoped capability",
+    enters: ["appendScope", "commandScope"],
+    build: (): UsesHistory => ({
+      grants: [grant("message:append", 1), grant("command:invoke", 1)],
+      ops: [
+        { write: "invoke a command", variant: "appendScope" },
+        { write: "invoke a command", variant: "commandScope" },
+        ...plain("invoke a command"),
+      ],
+    }),
+  },
+  {
+    name: "channel and thread grants pay only for their own stream type",
+    enters: [pays("append to a thread"), pays("append a message")],
+    build: (): UsesHistory => ({
+      grants: [
+        grant("message:append", 1),
+        { capability: "message:append", maxUses: 1, on: "thread" },
+        { capability: "message:append", maxUses: 1, on: "anyThread" },
+      ],
+      ops: plain("append a message", "append a message", "append to a thread", "append to a thread", "append to a thread"),
+    }),
+  },
   {
     name: "six uses of grant:create pay for six admin writes",
     enters: [
@@ -916,7 +1093,7 @@ oracleProperty({
     authority:
       "docs/spec/authorization.md (Grant consumption), website/docs/concepts/permissions-and-privacy.mdx (Atomic grant consumption)",
     limits:
-      "One write at a time. Any matching grant may pay. No expiry, revocation, thread targets, or capabilities that plugins check.",
+      "One write at a time. Any matching grant may pay. No expiry, explicit revocation or capabilities that plugins check.",
   },
   owns: [
     "src/core/grants-spend.ts",
@@ -943,6 +1120,18 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects an exhaustion event from a rolled-back append",
+      law: LAW,
+      history: { constructed: ROLLBACK },
+      corrupt: corrupt(stepAt(1), { announced: [0] }),
+    },
+    {
+      name: "rejects a command request for the wrong capability",
+      law: LAW,
+      history: { constructed: ROLLBACK },
+      corrupt: corrupt(stepAt(1), { events: ["request:message:append"] }),
+    },
     {
       name: "rejects a write that leaves the grant unspent",
       law: LAW,

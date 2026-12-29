@@ -1,8 +1,8 @@
-import { boolean, integer, option, record } from "fast-check";
+import { boolean, constantFrom, integer, option, record } from "fast-check";
 import type { Arbitrary } from "fast-check";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Observation } from "@tanstack/oracles";
-import { Result, Schema } from "effect";
+import { Predicate, Result, Schema } from "effect";
 import { createServiceHarness } from "../helpers/harness.js";
 import {
   applyPluginSchemas,
@@ -10,6 +10,7 @@ import {
   createApp,
   defaultServerConfig,
 } from "../../src/index.js";
+import type { JsonObject } from "../../src/core/schemas.js";
 import type { MessageLayer, Principal } from "../../src/index.js";
 import { webhookPlugin } from "../../src/plugins/webhooks.js";
 import { durableStreamsPlugin } from "../../src/plugins/durable-streams.js";
@@ -18,7 +19,8 @@ import { durableStreamsStoragePlugin } from "../../src/plugins/durable-streams-s
 type IntegrityScenario = {
   messageCount: number;
   redactIndex: number | null;
-  tamperPrevHash: boolean;
+  editLast: boolean;
+  tamper: "link" | "payload" | "none";
   reRegisterDisabledCommand: boolean;
   deleteChannelCleanup: boolean;
   deleteOrgWithPluginRows: boolean;
@@ -27,31 +29,43 @@ type IntegrityScenario = {
 const scenarioArb: Arbitrary<IntegrityScenario> = record({
   messageCount: integer({ min: 1, max: 5 }),
   redactIndex: option(integer({ min: 0, max: 4 }), { nil: null }),
-  tamperPrevHash: boolean(),
+  editLast: boolean(),
+  tamper: constantFrom("link" as const, "payload" as const, "none" as const),
   reRegisterDisabledCommand: boolean(),
   deleteChannelCleanup: boolean(),
   deleteOrgWithPluginRows: boolean(),
 });
 
-type IntegrityObservation = {
-  streamSeqs: readonly number[];
-  redactedSlotPreserved: boolean;
-  auditValidBeforeTamper: boolean;
-  auditValidAfterTamper: boolean;
-  reRegisterCommandSucceeded: boolean;
-  orphanedChannelRows: number;
-  deleteOrgSucceeded: boolean;
-};
-
 const IntegrityObservationSchema = Schema.Struct({
   streamSeqs: Schema.Array(Schema.Finite),
   redactedSlotPreserved: Schema.Boolean,
   auditValidBeforeTamper: Schema.Boolean,
-  auditValidAfterTamper: Schema.Boolean,
+  firstBadIndex: Schema.NullOr(Schema.Finite),
+  auditEvents: Schema.Array(Schema.String),
+  replay: Schema.Array(Schema.String),
+  actorTail: Schema.Array(Schema.String),
+  unfilteredTail: Schema.Array(Schema.String),
+  retryMatched: Schema.Boolean,
   reRegisterCommandSucceeded: Schema.Boolean,
   orphanedChannelRows: Schema.Finite,
   deleteOrgSucceeded: Schema.Boolean,
 });
+
+type IntegrityObservation = typeof IntegrityObservationSchema.Type;
+
+const expectedEvents = (plan: IntegrityScenario): string[] => {
+  const events = Array.from({ length: plan.messageCount }, (_, index) => `message.appended ${index}`);
+
+  if (plan.editLast) {
+    events.push(`message.edited ${plan.messageCount - 1}`);
+  }
+
+  if (plan.redactIndex !== null && plan.redactIndex < plan.messageCount) {
+    events.push(`message.redacted ${plan.redactIndex}`);
+  }
+
+  return events;
+};
 
 type IntegrityContext = {
   service: MessageLayer;
@@ -158,25 +172,18 @@ const verifyDeleteChannelCleanup = async (ctx: IntegrityContext): Promise<number
   );
 };
 
-const verifyTamperPrevHash = async (ctx: IntegrityContext): Promise<boolean> => {
-  ctx.markReach("tampered-prev-hash");
-
-  const rows = await ctx.service.db.query(
-    "SELECT id FROM audit_events WHERE org_id=? ORDER BY audit_seq ASC LIMIT 2",
-    [ctx.orgId],
-  );
-
-  const secondRow = rows.rows.at(1);
-
-  if (secondRow !== undefined && typeof secondRow.id === "string") {
-    await ctx.service.db.query("UPDATE audit_events SET prev_hash='tampered-link' WHERE id=?", [
-      secondRow.id,
-    ]);
+const verifyTamper = async (ctx: IntegrityContext, tamper: IntegrityScenario["tamper"]) => {
+  if (tamper === "link") {
+    ctx.markReach("tampered-prev-hash");
+    await ctx.service.db.query("UPDATE audit_events SET prev_hash='tampered-link' WHERE org_id=? AND audit_seq=2", [ctx.orgId]);
+  } else if (tamper === "payload") {
+    ctx.markReach("tampered-payload");
+    await ctx.service.db.query("UPDATE audit_events SET payload_json='{}' WHERE org_id=? AND audit_seq=1", [ctx.orgId]);
   }
 
-  const verification = await ctx.service.verifyAuditChain(ctx.orgId);
+  const result = await ctx.service.verifyAuditChain(ctx.orgId);
 
-  return verification.valid;
+  return result.valid ? null : result.firstBadIndex ?? -1;
 };
 
 const seedPluginRow = async (
@@ -246,7 +253,7 @@ const corruptIntegrityTrace = (trace: readonly Observation[]): Observation[] =>
 
     return {
       ...obs,
-      value: { ...parsed.success, auditValidAfterTamper: true },
+      value: { ...parsed.success, firstBadIndex: null },
     };
   });
 
@@ -254,22 +261,37 @@ oracleProperty({
   id: "ml-streams-audit-integrity",
   law: {
     statement:
-      "Appends take the positions from 1 without gaps; a redacted message keeps its position and loses its parts; audit verification detects prevHash tampering; disabled channel-scoped commands can be re-registered; deleteChannel removes cursors/grants/permission_requests/artifacts; and deleteOrg succeeds cleanly even when plugin tables reference the org.",
+      "Appends take the positions from 1 without gaps; a redacted message keeps its position and loses its parts; the audit trail and replay agree on every append, edit and redaction after retries; actor filtering precedes the limit; verification identifies the first corrupted link or payload; disabled channel-scoped commands can be re-registered; deleteChannel removes cursors/grants/permission_requests/artifacts; and deleteOrg succeeds cleanly even when plugin tables reference the org.",
     authority: "docs/spec/events.md, docs/spec/concepts.md",
     limits: "In-process PGlite driver with webhooks and durable-streams plugins registered.",
   },
-  owns: ["src/service.ts"],
+  owns: ["src/core/audit.ts", "src/core/messages-read.ts", "src/core/messages-write.ts"],
   histories: {
     arbitrary: scenarioArb,
     runs: 10,
     fixedSeeds: [7, 2026],
     states: [
+      "tampered-payload",
+      "edit-before-retry",
       "tampered-prev-hash",
       "reregister-disabled-command",
       "delete-channel-cleanup",
       "delete-org-with-plugins",
     ],
     constructed: [
+      {
+        name: "edit and redact the same message before retry and payload tampering",
+        enters: ["tampered-payload", "edit-before-retry"],
+        build: (): IntegrityScenario => ({
+          messageCount: 2,
+          redactIndex: 1,
+          tamper: "payload",
+          editLast: true,
+          reRegisterDisabledCommand: false,
+          deleteChannelCleanup: false,
+          deleteOrgWithPluginRows: false,
+        }),
+      },
       {
         name: "all integrity invariants exercised together",
         enters: [
@@ -281,7 +303,8 @@ oracleProperty({
         build: () => ({
           messageCount: 3,
           redactIndex: 1,
-          tamperPrevHash: true,
+          tamper: "link" as const,
+          editLast: false,
           reRegisterDisabledCommand: true,
           deleteChannelCleanup: true,
           deleteOrgWithPluginRows: true,
@@ -294,7 +317,12 @@ oracleProperty({
     streamSeqs: Array.from({ length: plan.messageCount }, (_, idx) => idx + 1),
     redactedSlotPreserved: true,
     auditValidBeforeTamper: true,
-    auditValidAfterTamper: !plan.tamperPrevHash,
+    firstBadIndex: { link: 1, payload: 0, none: null }[plan.tamper],
+    auditEvents: expectedEvents(plan),
+    replay: expectedEvents(plan).map((event, index) => `${index + 1} ${event}`),
+    actorTail: expectedEvents(plan).slice(-2),
+    unfilteredTail: [...expectedEvents(plan).slice(-1), "membership.updated -1"],
+    retryMatched: true,
     reRegisterCommandSucceeded: true,
     orphanedChannelRows: 0,
     deleteOrgSucceeded: true,
@@ -372,7 +400,51 @@ oracleProperty({
         messageIds.push(res.messageId);
       }
 
+      const lastId = messageIds.at(-1);
+
+      if (lastId === undefined) {
+        throw new Error("missing message");
+      }
+
+      if (plan.editLast) {
+        await service.editMessage(admin, lastId, [{ type: "text", payload: { text: "edited" } }]);
+        observe("reach", "edit-before-retry");
+      }
+
       const redactedSlotPreserved = await verifyRedaction(ctx, messageIds, plan.redactIndex);
+
+      const retry = await service.appendMessage(admin, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text: `msg-${plan.messageCount - 1}` } }],
+        idempotencyKey: `int-${plan.messageCount - 1}`,
+      });
+
+      const retryMatched =
+        retry.messageId === lastId && retry.idempotent && retry.streamSeq === plan.messageCount;
+
+      const label = (type: string, payload: JsonObject) => {
+        const id = Predicate.isString(payload.messageId) ? payload.messageId : "";
+
+        return `${type} ${messageIds.indexOf(id)}`;
+      };
+
+      const events = await service.subscribe(admin, channelId);
+      const replay = events.map(({ type, payload, streamSeq }) => `${streamSeq} ${label(type, payload)}`);
+
+      // The latest event belongs to another actor, so filtering after the limit loses an earlier change.
+      await service.createActor(orgId, "agent", "other");
+
+      const actorRows = await service.auditRows(orgId, { actorId, limit: Math.min(2, replay.length) });
+      const tail = await service.auditRows(orgId, { actorId: "", limit: 2 });
+      const allRows = await service.auditRows(orgId);
+      const actorTail = actorRows.map(({ eventType, payload }) => label(eventType, payload));
+      const unfilteredTail = tail.map(({ eventType, payload }) => label(eventType, payload));
+
+      const auditEvents = allRows
+        .filter(({ eventType }) => eventType.startsWith("message."))
+        .map(({ eventType, payload }) => label(eventType, payload));
+
       const listed = await service.listMessages(admin, channelId, { streamType: "channel" });
       const streamSeqs = listed.map((m) => m.streamSeq);
       const beforeAudit = await service.verifyAuditChain(orgId);
@@ -386,9 +458,7 @@ oracleProperty({
         ? await verifyDeleteChannelCleanup(ctx)
         : 0;
 
-      const auditValidAfterTamper = plan.tamperPrevHash
-        ? await verifyTamperPrevHash(ctx)
-        : auditValidBeforeTamper;
+      const firstBadIndex = await verifyTamper(ctx, plan.tamper);
 
       const deleteOrgSucceeded = plan.deleteOrgWithPluginRows
         ? await verifyDeleteOrgWithPlugins(ctx)
@@ -398,13 +468,20 @@ oracleProperty({
         streamSeqs,
         redactedSlotPreserved,
         auditValidBeforeTamper,
-        auditValidAfterTamper,
+        firstBadIndex,
+        auditEvents,
+        replay,
+        actorTail,
+        unfilteredTail,
+        retryMatched,
         reRegisterCommandSucceeded,
         orphanedChannelRows,
         deleteOrgSucceeded,
       });
     } finally {
       await disposePlugins();
+      await app.dispose();
+      await service.dispose();
       await close();
     }
   },
@@ -414,6 +491,26 @@ oracleProperty({
     return differs("integrity", "ml-streams-audit-integrity", actual, expected) ?? pass;
   },
   calibrations: [
+    {
+      name: "rejects a duplicate audited append after retry",
+      law: "ml-streams-audit-integrity",
+      history: { constructed: "edit and redact the same message before retry and payload tampering" },
+      corrupt: (trace) => trace.map((obs) => {
+        if (obs.checkpoint !== "integrity") {
+          return obs;
+        }
+
+        const parsed = Schema.decodeUnknownResult(IntegrityObservationSchema)(obs.value);
+
+        if (Result.isFailure(parsed)) {
+          return obs;
+        }
+
+        const value = parsed.success;
+
+        return { ...obs, value: { ...value, auditEvents: [...value.auditEvents, "message.appended 1"] } };
+      }),
+    },
     {
       name: "rejects undetected prevHash tampering",
       law: "ml-streams-audit-integrity",

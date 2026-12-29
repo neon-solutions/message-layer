@@ -36,7 +36,7 @@
  * own command goes before the org's, then the oldest registration. The clock ticks on every read,
  * so no two registrations are equally old. Another org has an active `deploybot:deploy` throughout,
  * which nothing here may find. Not here: concurrent calls (serial-writes.ts), the privacy of a
- * listing, argument schemas, and a second deletion's event.
+ * listing by a former member, argument schemas, and a second deletion's event.
  */
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
@@ -67,6 +67,8 @@ type Scope = 0 | 1 | null;
 /** The nth `register` of the history. */
 type Slot = 0 | 1 | 2 | 3;
 
+type Deleter = "admin" | "owner" | "stranger" | "outsider";
+
 type RegistryOp =
   | {
       readonly kind: "register";
@@ -75,7 +77,7 @@ type RegistryOp =
       readonly name: CommandName;
     }
   | { readonly kind: "resolve"; readonly slot: Slot; readonly approve: boolean }
-  | { readonly kind: "delete"; readonly slot: Slot; readonly by: "admin" | "owner" | "stranger" }
+  | { readonly kind: "delete"; readonly slot: Slot; readonly by: Deleter }
   | {
       /** A request opened by hand whose context names the command of `slot`. */
       readonly kind: "forge";
@@ -112,7 +114,7 @@ const opArb: Arbitrary<RegistryOp> = oneof(
     arbitrary: record({
       kind: constant("delete" as const),
       slot: slotArb,
-      by: constantFrom<("admin" | "owner" | "stranger")[]>("admin", "owner", "stranger"),
+      by: constantFrom<Deleter[]>("admin", "owner", "stranger", "outsider"),
     }),
   },
   {
@@ -147,7 +149,7 @@ type Registration = {
   readonly name: CommandName;
   readonly status: "active" | "disabled" | "pending" | "refused";
   /** Deleting a channel deletes the requests that name it. */
-  readonly request: "deleted" | "open" | "resolved";
+  readonly request: "deleted" | "open" | "approved" | "denied";
 };
 
 type Registry = {
@@ -215,12 +217,12 @@ const resolve = (
   }
 
   // An approval that can't activate anything is refused; the request can still be denied.
-  if (registration.request === "resolved" || (approve && registration.status !== "pending")) {
+  if (registration.request !== "open" || (approve && registration.status !== "pending")) {
     return { registry, outcome: "invalid" };
   }
 
   if (approve) {
-    const next = withRegistration(registry, slot, { status: "active", request: "resolved" });
+    const next = withRegistration(registry, slot, { status: "active", request: "approved" });
 
     return {
       registry: { ...next, activations: [...next.activations, activation(slot, registration)] },
@@ -229,7 +231,7 @@ const resolve = (
   }
 
   return {
-    registry: withRegistration(registry, slot, { status: "disabled", request: "resolved" }),
+    registry: withRegistration(registry, slot, { status: "disabled", request: "denied" }),
     outcome: `denied command ${slot}`,
   };
 };
@@ -249,7 +251,7 @@ const step = (registry: Registry, op: RegistryOp): { registry: Registry; outcome
         return { registry, outcome: "no command" };
       }
 
-      return op.by === "stranger"
+      return op.by === "stranger" || op.by === "outsider"
         ? { registry, outcome: "denied" }
         : { registry: withRegistration(registry, op.slot, { status: "disabled" }), outcome: "done" };
     }
@@ -366,15 +368,21 @@ const listings = (registry: Registry): Record<string, string> => {
   return { org: listed(null), "public channel": listed(0), "private channel": listed(1) };
 };
 
-const played = (history: RegistryHistory): { registry: Registry; outcomes: string[] } =>
-  history.ops.reduce<{ registry: Registry; outcomes: string[] }>(
-    (acc, op) => {
-      const next = step(acc.registry, op);
+const played = (history: RegistryHistory) => {
+  let registry = EMPTY;
+  const calls = history.ops.map((op) => {
+    const next = step(registry, op);
+    ({ registry } = next);
 
-      return { registry: next.registry, outcomes: [...acc.outcomes, next.outcome] };
-    },
-    { registry: EMPTY, outcomes: [] },
-  );
+    const stored = registry.registrations.flatMap(({ status, request }, slot) =>
+      status === "refused" ? [] : [`${slot}: ${status}, request ${slot}: ${request}`],
+    );
+
+    return { outcome: next.outcome, stored };
+  });
+
+  return { registry, calls };
+};
 
 // ---------------------------------------------------------------------------
 // Check
@@ -389,11 +397,12 @@ const observed = (trace: readonly Observation[], checkpoint: string): Observatio
 const check = (
   history: RegistryHistory,
   trace: readonly Observation[],
-  { registry, outcomes }: ReturnType<typeof played>,
+  { registry, calls }: ReturnType<typeof played>,
 ): Verdict => {
   const exact: readonly (readonly [string, unknown])[] = [
     ["setup", "ready"],
-    ...outcomes.map((outcome, index) => [outcomeAt(index), outcome] as const),
+    ...calls.map((call, index) => [outcomeAt(index), call] as const),
+    ["nonmember listing", isDeleted(registry, 1) ? "missing" : "denied"],
     ["activated commands", registry.activations],
     ["listings", listings(registry)],
     ...PLACES.flatMap(({ place, scope }) =>
@@ -427,7 +436,7 @@ const reached = (history: RegistryHistory): Set<string> => {
       op.kind === "resolve" &&
       op.approve &&
       target?.status === "disabled" &&
-      target.request !== "resolved"
+      (target.request === "open" || target.request === "deleted")
     ) {
       states.add(
         isDeleted(registry, target.scope)
@@ -438,6 +447,21 @@ const reached = (history: RegistryHistory): Set<string> => {
 
     if (op.kind === "forge" && target !== undefined && target.status !== "refused") {
       states.add(`forged request from the ${op.from}`);
+    }
+
+    if (op.kind === "delete" && op.by === "outsider" && target?.status === "active") {
+      states.add("another org's admin deletes an active command");
+    }
+
+    if (
+      op.kind === "register" &&
+      !isDeleted(registry, op.scope) &&
+      registry.registrations.some((previous) =>
+        previous.status === "disabled" && previous.owner === op.owner &&
+        previous.name === op.name && previous.scope === op.scope
+      )
+    ) {
+      states.add("name reused after disabling a command");
     }
 
     ({ registry } = step(registry, op));
@@ -664,7 +688,7 @@ const run = async (world: World, op: RegistryOp): Promise<string> => {
         return "no command";
       }
 
-      const by = { admin, owner: target.owner, stranger: world.stranger }[op.by];
+      const by = { admin, owner: target.owner, stranger: world.stranger, outsider: world.outsider }[op.by];
 
       await service.deleteCommand(by, target.commandId);
 
@@ -754,6 +778,24 @@ const list = async (world: World, channelId?: string): Promise<string> => {
     .join(",");
 };
 
+const storedRegistrations = async (world: World): Promise<string[]> => {
+  const db = await openDatabase();
+  const { rows } = await db.query(
+    `SELECT c.id, c.status, c.permission_request_id, r.status AS request_status
+       FROM registered_commands c
+       LEFT JOIN permission_requests r ON r.id=c.permission_request_id AND r.org_id=c.org_id
+      WHERE c.org_id=? ORDER BY c.created_at`,
+    [world.admin.orgId],
+  );
+
+  return rows.map((row) => {
+    const slot = world.registered.findIndex((entry) => entry?.commandId === row.id);
+    const request = world.registered.findIndex((entry) => entry?.requestId === row.permission_request_id);
+
+    return `${slot}: ${row.status}, request ${request}: ${row.request_status ?? "deleted"}`;
+  });
+};
+
 const drive = async (
   history: RegistryHistory,
   observe: (checkpoint: string, value: unknown) => void,
@@ -770,7 +812,9 @@ const drive = async (
   }
 
   for (const [index, op] of history.ops.entries()) {
-    observe(outcomeAt(index), await attempt(() => run(world, op)));
+    const outcome = await attempt(() => run(world, op));
+
+    observe(outcomeAt(index), { outcome, stored: await storedRegistrations(world) });
   }
 
   observe(
@@ -794,6 +838,12 @@ const drive = async (
       ];
     }),
   );
+
+  observe("nonmember listing", await attempt(async () => {
+    await world.service.listCommands(world.stranger, world.channels[1]);
+
+    return "listed";
+  }));
 
   observe("listings", {
     org: await attempt(async () => list(world)),
@@ -827,6 +877,33 @@ const active = (slot: Slot, owner: OwnerIndex, scope: Scope): RegistryOp[] => [
 ];
 
 const constructed = [
+  {
+    name: "reusing a withdrawn name keeps both requests independent",
+    enters: ["name reused after disabling a command"],
+    build: (): RegistryHistory => ({
+      ops: [
+        registers(0, 1),
+        { kind: "delete", slot: 0, by: "owner" },
+        registers(0, 1),
+        approves(0),
+        approves(1),
+        { kind: "resolve", slot: 0, approve: false },
+        registers(0, 1),
+      ],
+    }),
+  },
+  {
+    name: "the local admin removes the channel override after another org is refused",
+    enters: ["another org's admin deletes an active command"],
+    build: (): RegistryHistory => ({
+      ops: [
+        ...active(0, 0, null),
+        ...active(1, 2, 0),
+        { kind: "delete", slot: 1, by: "outsider" },
+        { kind: "delete", slot: 1, by: "admin" },
+      ],
+    }),
+  },
   {
     name: "a deleted command is approved afterwards",
     enters: ["approval after the command was deleted"],
@@ -911,7 +988,7 @@ oracleProperty({
     authority:
       "docs/spec/http-api.md (Command Registry), docs/spec/events.md (Event types), website/docs/reference/permissions-and-commands.mdx (DELETE /v1/commands/:commandId)",
     limits:
-      "One call at a time. No listing by an actor who can't read the channel, no argument schemas, no event of a second deletion.",
+      "One call at a time. No argument schemas or event of a second deletion.",
   },
   owns: [
     "src/core/commands.ts",
@@ -935,6 +1012,21 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects an approval that changes the withdrawn registration",
+      law: LAW,
+      history: { constructed: "reusing a withdrawn name keeps both requests independent" },
+      corrupt: corrupt(outcomeAt(3), {
+        outcome: "invalid",
+        stored: ["0: active, request 0: approved", "1: pending, request 1: open"],
+      }),
+    },
+    {
+      name: "rejects a private listing for a nonmember",
+      law: LAW,
+      history: { constructed: "a private channel's command is named from the public one" },
+      corrupt: corrupt("nonmember listing", "listed"),
+    },
     {
       name: "rejects a deleted command that answers after its approval",
       law: LAW,

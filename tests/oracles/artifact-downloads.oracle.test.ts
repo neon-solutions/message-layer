@@ -16,19 +16,22 @@
  * once. When it breaks, the file is lost to its readers although the upload succeeded.
  *
  * A name is a row of pieces that each know what the headers make of them, so the model builds the
- * expected name without looking at a header. The driver reads the headers from the socket and has its
- * own parser for them. Not here: what a browser makes of the name, who may download
- * (tests/e2e/hero-flow.test.ts), what an upload refuses, and names or types too long for the
- * client's header limit.
+ * expected name without looking at a header. The SDK lists the stored name. Both Fetch and
+ * node:http read the attachment over the wire. Browser save dialogs have their own naming rules.
  */
+import { createHash, randomUUID } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
-import { get } from "node:http";
+import { once } from "node:events";
+import { get, IncomingMessage } from "node:http";
+import { buffer } from "node:stream/consumers";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Arbitrary } from "fast-check";
 import { array, constantFrom, record } from "fast-check";
-import { afterAll } from "vitest";
+import { Predicate } from "effect";
+import { aroundAll } from "vitest";
 import { defaultServerConfig } from "../../src/config.js";
+import { MessageLayerClient } from "../../src/sdk/index.js";
 import { startServer } from "../../src/server-runtime.js";
 import type { Principal } from "../../src/types.js";
 
@@ -48,6 +51,12 @@ const PIECES = {
   backslash: { text: "\\", full: "_", plain: "_" },
   lineBreak: { text: "\r\n", full: "__", plain: "__" },
   del: { text: "\u007F", full: "_", plain: "_" },
+  c1: { text: "\u0080\u0085\u009F", full: "___", plain: "___" },
+  isolate: { text: "\u2066a\u2067b\u2068c\u2069", full: "_a_b_c_", plain: "_a_b_c_" },
+  bom: { text: "\uFEFF", full: "\uFEFF", plain: "_" },
+  combining: { text: "e\u0301", full: "e\u0301", plain: "e_" },
+  boundary: { text: "ÿĀ", full: "ÿĀ", plain: "ÿ_" },
+  literal: { text: "%2F+%20%25", full: "%2F+%20%25", plain: "%2F+%20%25" },
   override: { text: "\u202E", full: "_", plain: "_" },
 } as const;
 
@@ -67,9 +76,17 @@ const PIECE_NAMES = [
   "lineBreak",
   "del",
   "override",
+  "c1",
+  "isolate",
+  "bom",
+  "combining",
+  "boundary",
+  "literal",
 ] as const satisfies readonly PieceName[];
 
-const BEYOND_LATIN_1: ReadonlySet<PieceName> = new Set(["japanese", "emoji", "half"]);
+const BEYOND_LATIN_1: ReadonlySet<PieceName> = new Set([
+  "japanese", "emoji", "half", "bom", "combining", "boundary",
+]);
 
 const UNKNOWN_TYPE = "application/octet-stream";
 
@@ -77,6 +94,7 @@ const TYPES = {
   text: { sent: "text/plain", served: "text/plain" },
   parameter: { sent: "text/plain;\tcharset=utf-8", served: "text/plain;\tcharset=utf-8" },
   accent: { sent: "text/é", served: "text/é" },
+  bom: { sent: "\uFEFFtext/plain", served: UNKNOWN_TYPE },
   japanese: { sent: "text/日本", served: UNKNOWN_TYPE },
   lineBreak: { sent: "text/plain\r\nx-injected: 1", served: UNKNOWN_TYPE },
   del: { sent: "text/\u007F", served: UNKNOWN_TYPE },
@@ -90,6 +108,7 @@ type TypeName = keyof typeof TYPES;
 const TYPE_NAMES = [
   "text",
   "parameter",
+  "bom",
   "accent",
   "japanese",
   "lineBreak",
@@ -127,6 +146,9 @@ type Download = {
   readonly namedTwice: boolean;
   readonly type: string;
   readonly injected: boolean;
+  readonly idMatches: boolean;
+  readonly length: string;
+  readonly sha256: string;
   readonly bytes: readonly number[];
 };
 
@@ -141,21 +163,36 @@ const downloadsOf = ({ uploads }: History): Download[] =>
     namedTwice: name.some((piece) => BEYOND_LATIN_1.has(piece)),
     type: TYPES[type].served,
     injected: false,
+    idMatches: true,
+    length: String(bytes.length),
+    sha256: createHash("sha256").update(Uint8Array.from(bytes)).digest("hex"),
     bytes,
   }));
 
 const check = (
-  _history: History,
+  { uploads }: History,
   trace: readonly Observation[],
   downloads: readonly Download[],
 ): Verdict => {
   for (const [index, download] of downloads.entries()) {
-    const checkpoint = `download ${index}`;
-    const seen = trace.find((observation) => observation.checkpoint === checkpoint);
-    const difference = differs(checkpoint, LAW, seen?.value, download);
+    const { name, type } = uploads[index];
 
-    if (difference !== undefined) {
-      return difference;
+    const metadata = {
+      filename: spell(name, "text").replaceAll(PIECES.half.text, PIECES.half.full),
+      contentType: TYPES[type].sent,
+      size: download.bytes.length,
+      sha256: download.sha256,
+    };
+
+    for (const client of ["metadata", "node", "fetch"]) {
+      const checkpoint = `${client} ${index}`;
+      const seen = trace.find((observation) => observation.checkpoint === checkpoint);
+      const expected = client === "metadata" ? metadata : download;
+      const difference = differs(checkpoint, LAW, seen?.value, expected);
+
+      if (difference !== undefined) {
+        return difference;
+      }
     }
   }
 
@@ -171,19 +208,44 @@ const STATES: Partial<Record<PieceName, string>> = {
   lineBreak: "name that would end its header",
   del: "name with a DEL",
   override: "name that would be shown backwards",
+  isolate: "only direction controls outside Latin-1",
+  c1: "C1 controls",
+  combining: "decomposed accent",
+  boundary: "Latin-1 boundary",
+  literal: "literal percent escapes",
 };
 
-const reached = ({ uploads }: History): Set<string> =>
-  new Set(
-    uploads.flatMap(({ name, type }) => [
-      ...name.flatMap((piece) => STATES[piece] ?? []),
-      ...(name.includes("japanese") && name.includes("escape")
-        ? ["percent sign in a name that is percent-encoded"]
-        : []),
-      ...(TYPES[type].served === UNKNOWN_TYPE ? ["type that no header holds"] : []),
-      ...(type === "padded" ? ["type in whitespace"] : []),
-    ]),
-  );
+const reached = ({ uploads }: History): Set<string> => {
+  const states = new Set<string>();
+
+  for (const { name, type } of uploads) {
+    for (const piece of name) {
+      const state = STATES[piece];
+
+      if (state !== undefined) {
+        states.add(state);
+      }
+    }
+
+    if (name[0] === "bom") {
+      states.add("leading byte order mark");
+    }
+
+    if (name.includes("japanese") && name.includes("escape")) {
+      states.add("percent sign in a name that is percent-encoded");
+    }
+
+    if (TYPES[type].served === UNKNOWN_TYPE) {
+      states.add("type that no header holds");
+    }
+
+    if (type === "padded") {
+      states.add("type in whitespace");
+    }
+  }
+
+  return states;
+};
 
 type Parameter = { readonly value: string; readonly quoted: boolean };
 
@@ -208,7 +270,7 @@ const parseDisposition = (header: string): ReadonlyMap<string, Parameter> | null
     }
 
     parameters.set(key, {
-      value: groups?.quoted?.replaceAll(/\\(.)/gu, "$1") ?? groups?.token ?? "",
+      value: groups?.quoted?.replaceAll(/\\(?<char>.)/gu, "$<char>") ?? groups?.token ?? "",
       quoted: groups?.quoted !== undefined,
     });
   }
@@ -225,17 +287,18 @@ const parseExtended = ({ value, quoted }: Parameter): string => {
   }
 
   const bytes = (text.match(/%..|[^%]/gu) ?? []).map((unit) =>
-    unit.length === 3 ? Number.parseInt(unit.slice(1), 16) : unit.charCodeAt(0),
+    unit.length === 3 ? Number.parseInt(unit.slice(1), 16) : (unit.codePointAt(0) ?? 0),
   );
 
   try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(bytes));
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(bytes));
   } catch {
     return `not UTF-8: ${value}`;
   }
 };
 
 const readDownload = (
+  id: string,
   status: number,
   headers: IncomingHttpHeaders,
   bytes: readonly number[],
@@ -251,37 +314,32 @@ const readDownload = (
     namedTwice: extended !== undefined,
     type: headers["content-type"] ?? "none",
     injected: "x-injected" in headers,
+    idMatches: headers["x-artifact-id"] === id,
+    length: headers["content-length"] ?? "missing",
+    sha256: String(headers["x-artifact-sha256"]),
     bytes,
   };
 };
 
-const download = async (url: string, headers: Record<string, string>): Promise<unknown> =>
-  new Promise((resolve) => {
-    const request = get(url, { headers, agent: false, timeout: 2_000 }, (response) => {
-      const chunks: Buffer[] = [];
+const download = async (id: string, url: string, headers: Record<string, string>) => {
+  const request = get(url, { headers, agent: false, signal: AbortSignal.timeout(2000) });
+  const args: readonly unknown[] = await once(request, "response");
+  const [response] = args;
 
-      response.on("data", (chunk: Buffer) => chunks.push(chunk));
-      response.on("end", () => {
-        resolve(
-          readDownload(response.statusCode ?? 0, response.headers, [...Buffer.concat(chunks)]),
-        );
-      });
-    });
+  if (!(response instanceof IncomingMessage)) {
+    throw new TypeError("Expected an HTTP response");
+  }
 
-    request.on("timeout", () => {
-      resolve("no answer");
-      request.destroy();
-    });
-    request.on("error", (error) => {
-      resolve(`failed: ${error.message}`);
-    });
-  });
+  const bytes = await buffer(response);
+
+  return readDownload(id, response.statusCode ?? 0, response.headers, [...bytes]);
+};
 
 const startWorld = async () => {
   const server = await startServer({
     port: 0,
-    logger: () => {},
-    config: { ...defaultServerConfig({}), plugins: [], port: 0 },
+    logger: () => undefined,
+    config: { ...defaultServerConfig({ ARTIFACTS_STORAGE: "memory" }), plugins: [], port: 0 },
   });
 
   const orgId = await server.service.createOrg("Downloads");
@@ -293,49 +351,64 @@ const startWorld = async () => {
     provider: "oracle",
   };
 
-  const channel = await server.service.createChannel(reader, "files", "public");
+  const sdk = new MessageLayerClient({ baseUrl: server.address, principal: reader });
 
-  return { server, reader, channel };
+  return { server, reader, sdk };
 };
 
-let world: ReturnType<typeof startWorld> | undefined;
+let world: ReturnType<typeof startWorld> | undefined = undefined;
 
-afterAll(async () => {
-  await (await world)?.server.close();
+aroundAll(async (runSuite) => {
+  try {
+    await runSuite();
+  } finally {
+    const current = await world;
+    await current?.server.close();
+  }
 });
 
 const drive = async (
   { uploads }: History,
-  observe: (checkpoint: string, value: unknown) => void,
+  observe: (checkpoint: string, value: Observation["value"]) => void,
 ): Promise<void> => {
   world ??= startWorld();
 
-  const { server, reader, channel } = await world;
-  const headers = { "x-principal": JSON.stringify(reader), "content-type": "application/json" };
+  const { server, reader, sdk } = await world;
+  const headers = { "x-principal": JSON.stringify(reader) };
+  const { channelId } = await sdk.createChannel(`files-${randomUUID()}`);
   const ids: string[] = [];
 
   for (const { name, type, bytes } of uploads) {
-    const response = await fetch(`${server.address}/v1/artifacts`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        streamId: channel,
-        streamType: "channel",
-        filename: spell(name, "text"),
-        contentType: TYPES[type].sent,
-        contentBase64: Buffer.from(bytes).toString("base64"),
-      }),
+    const artifact = await sdk.registerArtifact({
+      streamId: channelId,
+      streamType: "channel",
+      filename: spell(name, "text"),
+      contentType: TYPES[type].sent,
+      content: Uint8Array.from(bytes),
     });
-
-    const { artifact }: { artifact: { id: string } } = await response.json();
 
     ids.push(artifact.id);
   }
 
+  const listed = await sdk.listStreamArtifacts(channelId);
+
   for (const [index, id] of ids.entries()) {
+    const stored = listed.find((item) => item.id === id);
+    observe(`metadata ${index}`, {
+      filename: stored?.filename,
+      contentType: stored?.contentType,
+      size: stored?.size,
+      sha256: stored?.sha256,
+    });
+
+    const url = `${server.address}/v1/artifacts/${id}/content`;
+    observe(`node ${index}`, await download(id, url, headers));
+
+    const response = await fetch(url, { headers });
+    const bytes = new Uint8Array(await response.arrayBuffer());
     observe(
-      `download ${index}`,
-      await download(`${server.address}/v1/artifacts/${id}/content`, headers),
+      `fetch ${index}`,
+      readDownload(id, response.status, Object.fromEntries(response.headers), [...bytes]),
     );
   }
 };
@@ -347,6 +420,34 @@ const upload = (...name: readonly PieceName[]): Upload => ({
 });
 
 const constructed = [
+  {
+    name: "a leading byte order mark belongs to the filename",
+    enters: ["leading byte order mark"],
+    build: (): History => ({
+      uploads: [upload("bom", "word", "extension"), { ...upload("word"), type: "bom" }],
+    }),
+  },
+  {
+    name: "two names with the same fallback and different content",
+    enters: ["decomposed accent", "Latin-1 boundary", "literal percent escapes"],
+    build: (): History => ({
+      uploads: [
+        upload("combining", "japanese", "literal"),
+        { ...upload("combining", "emoji", "emoji", "literal"), bytes: CONTENTS[1] },
+        upload("boundary", "extension"),
+      ],
+    }),
+  },
+  {
+    name: "direction isolates collapse to ASCII before choosing the header form",
+    enters: ["only direction controls outside Latin-1"],
+    build: (): History => ({ uploads: [upload("isolate", "extension")] }),
+  },
+  {
+    name: "Latin-1 control characters in both filename forms",
+    enters: ["C1 controls"],
+    build: (): History => ({ uploads: [upload("word", "c1"), upload("c1", "japanese")] }),
+  },
   {
     name: "a Japanese name with a percent sign",
     enters: ["name outside Latin-1", "percent sign in a name that is percent-encoded"],
@@ -402,7 +503,7 @@ const constructed = [
 ];
 
 const isDownload = (value: unknown): value is Download =>
-  typeof value === "object" && value !== null && "fullName" in value;
+  Predicate.hasProperty(value, "fullName");
 
 const corrupt =
   (change: Partial<Download> | "no answer") =>
@@ -424,7 +525,7 @@ oracleProperty({
     authority: "docs/spec/http-api.md (GET /v1/artifacts/:artifactId/content), RFC 6266, RFC 8187",
     limits: "Names and types that fit into the client's header limit. One reader.",
   },
-  owns: ["src/http/download-headers.ts"],
+  owns: ["src/http/download-headers.ts", "src/core/utils.ts#sanitizeDispositionFilename"],
   histories: {
     arbitrary: historyArb,
     runs: 60,
@@ -438,6 +539,18 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a fallback used in place of the full filename",
+      law: LAW,
+      history: { constructed: "two names with the same fallback and different content" },
+      corrupt: corrupt({ fullName: "e___%2F+%20%25" }),
+    },
+    {
+      name: "rejects the digest of another artifact",
+      law: LAW,
+      history: { constructed: "two names with the same fallback and different content" },
+      corrupt: corrupt({ sha256: "0".repeat(64) }),
+    },
     {
       name: "rejects a download without an answer",
       law: LAW,

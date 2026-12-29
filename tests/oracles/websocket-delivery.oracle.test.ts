@@ -34,8 +34,12 @@ import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Arbitrary } from "fast-check";
 import { array, boolean, constant, constantFrom, oneof, record } from "fast-check";
-import { afterAll } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
+import { defaultServerConfig } from "../../src/config.js";
+import { MessageLayerClient } from "../../src/sdk/index.js";
+import { startServer } from "../../src/server-runtime.js";
+import { bootstrapOrg } from "../helpers/harness.js";
 import type { SqlDatabase } from "../../src/db.js";
 import { connect } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
@@ -50,6 +54,7 @@ type Held = "replay" | "replay answer" | "all answers";
 
 type Op =
   | { readonly op: "append"; readonly mention: boolean }
+  | { readonly op: "edit" }
   /** Redacts the latest message that isn't. */
   | { readonly op: "redact" }
   /** From `next`, the client already knows of a message that isn't there yet. */
@@ -73,6 +78,7 @@ const historyArb: Arbitrary<History> = record({
       appendArb,
       appendArb,
       appendArb,
+      record({ op: constant("edit" as const) }),
       record({ op: constant("redact" as const) }),
       record({
         op: constant("subscribe" as const),
@@ -89,7 +95,7 @@ const historyArb: Arbitrary<History> = record({
         first: constantFrom<("oldest" | "newest")[]>("oldest", "newest"),
       }),
     ),
-    { minLength: 3, maxLength: 10 },
+    { minLength: 3, maxLength: 12 },
   ),
   hangsUp: boolean(),
 });
@@ -291,6 +297,12 @@ const modelAfter = (ops: readonly Op[], hangsUp: boolean | null): Model => {
         { name: `${seq} message.appended`, seq },
         ...(op.mention ? [{ name: `${seq} mention.recorded`, seq }] : []),
       );
+    } else if (op.op === "edit") {
+      if (unredacted > 0) {
+        const seq = model.lastSeq() + 1;
+
+        model.commit({ name: `${seq} message.edited`, seq });
+      }
     } else if (op.op === "redact") {
       if (unredacted > 0) {
         const seq = model.lastSeq() + 1;
@@ -440,15 +452,17 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
       subscribing = false;
       heldEvents = 0;
     } else if (op.op === "append" || unredacted > 0) {
+      const action = { append: "message", edit: "edit", redact: "redaction" }[op.op];
+
       if (subscribing && held === "replay answer") {
-        states.add(op.op === "append" ? "message during a replay" : "redaction during a replay");
+        states.add(`${action} during a replay`);
       } else if (subscribing && held === "replay") {
-        states.add(op.op === "append" ? "message before the replay" : "redaction before the replay");
+        states.add(`${action} before the replay`);
       }
 
       heldEvents += live && held === "all answers" ? 1 : 0;
       lastSeq += 1;
-      unredacted += op.op === "append" ? 1 : -1;
+      unredacted += { edit: 0, append: 1, redact: -1 }[op.op];
 
       if (live && op.op === "append" && lastSeq === known) {
         states.add("a message the client already knows");
@@ -457,7 +471,7 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
   }
 
   if (hangsUp && subscribing) {
-    states.add("connection closed during a replay");
+    states.add(held === "all answers" ? "connection closed during stream lookup" : "connection closed during a replay");
   }
 
   return states;
@@ -716,6 +730,13 @@ const drive = async (
 
         lastSeq += 1;
         unredacted.push(appended.messageId);
+      } else if (op.op === "edit") {
+        const target = unredacted.at(-1);
+
+        if (target !== undefined) {
+          lastSeq += 1;
+          await writer.editMessage(admin, target, [{ type: "text", payload: { text: `edit-${lastSeq}` } }]);
+        }
       } else if (op.op === "redact") {
         const target = unredacted.pop();
 
@@ -760,6 +781,8 @@ const drive = async (
   } finally {
     client.terminate();
     await sockets.close();
+    await reading.dispose();
+    await writer.dispose();
     await new Promise<void>((resolve) => {
       http.close(() => {
         resolve();
@@ -779,6 +802,13 @@ const release: Op = { op: "release", first: "oldest" };
 const history = (...ops: readonly Op[]): History => ({ ops, hangsUp: false });
 
 const constructed = [
+  {
+    name: "an edit before replay and another while the next replay waits",
+    enters: ["edit before the replay", "edit during a replay"],
+    build: (): History =>
+      history(append, holdReplay, subscribe, { op: "edit" }, release, { op: "unsubscribe" },
+        holdAnswer, { op: "subscribe", from: "latest" }, { op: "edit" }, release, { op: "redact" }),
+  },
   {
     name: "a message and a redaction commit before the replay is read",
     enters: ["message before the replay", "redaction before the replay"],
@@ -847,6 +877,11 @@ const constructed = [
     build: (): History => history(append, { op: "subscribe", from: "next" }, mention, append),
   },
   {
+    name: "a connection that closes during stream lookup",
+    enters: ["connection closed during stream lookup"],
+    build: (): History => ({ ops: [append, holdAll, subscribe], hangsUp: true }),
+  },
+  {
     name: "a connection that closes during the replay",
     enters: ["connection closed during a replay"],
     build: (): History => ({ ops: [append, holdAnswer, subscribe], hangsUp: true }),
@@ -888,6 +923,12 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a missing live edit after resubscription",
+      law: LAW,
+      history: { constructed: "an edit before replay and another while the next replay waits" },
+      corrupt: changeFrames((frames) => frames.filter((frame) => frame !== "3 message.edited")),
+    },
     {
       name: "rejects an event that the replay had already",
       law: LAW,
@@ -958,4 +999,105 @@ oracleProperty({
       corrupt: corrupt("listeners", () => 1),
     },
   ],
+});
+
+const checkSdkCatchup = async () => {
+  const server = await startServer({ port: 0, config: { ...defaultServerConfig({}), plugins: [] } });
+  const gate = createGate(server.db);
+  const reading = new MessageLayer(gate.slow, { bus: server.bus });
+  const sockets = attachWebSocketServer(server.httpServer, reading, server.bus);
+
+  try {
+    const { admin } = await bootstrapOrg(server.service);
+    const client = new MessageLayerClient({ baseUrl: server.address, principal: admin });
+    const { channelId } = await client.createChannel("catchup", "private");
+
+    const post = async (idempotencyKey: string, mentionCount = 0) =>
+      client.appendMessage({
+        streamId: channelId,
+        streamType: "channel",
+        idempotencyKey,
+        parts: [
+          { type: "text", payload: { text: idempotencyKey } },
+          ...Array.from({ length: mentionCount }, () => ({
+            type: "mention" as const,
+            payload: { actorId: admin.actorId },
+          })),
+        ],
+      });
+
+    await post("first", 198);
+    await post("boundary", 1);
+    await post("second page");
+
+    const first = await client.listStreamEvents(channelId);
+
+    expect(first).toHaveLength(201);
+    expect(first.map(({ streamSeq }) => streamSeq)).toStrictEqual([...Array.from({ length: 199 }, () => 1), 2, 2]);
+
+    const appends = first.flatMap(({ type, streamSeq }) => type === "message.appended" ? [streamSeq] : []);
+
+    const mentions = first.flatMap(({ type, payload, streamSeq }) =>
+      type === "mention.recorded" ? [JSON.stringify([streamSeq, payload.partIndex])] : [],
+    );
+
+    expect(appends).toStrictEqual([1, 2]);
+    expect(new Set(mentions)).toStrictEqual(new Set([
+      ...Array.from({ length: 198 }, (_, i) => JSON.stringify([1, i + 1])),
+      JSON.stringify([2, 1]),
+    ]));
+
+    const second = await client.listStreamEvents(channelId, { fromSeq: first.at(-1)?.streamSeq ?? 0 });
+
+    expect(second.map(({ streamSeq }) => streamSeq)).toStrictEqual([3]);
+
+    await post("between transports");
+
+    gate.hold("replay answer");
+    const received: string[] = [];
+    const errors: Error[] = [];
+
+    const socket = client.subscribe(channelId, {
+      fromSeq: second.at(-1)?.streamSeq ?? 0,
+      onEvent: ({ type, streamSeq }) => {
+        received.push(`${streamSeq} ${type}`);
+      },
+      onError: (error) => {
+        errors.push(error);
+      },
+    });
+
+    try {
+      await expect.poll(gate.isHoldingBack).toBe(true);
+
+      await post("while replay waits", 1);
+      await gate.release("oldest", setImmediate);
+      await post("live");
+
+      await expect.poll(() => received.at(-1)).toBe("6 message.appended");
+      expect(errors).toStrictEqual([]);
+
+      return inSeqOrder(received);
+    } finally {
+      socket.close();
+      await gate.release("oldest", setImmediate);
+    }
+  } finally {
+    await sockets.close();
+    await reading.dispose();
+    await server.close();
+  }
+};
+
+describe("SDK catch-up", () => {
+  it("resumes after a shared position across HTTP pages and a live write during WS replay", async () => {
+    const frames = await checkSdkCatchup();
+
+    expect(frames).toStrictEqual([
+      "4 message.appended",
+      "5 message.appended",
+      "5 mention.recorded",
+      "6 message.appended",
+    ]);
+  });
 });

@@ -20,17 +20,17 @@
  *
  * The histories build each part from the actor, the command and the owner it means, and wrap them in
  * whitespace and unusual text, so the model knows the targets without parsing anything. Not here:
- * what an append refuses, redaction (unread-query-privacy.oracle.test.ts), and concurrent starts.
+ * what an append refuses and concurrent starts.
  */
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Arbitrary } from "fast-check";
-import { array, constant, constantFrom, oneof, record } from "fast-check";
+import { array, boolean, constant, constantFrom, oneof, record } from "fast-check";
 import { Pool } from "pg";
 import { afterAll } from "vitest";
 import { createPostgresDatabaseFromPool } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
-import { MessageLayer } from "../../src/service.js";
+import { MessageLayer, ValidationError } from "../../src/service.js";
 import type { MessagePart, Principal } from "../../src/types.js";
 import { startLocalPostgresServer } from "../helpers/pg-wire-pglite.js";
 
@@ -57,6 +57,10 @@ type Part =
 
 type History = {
   readonly messages: readonly (readonly Part[])[];
+  /** Edit or redact the first message before startup. */
+  readonly edit?: readonly Part[];
+  readonly redact?: boolean;
+  readonly replaceCommand?: boolean;
   /** The targets that are gone when the server starts. */
   readonly lost: "all" | "of the first part" | "none";
 };
@@ -77,9 +81,12 @@ const partArb: Arbitrary<Part> = oneof(
 );
 
 const historyArb: Arbitrary<History> = record({
-  messages: array(array(partArb, { minLength: 1, maxLength: 4 }), { minLength: 1, maxLength: 4 }),
+  messages: array(array(partArb, { minLength: 1, maxLength: 502 }), { minLength: 1, maxLength: 4 }),
+  edit: array(partArb, { minLength: 1, maxLength: 4 }),
+  redact: boolean(),
+  replaceCommand: boolean(),
   lost: constantFrom<History["lost"][]>("all", "all", "of the first part", "none"),
-});
+}, { requiredKeys: ["messages", "lost"] });
 
 const targetOf = (part: Part): string | null => {
   if (part.kind === "text") {
@@ -95,25 +102,46 @@ const targetOf = (part: Part): string | null => {
     : `unregistered ${part.name}`;
 };
 
-const targetsOf = ({ messages }: History): string[] =>
+const targetsOf = (messages: History["messages"]): string[] =>
   messages.flatMap((parts, message) =>
     parts.flatMap((part, index) => {
       const target = targetOf(part);
 
       return target === null ? [] : [`${message}.${index}: ${target}`];
     }),
-  );
+  ).toSorted();
+
+const model = ({ messages, edit, redact }: History) => {
+  const first = messages[0]!;
+  const refused = [...first, ...(edit ?? [])].some((part) => part.kind === "command");
+  const current = redact ? [] : refused ? first : edit ?? first;
+  const remaining = [current, ...messages.slice(1)];
+
+  return {
+    appended: targetsOf(messages),
+    edit: edit === undefined ? "none" : refused ? "invalid" : "accepted",
+    stored: targetsOf(remaining),
+    targeted: remaining.flatMap((parts, index) =>
+      parts.some((part) => part.kind === "mention" || targetOf(part) === "deploy of the bot")
+        ? [index]
+        : [],
+    ),
+  };
+};
 
 const check = (
   _history: History,
   trace: readonly Observation[],
-  targets: readonly string[],
+  targets: ReturnType<typeof model>,
 ): Verdict => {
   const expected: readonly (readonly [string, unknown])[] = [
     ["appended", "accepted"],
-    ["targets after the append", targets],
+    ["targets after the append", targets.appended],
+    ["edit", targets.edit],
+    ["targets before loss", targets.stored],
     ["start", "started"],
-    ["targets after the start", targets],
+    ["targets after the start", targets.stored],
+    ["messages targeting the original bot", targets.targeted],
     ["ids of the targets that were there", "kept"],
   ];
 
@@ -129,11 +157,30 @@ const check = (
   return pass;
 };
 
-const reached = ({ messages, lost }: History): Set<string> => {
-  const parts = messages.flat();
+const reached = ({ messages, lost, edit, redact, replaceCommand }: History): Set<string> => {
+  const first = messages[0]!;
+  const editable = ![...first, ...(edit ?? [])].some(({ kind }) => kind === "command");
+  const current = redact ? [] : editable ? edit ?? first : first;
+  const parts = [...current, ...messages.slice(1).flat()];
   const states = new Set<string>();
   const allLost = lost === "all";
   const refusedByJsonb = (odd: OddText) => /[\0\p{Cs}]/u.test(odd);
+
+  if (allLost && current.filter(({ kind }) => kind !== "text").length > 500) {
+    states.add("one message spans two backfill pages");
+  }
+
+  if (allLost && edit && editable && !redact && current.some(({ kind }) => kind === "mention")) {
+    states.add("edited mentions at startup");
+  }
+
+  if (redact && first.some(({ kind }) => kind !== "text")) {
+    states.add("redacted target at startup");
+  }
+
+  if (allLost && replaceCommand && parts.some((part) => targetOf(part) === "deploy of the bot")) {
+    states.add("lost invocation after command ownership changed");
+  }
 
   if (allLost && parts.some((part) => part.kind === "mention" && refusedByJsonb(part.odd))) {
     states.add("lost mention with text that jsonb refuses");
@@ -151,13 +198,13 @@ const reached = ({ messages, lost }: History): Set<string> => {
     states.add("lost target in unusual whitespace");
   }
 
-  if (allLost && messages.some((message) => message.filter(({ kind }) => kind === "command").length > 1)) {
+  if (allLost && [current, ...messages.slice(1)].some((message) => message.filter(({ kind }) => kind === "command").length > 1)) {
     states.add("lost commands of one message");
   }
 
   if (
     lost === "of the first part" &&
-    messages.some(([first, ...rest]) => first?.kind !== "text" && rest.some(({ kind }) => kind !== "text"))
+    [current, ...messages.slice(1)].some(([first, ...rest]) => first?.kind !== "text" && rest.some(({ kind }) => kind !== "text"))
   ) {
     states.add("message that lost one of its targets");
   }
@@ -276,6 +323,31 @@ const drive = async (
     observe("appended", "accepted");
     observe("targets after the append", await targets());
 
+    const first = messageIds[0]!;
+
+    if (history.edit === undefined) {
+      observe("edit", "none");
+    } else {
+      const parts = history.edit.map((part) => toMessagePart(part, bot.actorId));
+
+      observe("edit", await service.editMessage(admin, first, parts).then(
+        () => "accepted",
+        (error: unknown) => error instanceof ValidationError ? "invalid" : String(error),
+      ));
+    }
+
+    if (history.redact) {
+      await service.redactMessage(admin, first);
+    }
+
+    if (history.replaceCommand) {
+      await service.deleteCommand(bot, commandId);
+      const replacement = await service.registerCommand(admin, { name: "deploy" });
+      await service.resolvePermissionRequest(admin, replacement.requestId, true);
+    }
+
+    observe("targets before loss", await targets());
+
     if (history.lost !== "none") {
       await db.query(
         `DELETE FROM message_targets WHERE org_id=? ${history.lost === "all" ? "" : "AND part_index=0"}`,
@@ -293,6 +365,9 @@ const drive = async (
       ),
     );
     observe("targets after the start", await targets());
+    const queried = await service.queryMessages(bot, { targetActorId: bot.actorId, includeRedacted: true });
+
+    observe("messages targeting the original bot", queried.messages.map(({ id }) => messageIds.indexOf(id)));
 
     const restored = new Set(await targetIds());
 
@@ -301,6 +376,7 @@ const drive = async (
       present.every((id) => restored.has(id)) ? "kept" : "changed",
     );
   } finally {
+    await service.dispose();
     // The next history starts on the same database.
     await db.query(
       "DELETE FROM message_parts WHERE message_id IN (SELECT id FROM messages WHERE org_id=?)",
@@ -318,6 +394,48 @@ const command = (
 ): Part => ({ kind: "command", name, owner, padding, odd });
 
 const constructed = [
+  {
+    name: "a command and a mention on opposite sides of the 500-part boundary",
+    enters: ["one message spans two backfill pages"],
+    build: (): History => ({
+      messages: [[
+        ...Array.from({ length: 499 }, () => mention("two\nlines")),
+        command("deploy", "\u0000"),
+        mention("\uD800"),
+        command("status", "two\nlines"),
+      ]],
+      lost: "all",
+    }),
+  },
+  {
+    name: "an edit moves a mention and adds another",
+    enters: ["edited mentions at startup"],
+    build: (): History => ({
+      messages: [[mention("\u0000")]],
+      edit: [{ kind: "text", odd: "two\nlines" }, mention("\uD800"), mention("\u0000")],
+      lost: "all",
+    }),
+  },
+  {
+    name: "a redacted edit leaves only its neighbor's targets",
+    enters: ["redacted target at startup"],
+    build: (): History => ({
+      messages: [[mention("\u0000")], [command("deploy", "\u0000")]],
+      edit: [mention("two\nlines"), mention("\uD800")],
+      redact: true,
+      lost: "all",
+    }),
+  },
+  {
+    name: "an invocation retains its owner after a refused edit and a replacement",
+    enters: ["lost invocation after command ownership changed"],
+    build: (): History => ({
+      messages: [[command("deploy", "\u0000")]],
+      edit: [mention("\u0000")],
+      replaceCommand: true,
+      lost: "all",
+    }),
+  },
   {
     name: "a mention whose label has a NUL",
     enters: ["lost mention with text that jsonb refuses"],
@@ -384,7 +502,7 @@ oracleProperty({
       "The server starts on every message it has accepted, and after a start the targets of each message are the ones its parts name.",
     authority:
       "docs/spec/http-api.md (GET /v1/messages, POST /v1/messages), src/message-targets-backfill.ts",
-    limits: "One start at a time. No redacted messages and no parts that an append refuses.",
+    limits: "One start at a time. Only parts that an append accepts.",
   },
   owns: ["src/message-targets-backfill.ts"],
   histories: {
@@ -395,11 +513,17 @@ oracleProperty({
     constructed,
     bases: 1,
   },
-  model: targetsOf,
+  model,
   reached,
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a target restored from the history of a redacted message",
+      law: LAW,
+      history: { constructed: "a redacted edit leaves only its neighbor's targets" },
+      corrupt: corrupt("messages targeting the original bot", [0, 1]),
+    },
     {
       name: "rejects a start that fails",
       law: LAW,

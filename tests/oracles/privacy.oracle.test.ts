@@ -2,7 +2,8 @@ import { array, constant, constantFrom, integer, oneof, record } from "fast-chec
 import type { Arbitrary } from "fast-check";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Observation } from "@tanstack/oracles";
-import { Result, Schema } from "effect";
+import { Array as Arr, Order, Result, Schema } from "effect";
+import { afterAll } from "vitest";
 import { createServiceHarness } from "../helpers/harness.js";
 import { createApp, NotFoundError, PermissionError, ValidationError } from "../../src/index.js";
 import type { MessageLayer, Principal } from "../../src/index.js";
@@ -16,6 +17,7 @@ type PrivacyStep =
   | { kind: "addMember"; channelIdx: number; target: "aMember" | "aOutsider" }
   | { kind: "removeMember"; caller: "aAdmin" | "bAdmin"; channelIdx: number; target: "aMember" | "aOutsider" }
   | { kind: "createThread"; caller: "aAdmin" | "aMember" | "aOutsider" | "bAdmin"; channelIdx: number; visibility: Visibility }
+  | { kind: "listChannels"; caller: CallerKey }
   | { kind: "listChannelMembers"; caller: CallerKey; channelIdx: number }
   | { kind: "listThreads"; caller: CallerKey; channelIdx: number }
   | { kind: "appendMessage"; caller: "aAdmin" | "aMember" | "aOutsider"; target: "channel" | "thread"; idx: number; text: string }
@@ -38,12 +40,14 @@ type ObservedStep = {
   step: number;
   kind: PrivacyStep["kind"];
   outcome: StepOutcome;
+  rows?: readonly string[];
 };
 
 const ObservedStepSchema = Schema.Struct({
   step: Schema.Finite,
   kind: Schema.String,
   outcome: Schema.Literals(["ok", "denied", "not_found", "validation"]),
+  rows: Schema.String.pipe(Schema.Array, Schema.optional),
 });
 
 type ModelChannel = {
@@ -67,6 +71,13 @@ const createChannelStepArb: Arbitrary<PrivacyStep> = record({
 
 const stepArb: Arbitrary<PrivacyStep> = oneof(
   { weight: 3, arbitrary: createChannelStepArb },
+  {
+    weight: 2,
+    arbitrary: record({
+      kind: constant("listChannels" as const),
+      caller: constantFrom("aAdmin" as const, "aMember" as const, "aOutsider" as const, "bAdmin" as const, "ghostA" as const),
+    }),
+  },
   {
     weight: 2,
     arbitrary: record({
@@ -191,7 +202,7 @@ const stepArb: Arbitrary<PrivacyStep> = oneof(
 );
 
 const historyArb: Arbitrary<PrivacyHistory> = record({
-  steps: array(stepArb, { minLength: 1, maxLength: 10 }),
+  steps: array(stepArb, { minLength: 1, maxLength: 20 }),
 });
 
 const callerOrg = (caller: string): "A" | "B" => (caller === "bAdmin" ? "B" : "A");
@@ -248,6 +259,8 @@ type ModelState = {
   channels: ModelChannel[];
   threads: ModelThread[];
   registeredCommands: Set<string>;
+  messages: Map<string, { actor: string; text: string }[]>;
+  cursors: Map<string, number>;
 };
 
 type StreamReadTarget = {
@@ -374,6 +387,7 @@ const evaluateMemberMutation = (
 const evaluatePrivacyStep = (state: ModelState, step: PrivacyStep): StepOutcome => {
   switch (step.kind) {
     case "createChannel": {
+      state.messages.set(`channel:${state.channels.length}`, [{ actor: step.actor, text: "seed" }]);
       state.channels.push({
         org: callerOrg(step.actor),
         visibility: step.visibility,
@@ -392,6 +406,10 @@ const evaluatePrivacyStep = (state: ModelState, step: PrivacyStep): StepOutcome 
       return evaluateCreateThread(state, step);
     }
 
+    case "listChannels": {
+      return isRealOrgActor(step.caller) ? "ok" : "denied";
+    }
+
     case "listChannelMembers":
     case "listThreads":
     case "listArtifacts":
@@ -404,7 +422,22 @@ const evaluatePrivacyStep = (state: ModelState, step: PrivacyStep): StepOutcome 
     case "subscribe":
     case "updateCursor":
     case "getCursor": {
-      return evaluateStreamRead(state, step);
+      const outcome = evaluateStreamRead(state, step);
+
+      if (outcome === "ok") {
+        const key = `${step.target}:${step.idx}`;
+
+        if (step.kind === "appendMessage") {
+          const messages = state.messages.get(key) ?? [];
+
+          messages.push({ actor: step.caller, text: step.text });
+          state.messages.set(key, messages);
+        } else if (step.kind === "updateCursor") {
+          state.cursors.set(`${step.caller}:${key}`, step.seq);
+        }
+      }
+
+      return outcome;
     }
 
     case "registerCommand": {
@@ -421,11 +454,67 @@ const evaluatePrivacyStep = (state: ModelState, step: PrivacyStep): StepOutcome 
   }
 };
 
+const sorted = Arr.sort(Order.String);
+
+const visibleRows = (state: ModelState, step: PrivacyStep): readonly string[] | undefined => {
+  switch (step.kind) {
+    case "listChannels": {
+      return sorted(state.channels.flatMap((channel, i) =>
+        canReadChannel(channel, step.caller) ? [`${i}:${channel.visibility}`] : [],
+      ));
+    }
+
+    case "listThreads": {
+      return sorted(state.threads.flatMap((thread, i) =>
+        thread.channelIdx === step.channelIdx && canReadThread(state.channels, thread, step.caller)
+          ? [`${i}:${thread.effectiveVisibility}`]
+          : [],
+      ));
+    }
+
+    case "listChannelMembers": {
+      const members = state.channels.at(step.channelIdx)?.members ?? [];
+
+      return sorted([...members]);
+    }
+
+    case "listMessages":
+    case "subscribe": {
+      const messages = state.messages.get(`${step.target}:${step.idx}`) ?? [];
+
+      return messages.map(({ actor, text }, i) =>
+        step.kind === "subscribe" ? `message.appended:${i + 1}:${actor}` : `${i + 1}:${actor}:${text}`,
+      );
+    }
+
+    case "getCursor": {
+      const seq = state.cursors.get(`${step.caller}:${step.target}:${step.idx}`);
+
+      return seq === undefined ? [] : [`${seq}:${seq}`];
+    }
+
+    case "createChannel":
+    case "createThread":
+    case "appendMessage":
+    case "addMember":
+    case "removeMember":
+    case "listArtifacts":
+    case "registerCommand":
+    case "listCommands":
+    case "updateCursor":
+    case "readPermissionRequests": {
+      return undefined;
+    }
+  }
+};
+
 const runPrivacyModel = (plan: PrivacyHistory): readonly ObservedStep[] => {
   const state: ModelState = {
     channels: [],
     threads: [],
     registeredCommands: new Set<string>(),
+    messages: new Map(),
+    cursors: new Map(),
   };
 
   const expected: ObservedStep[] = [];
@@ -434,7 +523,10 @@ const runPrivacyModel = (plan: PrivacyHistory): readonly ObservedStep[] => {
     const step = plan.steps.at(i);
 
     if (step !== undefined) {
-      expected.push({ step: i, kind: step.kind, outcome: evaluatePrivacyStep(state, step) });
+      const outcome = evaluatePrivacyStep(state, step);
+      const rows = outcome === "ok" ? visibleRows(state, step) : undefined;
+
+      expected.push({ step: i, kind: step.kind, outcome, rows });
     }
   }
 
@@ -460,6 +552,7 @@ type PrivacyDriverState = {
   threadIds: string[];
   msgCounter: number;
   markReach: (state: string) => void;
+  actorName: (id: string) => string;
 };
 
 const streamIdFor = (
@@ -593,7 +686,7 @@ const executeChannelQueryStep = async (
     PrivacyStep,
     { kind: "listChannelMembers" | "listThreads" | "listArtifacts" | "registerCommand" | "listCommands" }
   >,
-): Promise<void> => {
+): Promise<readonly string[] | undefined> => {
   const existing = state.channelIds.at(step.channelIdx);
   const cid = existing ?? "missing-channel";
 
@@ -602,15 +695,19 @@ const executeChannelQueryStep = async (
       state.markReach("non-org-actor-public-read");
     }
 
-    await state.service.listChannelMembers(state.principals[step.caller], cid);
+    const members = await state.service.listChannelMembers(state.principals[step.caller], cid);
 
-    return;
+    return sorted(members.map(({ actorId }) => state.actorName(actorId)));
   }
 
   if (step.kind === "listThreads") {
-    await state.service.listThreads(state.principals[step.caller], cid);
+    const threads = await state.service.listThreads(state.principals[step.caller], cid);
 
-    return;
+    if (threads.length === 1 && state.threadIds.length === 2) {
+      state.markReach("filtered thread list");
+    }
+
+    return sorted(threads.map(({ id, visibility }) => `${state.threadIds.indexOf(id)}:${visibility}`));
   }
 
   if (step.kind === "listArtifacts") {
@@ -634,13 +731,15 @@ const executeChannelQueryStep = async (
   }
 
   await state.service.listCommands(state.principals[step.caller], cid);
+
+  return undefined;
 };
 
 const executePrivacyStep = async (
   state: PrivacyDriverState,
   step: PrivacyStep,
   stepIndex: number,
-): Promise<void> => {
+): Promise<readonly string[] | undefined> => {
   switch (step.kind) {
     case "createChannel":
     case "addMember":
@@ -656,9 +755,13 @@ const executePrivacyStep = async (
     case "listArtifacts":
     case "registerCommand":
     case "listCommands": {
-      await executeChannelQueryStep(state, step);
+      return executeChannelQueryStep(state, step);
+    }
 
-      return;
+    case "listChannels": {
+      const channels = await state.service.listChannels(state.principals[step.caller]);
+
+      return sorted(channels.map(({ id, visibility }) => `${state.channelIds.indexOf(id)}:${visibility}`));
     }
 
     case "appendMessage": {
@@ -674,23 +777,33 @@ const executePrivacyStep = async (
     }
 
     case "listMessages": {
-      await state.service.listMessages(
+      const messages = await state.service.listMessages(
         state.principals[step.caller],
         streamIdFor(state, step.target, step.idx),
         { streamType: step.target },
       );
 
-      return;
+      return messages.map(({ streamSeq, actorId, parts }) => {
+        const text = parts[0]?.payload.text;
+
+        return `${streamSeq}:${state.actorName(actorId)}:${Schema.is(Schema.String)(text) ? text : "missing"}`;
+      });
     }
 
     case "subscribe": {
-      await state.service.subscribe(
+      const events = await state.service.subscribe(
         state.principals[step.caller],
         streamIdFor(state, step.target, step.idx),
         { streamType: step.target, fromSeq: 0 },
       );
 
-      return;
+      if (step.caller === "aMember" && events.length === 2) {
+        state.markReach("member replay");
+      }
+
+      return events.map(({ type, streamSeq, payload }) =>
+        `${type}:${streamSeq}:${state.actorName(Schema.is(Schema.String)(payload.actorId) ? payload.actorId : "missing")}`,
+      );
     }
 
     case "updateCursor": {
@@ -713,16 +826,18 @@ const executePrivacyStep = async (
     }
 
     case "getCursor": {
-      await state.service.getCursor(
+      const cursor = await state.service.getCursor(
         state.principals[step.caller],
         streamIdFor(state, step.target, step.idx),
       );
 
-      return;
+      return cursor === null ? [] : [`${cursor.lastSeenSeq}:${cursor.lastAckSeq}`];
     }
 
     case "readPermissionRequests": {
       await executeReadPermissionRequests(state, step.caller);
+
+      return undefined;
     }
   }
 };
@@ -746,11 +861,21 @@ const corruptPrivacyOutcomes = (trace: readonly Observation[]): Observation[] =>
     return { ...obs, value: updated };
   });
 
+// A fresh pair of orgs isolates each history on the same PGlite instance.
+let harness: ReturnType<typeof createServiceHarness> | undefined = undefined;
+
+afterAll(async () => {
+  const world = await harness;
+
+  await world?.service.dispose();
+  await world?.close();
+});
+
 oracleProperty({
   id: "ml-privacy-isolation",
   law: {
     statement:
-      "For every sequence of org, channel, thread, membership, message, cursor, artifact, command, and permission-request operations, principals outside the org and non-members of private streams are denied on every read and write, and private channels cannot host public threads.",
+      "For every sequence of org, channel, thread, membership, message, cursor, artifact, command, and permission-request operations, principals outside the org and non-members of private streams are denied on every read and write, private channels cannot host public threads, and discovery, history, replay and cursors follow current membership and actor identity.",
     authority: "docs/spec/authorization.md, docs/spec/errors.md, docs/spec/events.md",
     limits: "In-process PGlite driver covering core MessageLayer service boundaries.",
   },
@@ -766,8 +891,58 @@ oracleProperty({
       "non-member-cursor-access",
       "non-member-command-access",
       "outsider-permission-request-read",
+      "filtered thread list",
+      "member replay",
     ],
     constructed: [
+      {
+        name: "private thread discovery follows membership in a public channel",
+        enters: ["filtered thread list"],
+        build: () => ({
+          steps: [
+            { kind: "createChannel", actor: "aAdmin", visibility: "public", name: "general" },
+            { kind: "createThread", caller: "aAdmin", channelIdx: 0, visibility: "public" },
+            { kind: "createThread", caller: "aAdmin", channelIdx: 0, visibility: "private" },
+            { kind: "listThreads", caller: "aMember", channelIdx: 0 },
+            { kind: "addMember", channelIdx: 0, target: "aMember" },
+            { kind: "listThreads", caller: "aMember", channelIdx: 0 },
+            { kind: "listThreads", caller: "aOutsider", channelIdx: 0 },
+            { kind: "listChannelMembers", caller: "aMember", channelIdx: 0 },
+            { kind: "removeMember", caller: "aAdmin", channelIdx: 0, target: "aMember" },
+            { kind: "listThreads", caller: "aMember", channelIdx: 0 },
+            { kind: "listChannelMembers", caller: "aMember", channelIdx: 0 },
+            { kind: "listMessages", caller: "aMember", target: "thread", idx: 0 },
+            { kind: "listMessages", caller: "aMember", target: "thread", idx: 1 },
+          ],
+        }),
+      },
+      {
+        name: "rejoining restores private history and the member's own cursor",
+        enters: ["member replay"],
+        build: () => ({
+          steps: [
+            { kind: "createChannel", actor: "aAdmin", visibility: "private", name: "secret" },
+            { kind: "addMember", channelIdx: 0, target: "aMember" },
+            { kind: "createThread", caller: "aMember", channelIdx: 0, visibility: "private" },
+            { kind: "appendMessage", caller: "aMember", target: "thread", idx: 0, text: "hi" },
+            { kind: "updateCursor", caller: "aMember", target: "thread", idx: 0, seq: 1 },
+            { kind: "getCursor", caller: "aAdmin", target: "thread", idx: 0 },
+            { kind: "listChannels", caller: "aMember" },
+            { kind: "removeMember", caller: "aAdmin", channelIdx: 0, target: "aMember" },
+            { kind: "listChannels", caller: "aMember" },
+            { kind: "appendMessage", caller: "aMember", target: "thread", idx: 0, text: "hi" },
+            { kind: "appendMessage", caller: "aAdmin", target: "thread", idx: 0, text: "secret note" },
+            { kind: "subscribe", caller: "aMember", target: "thread", idx: 0 },
+            { kind: "listMessages", caller: "aMember", target: "thread", idx: 0 },
+            { kind: "updateCursor", caller: "aMember", target: "thread", idx: 0, seq: 2 },
+            { kind: "getCursor", caller: "aMember", target: "thread", idx: 0 },
+            { kind: "addMember", channelIdx: 0, target: "aMember" },
+            { kind: "getCursor", caller: "aMember", target: "thread", idx: 0 },
+            { kind: "listMessages", caller: "aMember", target: "thread", idx: 0 },
+            { kind: "subscribe", caller: "aMember", target: "thread", idx: 0 },
+          ],
+        }),
+      },
       {
         name: "non-org actor reads public channel streams",
         enters: ["non-org-actor-public-read"],
@@ -843,105 +1018,105 @@ oracleProperty({
   },
   model: (plan) => runPrivacyModel(plan),
   driver: async (plan, observe) => {
-    const { service, close } = await createServiceHarness();
+    harness ??= createServiceHarness();
 
-    try {
-      const orgA = await service.createOrg("OrgA");
-      const orgB = await service.createOrg("OrgB");
+    const { service } = await harness;
 
-      const aAdminId = await service.createActor(orgA, "human", "aAdmin");
-      const aMemberId = await service.createActor(orgA, "human", "aMember");
-      const aOutsiderId = await service.createActor(orgA, "human", "aOutsider");
-      const bAdminId = await service.createActor(orgB, "human", "bAdmin");
+    const orgA = await service.createOrg("OrgA");
+    const orgB = await service.createOrg("OrgB");
 
-      const principals: PrincipalMap = {
-        aAdmin: {
-          actorId: aAdminId,
-          orgId: orgA,
-          scopes: ["channel:create", "channel:admin", "thread:create", "message:append", "grant:create", "audit:read"],
-          provider: "oracle",
-        },
-        aMember: {
-          actorId: aMemberId,
-          orgId: orgA,
-          scopes: ["thread:create", "message:append"],
-          provider: "oracle",
-        },
-        aOutsider: {
-          actorId: aOutsiderId,
-          orgId: orgA,
-          scopes: ["thread:create", "message:append"],
-          provider: "oracle",
-        },
-        bAdmin: {
-          actorId: bAdminId,
-          orgId: orgB,
-          scopes: ["channel:create", "channel:admin", "thread:create", "message:append", "grant:create"],
-          provider: "oracle",
-        },
-        ghostA: {
-          actorId: "ghost-actor-not-in-org",
-          orgId: orgA,
-          scopes: [],
-          provider: "oracle",
-        },
-      };
+    const aAdminId = await service.createActor(orgA, "human", "aAdmin");
+    const aMemberId = await service.createActor(orgA, "human", "aMember");
+    const aOutsiderId = await service.createActor(orgA, "human", "aOutsider");
+    const bAdminId = await service.createActor(orgB, "human", "bAdmin");
 
-      const memberReqId = await service.createPermissionRequest(
-        principals.aMember,
-        "message:append",
-        "channel",
-        "private-ref",
-        { secretPreview: "confidential payload" },
-      );
+    const principals: PrincipalMap = {
+      aAdmin: {
+        actorId: aAdminId,
+        orgId: orgA,
+        scopes: ["channel:create", "channel:admin", "thread:create", "message:append", "grant:create", "audit:read"],
+        provider: "oracle",
+      },
+      aMember: {
+        actorId: aMemberId,
+        orgId: orgA,
+        scopes: ["thread:create", "message:append"],
+        provider: "oracle",
+      },
+      aOutsider: {
+        actorId: aOutsiderId,
+        orgId: orgA,
+        scopes: ["thread:create", "message:append"],
+        provider: "oracle",
+      },
+      bAdmin: {
+        actorId: bAdminId,
+        orgId: orgB,
+        scopes: ["channel:create", "channel:admin", "thread:create", "message:append", "grant:create"],
+        provider: "oracle",
+      },
+      ghostA: {
+        actorId: "ghost-actor-not-in-org",
+        orgId: orgA,
+        scopes: [],
+        provider: "oracle",
+      },
+    };
 
-      const state: PrivacyDriverState = {
-        service,
-        principals,
-        aMemberId,
-        aOutsiderId,
-        memberReqId,
-        channelIds: [],
-        parentMessageByChannel: new Map<string, string>(),
-        threadIds: [],
-        msgCounter: 0,
-        markReach: (name) => {
-          observe("reach", name);
-        },
-      };
+    const memberReqId = await service.createPermissionRequest(
+      principals.aMember,
+      "message:append",
+      "channel",
+      "private-ref",
+      { secretPreview: "confidential payload" },
+    );
 
-      const observed: ObservedStep[] = [];
+    const state: PrivacyDriverState = {
+      service,
+      principals,
+      aMemberId,
+      aOutsiderId,
+      memberReqId,
+      channelIds: [],
+      parentMessageByChannel: new Map<string, string>(),
+      threadIds: [],
+      msgCounter: 0,
+      actorName: (id) => Object.entries(principals).find(([, actor]) => actor.actorId === id)?.[0] ?? "unknown",
+      markReach: (name) => {
+        observe("reach", name);
+      },
+    };
 
-      for (let i = 0; i < plan.steps.length; i += 1) {
-        const step = plan.steps.at(i);
+    const observed: ObservedStep[] = [];
 
-        if (step === undefined) {
-          continue;
-        }
+    for (let i = 0; i < plan.steps.length; i += 1) {
+      const step = plan.steps.at(i);
 
-        let outcome: StepOutcome = "ok";
-
-        try {
-          await executePrivacyStep(state, step, i);
-        } catch (error) {
-          if (error instanceof PermissionError) {
-            outcome = "denied";
-          } else if (error instanceof NotFoundError) {
-            outcome = "not_found";
-          } else if (error instanceof ValidationError) {
-            outcome = "validation";
-          } else {
-            throw error;
-          }
-        }
-
-        observed.push({ step: i, kind: step.kind, outcome });
+      if (step === undefined) {
+        continue;
       }
 
-      observe("outcomes", observed);
-    } finally {
-      await close();
+      let outcome: StepOutcome = "ok";
+      let rows: readonly string[] | undefined = undefined;
+
+      try {
+        rows = await executePrivacyStep(state, step, i);
+      } catch (error) {
+        if (error instanceof PermissionError) {
+          outcome = "denied";
+        } else if (error instanceof NotFoundError) {
+          outcome = "not_found";
+        } else if (error instanceof ValidationError) {
+          outcome = "validation";
+        } else {
+          throw error;
+        }
+      }
+
+      observed.push({ step: i, kind: step.kind, outcome, rows });
     }
+
+    observe("outcomes", observed);
   },
   check: (_plan, observations, expected) => {
     const actual = observations.find((o) => o.checkpoint === "outcomes")?.value;
@@ -949,6 +1124,29 @@ oracleProperty({
     return differs("outcomes", "ml-privacy-isolation", actual, expected) ?? pass;
   },
   calibrations: [
+    {
+      name: "rejects a private thread left in the list after removal",
+      law: "ml-privacy-isolation",
+      history: { constructed: "private thread discovery follows membership in a public channel" },
+      corrupt: (trace) => trace.map((obs) => {
+        if (obs.checkpoint !== "outcomes") {
+          return obs;
+        }
+
+        const steps = Schema.decodeUnknownResult(Schema.Array(ObservedStepSchema))(obs.value);
+
+        if (Result.isFailure(steps)) {
+          return obs;
+        }
+
+        const rows = [...steps.success];
+        const last = rows.map(({ kind }) => kind).lastIndexOf("listThreads");
+
+        rows[last] = { ...rows[last], rows: ["0:public", "1:private"] };
+
+        return { ...obs, value: rows };
+      }),
+    },
     {
       name: "rejects leaked private outcome",
       law: "ml-privacy-isolation",

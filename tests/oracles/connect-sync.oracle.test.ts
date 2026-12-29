@@ -31,7 +31,7 @@ import { createServer } from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { oracleProperty, pass, violation } from "@tanstack/oracles";
-import { Schema } from "effect";
+import { Predicate, Schema } from "effect";
 import type { Arbitrary } from "fast-check";
 import { array, constant, constantFrom, nat, oneof, option, record } from "fast-check";
 import { afterAll } from "vitest";
@@ -116,6 +116,7 @@ const historyArb: Arbitrary<History> = record({
 const STATES = {
   busy: "the peer is busy",
   requestLost: "a request gets lost",
+  retried: "a post that arrived is sent again after a lost answer",
   changedUnheard: "a message changes after its answer got lost",
   changedDuringSend: "a message changes while it is being sent",
   twoHosts: "the other host flushes during a delivery",
@@ -300,6 +301,10 @@ const deliver = async (
   const accepted = answer.status === 200 && message !== undefined ? sent : undefined;
 
   if (accepted !== undefined) {
+    if (accepted.arrivedText !== null && !accepted.isHeard) {
+      current.reach(STATES.retried);
+    }
+
     accepted.arrivedText ??= text;
   }
 
@@ -744,6 +749,16 @@ const drive = async (
     errors: [],
   };
 
+  const appends: Record<SideName, string[]> = { acme: [], globex: [] };
+
+  const unsubscribe = [sides.acme, sides.globex].map(({ service, name }) =>
+    service.bus.subscribe((event) => {
+      const { messageId } = event.payload;
+
+      appends[name].push(Predicate.isString(messageId) ? messageId : "unknown");
+    }, { types: ["message.appended"] }),
+  );
+
   run = current;
 
   try {
@@ -751,6 +766,10 @@ const drive = async (
 
     for (const side of [sides.acme, sides.globex]) {
       const view = await look(side, channels[side.name], current);
+      const labels = new Map(view.map(({ id, label }) => [id, label]));
+
+      observe(`${side.name} appends`, appends[side.name].map((id) => labels.get(id) ?? "unknown"));
+
       const [status] = await current.hosts[side.name][0].status();
 
       observe(
@@ -788,6 +807,10 @@ const drive = async (
       ),
     );
   } finally {
+    for (const stop of unsubscribe) {
+      stop();
+    }
+
     run = undefined;
     await Promise.all([...acme.hosts, ...globex.hosts].map(async (host) => host.stop()));
   }
@@ -909,6 +932,19 @@ const checkLink = (trace: readonly Observation[], side: SideName): Verdict => {
       });
 };
 
+const checkAppends = (trace: readonly Observation[], side: SideName, view: readonly Seen[]): Verdict => {
+  const actual = at(trace, `${side} appends`);
+  const expected = view.map(({ label }) => label);
+
+  return Array.isArray(actual) && actual.length === expected.length &&
+    new Set(actual).size === expected.length && expected.every((label) => actual.includes(label))
+    ? pass
+    : violation(side, "each local or copied message must publish exactly one append", LAW, {
+        actual,
+        expected,
+      });
+};
+
 const check = (_: History, trace: readonly Observation[]): Verdict => {
   const seen = { acme: decodeSeen(at(trace, "acme")), globex: decodeSeen(at(trace, "globex")) };
   const facts = decodeFacts(at(trace, "deliveries"));
@@ -927,6 +963,8 @@ const check = (_: History, trace: readonly Observation[]): Verdict => {
       checkCopies("globex", seen.globex, seen.acme, facts),
       checkOrder("acme", seen.acme, seen.globex),
       checkOrder("globex", seen.globex, seen.acme),
+      checkAppends(trace, "acme", seen.acme),
+      checkAppends(trace, "globex", seen.globex),
       checkLink(trace, "acme"),
       checkLink(trace, "globex"),
     ].find(({ kind }) => kind !== "pass") ?? pass
@@ -951,6 +989,19 @@ const during = (on: SideName, moment: Moment, op: Write | "other host" | "peer")
 });
 
 const constructed = [
+  {
+    enters: STATES.retried,
+    ops: [
+      post("acme"),
+      flush("acme", "answer lost"),
+      { ...flush("acme", "answer lost"), host: 1 },
+      edit("acme"),
+      flush("acme"),
+      post("globex", 0),
+      flush("globex", "answer lost"),
+      { ...flush("globex"), host: 1 },
+    ],
+  },
   {
     enters: STATES.busy,
     ops: [post("acme"), post("acme"), flush("acme", "busy"), flush("acme", "ok", "busy")],
@@ -1042,7 +1093,7 @@ oracleProperty({
   id: LAW,
   law: {
     statement:
-      "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order. A copy whose delivery the sender heard of follows every later change, and it has no content exactly when its author or the peer's moderator redacted it. No post is sent after it or its parent was redacted, no edit of a post that was withheld, and the originals stay as their authors wrote them.",
+      "Once the link works, the peer has one copy of every message whose own content and parent weren't redacted, in its latest version, by the same author, under the same parent and in the same order. A copy whose delivery the sender heard of follows every later change, and it has no content exactly when its author or the peer's moderator redacted it. No post is sent after it or its parent was redacted, no edit of a post that was withheld, and the originals stay as their authors wrote them. Each side publishes one append per message even after retries.",
     authority: "docs/spec/connect.md (What is shared; Delivery)",
     limits: "Text messages, two hosts per side on one database, and a link that works in the end.",
   },
@@ -1070,6 +1121,17 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a repeated append notification on a retried delivery",
+      law: LAW,
+      difference: "publish exactly one append",
+      history: { constructed: STATES.retried },
+      corrupt: (trace) => trace.map((entry) =>
+        entry.checkpoint === "globex appends"
+          ? { ...entry, value: ["m1", "m1", "m2"] }
+          : entry,
+      ),
+    },
     {
       name: "rejects a second copy",
       law: LAW,
