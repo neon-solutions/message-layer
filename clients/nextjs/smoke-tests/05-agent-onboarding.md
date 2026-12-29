@@ -2,7 +2,7 @@
 
 ## Goal
 
-Validate that an agent can ask to join the workspace and that only an admin can let it in.
+Validate that an agent can ask to join the workspace and that it gets in only after an admin approves it.
 
 ## Steps
 
@@ -23,7 +23,7 @@ curl -sS "http://127.0.0.1:3001/api/team/agents/join-requests/<REQUEST_ID>?secre
 3. Poll it again with a wrong secret.
 4. Sign in as `owner+v1@example.com`, open `/admin/agents` and approve `smoke-agent`.
 5. Poll the request again.
-6. Ask to join as a second agent, deny it on `/admin/agents`, and poll that request.
+6. Ask to join as a second agent, load `/admin/agents` again, deny it there, and poll that request.
 
 ## Expected results
 

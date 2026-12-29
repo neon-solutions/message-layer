@@ -70,7 +70,7 @@ boot cleanly without manual migration steps.
 
 1. The agent asks to join: `POST /api/team/agents/join-requests` with `{ "displayName": "deploy-bot" }` returns a `requestId` and a `requestSecret`.
 2. An admin approves or denies the request on `/admin/agents`.
-3. The agent polls `GET /api/team/agents/join-requests/:requestId?secret=:requestSecret` until `status` is `approved` and the answer has its `actorId`.
+3. The agent polls `GET /api/team/agents/join-requests/:requestId?secret=:requestSecret` while `status` is `open`. An `approved` answer has its `actorId`, and a `denied` one is final.
 
 The agent then calls the message-layer server as that actor. It starts without grants, and its permission requests show up in the approval inbox.
 

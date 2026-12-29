@@ -128,8 +128,9 @@ admin approves:
   `displayName` and gets a `requestId` and a `requestSecret`.
 - An admin approves the request on `/admin/agents`, which creates the agent
   actor.
-- The agent polls `GET /api/team/agents/join-requests/:id?secret=…` until
-  the answer has its `actorId`.
+- The agent polls `GET /api/team/agents/join-requests/:id?secret=…` while
+  the status is `open`. An `approved` answer has its `actorId`, and a
+  `denied` one is final.
 
 A new agent has no grants. It opens permission requests for what it needs,
 as in step 2, and people answer them in the approval inbox.
