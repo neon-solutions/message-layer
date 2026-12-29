@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // By module, because the index also loads servers and clusters, a third of the start-up time.
-import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodeWS from "@effect/platform-node/NodeWS";
+import { runMain } from "@effect/platform-node/NodeRuntime";
+import { layer as layerNodeServices } from "@effect/platform-node/NodeServices";
+import { layerWebSocketConstructor } from "@effect/platform-node/NodeWS";
 import { Effect, Runtime } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { runCli } from "./cli/program.js";
@@ -25,10 +25,10 @@ const exitWhenWritten: Runtime.Teardown = (exit, onExit) => {
   });
 };
 
-NodeRuntime.runMain(
+runMain(
   Effect.provide(
     runCli,
-    [NodeServices.layer, FetchHttpClient.layer, NodeWS.layerWebSocketConstructor],
+    [layerNodeServices, FetchHttpClient.layer, layerWebSocketConstructor],
   ),
   { teardown: exitWhenWritten },
 );
