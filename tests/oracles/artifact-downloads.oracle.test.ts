@@ -210,7 +210,6 @@ const STATES: Partial<Record<PieceName, string>> = {
   override: "name that would be shown backwards",
   isolate: "only direction controls outside Latin-1",
   c1: "C1 controls",
-  bom: "leading byte order mark",
   combining: "decomposed accent",
   boundary: "Latin-1 boundary",
   literal: "literal percent escapes",
@@ -226,6 +225,10 @@ const reached = ({ uploads }: History): Set<string> => {
       if (state !== undefined) {
         states.add(state);
       }
+    }
+
+    if (name[0] === "bom") {
+      states.add("leading byte order mark");
     }
 
     if (name.includes("japanese") && name.includes("escape")) {

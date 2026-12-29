@@ -183,8 +183,8 @@ Query messages across all streams readable by the principal in the principal's o
 | commandOwnerActorId | string                                      | (all)        | Require a `command` part owned by this actor. |
 | commandName         | string                                      | (all)        | Require a `command` part with this command name (without an `owner:` prefix; pass `commandOwnerActorId` to filter by owner). Combined with `commandOwnerActorId`, both predicates must match the same command part. |
 | targetActorId       | string                                      | (all)        | Require a `mention` targeting this actor or a `command` owned by this actor. Privacy still applies: non-member command owners do not see messages in private channels. |
-| since               | ISO-8601 timestamp with timezone            | (none)       | Inclusive lower bound on `createdAt` (normalized to UTC). |
-| until               | ISO-8601 timestamp with timezone            | (none)       | Inclusive upper bound on `createdAt` (normalized to UTC). |
+| since               | ISO-8601 timestamp with timezone            | (none)       | Inclusive lower bound on `createdAt` in UTC. A value between stored milliseconds rounds up. |
+| until               | ISO-8601 timestamp with timezone            | (none)       | Inclusive upper bound on `createdAt` in UTC. A value between stored milliseconds rounds down. |
 | includeRedacted     | `"true"` \| `"false"`                       | `"false"`    | Include redacted tombstones (`parts: []`). Redacted messages have no parts or targets and do not match part or target filters. |
 | order               | `"asc"` \| `"desc"`                         | `"asc"`      | Sort direction on `(createdAt, id)`. For strict per-stream `streamSeq` order inside one stream, use `GET /v1/streams/:streamId/messages`. |
 | cursor              | string                                      | (none)       | Opaque pagination cursor from `nextCursor`. Must match `order`. |

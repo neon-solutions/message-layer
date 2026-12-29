@@ -202,11 +202,31 @@ test("deleting an org doesn't deadlock with taking back what was made from a red
 
     let deleting: Promise<unknown> = Promise.resolve();
     await db.tx(async (tx) => {
-      await tx.query("SELECT message_id FROM memory_messages FOR UPDATE");
+      const { rows: [holder] } = await tx.query(
+        "SELECT pg_backend_pid() AS pid FROM memory_messages FOR UPDATE",
+      );
+
+      // The worker can still be checking for another batch. Its advisory lock waits behind
+      // redaction too. Check that redaction waits on this row and deletion waits on redaction.
+      const blocked = async () => {
+        const { rows } = await db.query(
+          `SELECT deletion.pid IS NOT NULL AS deleting
+             FROM pg_stat_activity redaction
+             LEFT JOIN pg_stat_activity deletion
+               ON deletion.wait_event = 'transactionid'
+              AND redaction.pid = ANY(pg_blocking_pids(deletion.pid))
+            WHERE redaction.wait_event = 'transactionid'
+              AND ? = ANY(pg_blocking_pids(redaction.pid))`,
+          [Number(holder.pid)],
+        );
+
+        return rows;
+      };
+
       await remembering.redactMessage(principal, messageId);
-      await expect.poll(async () => lockWaiters(db), WAIT).toBe(1);
+      await expect.poll(blocked, WAIT).toEqual([{ deleting: false }]);
       deleting = service.deleteOrg(principal, principal.orgId);
-      await expect.poll(async () => lockWaiters(db), WAIT).toBe(2);
+      await expect.poll(blocked, WAIT).toEqual([{ deleting: true }]);
     });
     await deleting;
 
