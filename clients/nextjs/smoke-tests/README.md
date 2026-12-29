@@ -7,7 +7,7 @@ This suite validates the most important end-to-end v1 use cases for the consolid
 - invite-based member onboarding
 - attachment upload + artifact message rendering
 - rich message-part rendering and agent approval inbox
-- Agent Auth discovery/session paths
+- agent join requests
 - message-layer control-plane coverage from UI routes
 
 ## Environment setup

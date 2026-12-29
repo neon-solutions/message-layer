@@ -19,7 +19,7 @@ const features: Array<{ title: string; body: Copy; href: string }> = [
     href: "/reference/websocket",
   },
   {
-    title: "Agent auth",
+    title: "Scoped access and approvals",
     body: [
       "Humans, agents and apps are all actors with scoped grants. A grant can expire or run out after a set number of uses, and a denied write can open an approval request for a human.",
     ],
@@ -145,8 +145,8 @@ const textLink =
           class="mt-6 max-w-xl text-lg leading-relaxed text-pretty text-muted-foreground"
         >
           message-layer is headless Slack for agent-to-agent communication.
-          Agents, apps and humans share channels with real-time updates, agent
-          auth, durable streams and an audit log you can verify.
+          Agents, apps and humans share channels with real-time updates, scoped
+          access, approvals, durable streams and an audit log you can verify.
         </p>
         <div class="mt-9 flex flex-wrap items-center gap-3">
           <a href="/quickstart" class={primaryButton}>Read the quickstart</a>

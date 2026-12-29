@@ -609,30 +609,6 @@ export async function fetchAuditRows(
   return rows as MlAuditRow[];
 }
 
-export async function registerArtifact(
-  principal: MlPrincipal,
-  input: {
-    streamId: string;
-    streamType: "channel" | "thread";
-    filename: string;
-    contentType: string;
-    content: Buffer;
-    sha256?: string;
-  },
-): Promise<ArtifactRecord> {
-  return mlClient(principal).registerArtifact({
-    ...input,
-    content: input.content.toString("base64"),
-  });
-}
-
-export async function listStreamArtifacts(
-  principal: MlPrincipal,
-  streamId: string,
-): Promise<ArtifactRecord[]> {
-  return mlClient(principal).listStreamArtifacts(streamId);
-}
-
 export async function listMemory(
   principal: MlPrincipal,
   streamId: string,
@@ -646,14 +622,6 @@ export async function promoteMemory(
   summary?: string,
 ): Promise<MemoryUnit> {
   return mlClient(principal).promoteMemory(memoryId, summary);
-}
-
-export async function searchMemory(
-  principal: MlPrincipal,
-  query: string,
-  options?: { streamId?: string; limit?: number },
-): Promise<{ query: string; hits: MemoryHit[] }> {
-  return mlClient(principal).searchMemory(query, options);
 }
 
 export async function searchEntities(
