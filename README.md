@@ -211,7 +211,7 @@ const { channelId } = await client.createChannel("general");
 `message-layer/sdk/effect` has the same methods as Effects, with typed errors and a `Stream` of realtime events. It needs `effect` 4.2.2 or newer in the 4.x line.
 
 ```typescript
-import { Effect, Layer, Redacted } from "effect";
+import { Config, Effect, Layer } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { MessageLayerClient } from "message-layer/sdk/effect";
 
@@ -223,10 +223,10 @@ const program = Effect.gen(function* () {
   Effect.catchTag("PermissionDeniedError", (error) => Effect.logWarning(error.capability)),
 );
 
-const MessageLayerLive = MessageLayerClient.layer({
-  baseUrl: "https://ml.example.com",
-  apiKey: Redacted.make(process.env.MESSAGE_LAYER_API_KEY ?? ""),
-  principal: { actorId, orgId, scopes: ["channel:create"], provider: "myapp" },
+const MessageLayerLive = MessageLayerClient.layerConfig({
+  baseUrl: Config.succeed("https://ml.example.com"),
+  apiKey: Config.Redacted("MESSAGE_LAYER_API_KEY"),
+  principal: Config.succeed({ actorId, orgId, scopes: ["channel:create"], provider: "myapp" }),
 }).pipe(Layer.provide(FetchHttpClient.layer));
 
 await Effect.runPromise(program.pipe(Effect.provide(MessageLayerLive)));
