@@ -2,24 +2,32 @@
 
 ## Goal
 
-Validate external-agent discovery and agent-session API path exposure from the web client.
+Validate that an agent can ask to join the workspace and that it gets in only after an admin approves it.
 
 ## Steps
 
-1. While signed in as owner, confirm Agent onboarding panel is visible.
-2. Open `http://127.0.0.1:3001/.well-known/agent-configuration` in browser.
-3. Confirm discovery payload returns successfully (JSON page).
-4. Open `http://127.0.0.1:3001/api/team/agent/session` without bearer token.
-5. Confirm unauthorized response.
-6. Return to workspace and verify no regressions after these checks.
+1. From a separate shell, ask to join as an agent:
+
+```bash
+curl -sS -X POST "http://127.0.0.1:3001/api/team/agents/join-requests" \
+  -H "content-type: application/json" \
+  -d '{"displayName":"smoke-agent"}'
+```
+
+2. Poll the request with the `requestId` and `requestSecret` of the answer:
+
+```bash
+curl -sS "http://127.0.0.1:3001/api/team/agents/join-requests/<REQUEST_ID>?secret=<REQUEST_SECRET>"
+```
+
+3. Poll it again with a wrong secret.
+4. Sign in as `owner+v1@example.com`, open `/admin/agents` and approve `smoke-agent`.
+5. Poll the request again.
+6. Ask to join as a second agent, load `/admin/agents` again, deny it there, and poll that request.
 
 ## Expected results
 
-- Agent onboarding information is visible in the app UI.
-- Discovery endpoint is reachable and not 404.
-- Session endpoint correctly enforces auth for missing token.
-
-## Notes
-
-- This smoke test validates onboarding surface and guardrails.
-- Full third-party agent registration flow can be added as a follow-up scripted harness.
+- The first poll returns `"status":"open"` and no actor.
+- The wrong secret returns `404`.
+- After the approval, the poll returns `"status":"approved"` with an `actorId`, and the agent is in the list on `/admin/agents`.
+- The denied request returns `"status":"denied"` and no actor.

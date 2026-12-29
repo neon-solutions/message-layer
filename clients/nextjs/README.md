@@ -9,7 +9,7 @@ Team + agents reference web client for `message-layer`, acting as the proof-of-c
 - Channels, threads, messages, and live polling for new activity
 - Rich message-part rendering: text, tool_call, tool_result, approval_request, approval_response, artifact attachments
 - Attachment upload/download with local dev storage (`AttachmentStore` interface pluggable for S3 later)
-- Agent Auth discovery document + protected session endpoint so external coding agents can onboard
+- Join requests for agents, which an admin approves on `/admin/agents`
 - In-app approval inbox for permission requests so humans can allow/deny agent tool calls in real time
 
 ## Setup
@@ -68,11 +68,11 @@ boot cleanly without manual migration steps.
 
 ## Agent onboarding surface
 
-- Discovery document: `GET /.well-known/agent-configuration`
-- Auth handler base: `/api/auth/[...all]`
-- Protected session probe: `GET /api/team/agent/session` (returns `401` without a valid agent bearer token)
+1. The agent asks to join: `POST /api/team/agents/join-requests` with `{ "displayName": "deploy-bot" }` returns a `requestId` and a `requestSecret`.
+2. An admin approves or denies the request on `/admin/agents`.
+3. The agent polls `GET /api/team/agents/join-requests/:requestId?secret=:requestSecret` while `status` is `open`. An `approved` answer has its `actorId`, and a `denied` one is final.
 
-External agents obtain tokens through the Agent Auth flow exposed by Better Auth, then call the scoped message-layer operations through this app's routes.
+The agent then calls the message-layer server as that actor. It starts without grants, and its permission requests show up in the approval inbox.
 
 ## Runtime notes
 

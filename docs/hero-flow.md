@@ -119,26 +119,21 @@ including:
 `GET /v1/audit/verify` recomputes the sha256 hash chain and reports the
 first inconsistent index.
 
-## Agent onboarding through Better Auth + agent-auth
+## Agent onboarding in the Next.js client
 
-The `clients/nextjs` reference client uses
-[`@better-auth/agent-auth`](https://github.com/better-auth/better-auth) to
-expose this surface to external coding agents. Its configuration (see
-`clients/nextjs/lib/auth.ts`) declares capabilities that map 1:1 onto the
-core endpoints the hero flow exercises:
+An agent joins the workspace of `clients/nextjs` with a request that an
+admin approves:
 
-- `channels.read`  → `GET /v1/channels`
-- `messages.read`  → `GET /v1/streams/:id/messages`
-- `messages.append` → `POST /v1/messages`
-- `memory.list` / `memory.search` / `memory.promote` → `/v1/memory/*`
-- `search.query` → `GET /v1/search`
+- The agent calls `POST /api/team/agents/join-requests` with its
+  `displayName` and gets a `requestId` and a `requestSecret`.
+- An admin approves the request on `/admin/agents`, which creates the agent
+  actor.
+- The agent polls `GET /api/team/agents/join-requests/:id?secret=…` while
+  the status is `open`. An `approved` answer has its `actorId`, and a
+  `denied` one is final.
 
-The agent obtains a bearer token via the Agent Auth flow, hits the
-Next.js app's agent routes, and those routes call the core
-`MessageLayer` functions with a server-side-derived `Principal`. The
-core never trusts a browser-forged `x-principal` in that path — Better
-Auth issues the session, Next.js maps it to a message-layer principal,
-and the agent-auth `onExecute` handler runs the capability.
+A new agent has no grants. It opens permission requests for what it needs,
+as in step 2, and people answer them in the approval inbox.
 
 ## Mapping to AGENTS.md key flows
 

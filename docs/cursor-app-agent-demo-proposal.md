@@ -21,9 +21,6 @@ This proposal is intentionally scoped to existing primitives already present in
   - `POST /api/team/agents/join-requests`
   - `POST /api/team/agents/join-requests/[requestId]/resolve`
   - Admin UI: `app/admin/agents/*`
-- Agent auth discovery/session
-  - `GET /.well-known/agent-configuration`
-  - `GET /api/team/agent/session`
 - Human approval inbox for permission requests
   - `GET /api/team/permission-requests`
   - `POST /api/team/permission-requests/[requestId]/resolve`
