@@ -77,7 +77,7 @@ const simulateModel = (ops: readonly StreamOp[]): readonly StepOutcome[] => {
       for (const _text of op.texts) {
         const seq = stream.length + 1;
         visible[op.channel].push(seq);
-        stream.push(`${seq} message.appended ${seq}`);
+        stream.push(`${seq} message.appended ${op.channel}:${seq}`);
       }
     } else if (op.kind === "edit" || op.kind === "redact") {
       const stream = history[op.channel];
@@ -87,7 +87,7 @@ const simulateModel = (ops: readonly StreamOp[]): readonly StepOutcome[] => {
       if (target !== undefined) {
         const type = op.kind === "edit" ? "message.edited" : "message.redacted";
 
-        stream.push(`${stream.length + 1} ${type} ${target}`);
+        stream.push(`${stream.length + 1} ${type} ${op.channel}:${target}`);
       }
     } else if (op.kind === "addBobToPriv") {
       bobInPriv = true;
@@ -168,7 +168,10 @@ const corruptPrivacyTrace = (observations: readonly Observation[]): readonly Obs
     ) {
       mutated = true;
 
-      return { ...obs, value: { ...obs.value, status: 200, events: ["1 message.appended 1"] } };
+      return {
+        ...obs,
+        value: { ...obs.value, status: 200, events: [`1 message.appended ${obs.value.channel}:1`] },
+      };
     }
 
     return obs;
@@ -313,8 +316,10 @@ oracleProperty({
         enters: ["deleted-channel-cleaned"],
         build: (): StreamOp[] => [
           { kind: "appendBatch", channel: "pub", texts: ["hello"] },
+          { kind: "appendBatch", channel: "priv", texts: ["secret"] },
           { kind: "read", actor: "alice", channel: "pub" },
           { kind: "deletePubChannel" },
+          { kind: "read", actor: "alice", channel: "priv" },
         ],
       },
     ],
@@ -396,7 +401,7 @@ oracleProperty({
         };
 
         const active = { pub: new Map<number, string>(), priv: new Map<number, string>() };
-        const positions = new Map<string, number>();
+        const positions = new Map<string, string>();
         const edited = new Set<string>();
         let bobWasGranted = false;
         let pubDeleted = false;
@@ -423,7 +428,7 @@ oracleProperty({
 
             for (const item of appended) {
               active[op.channel].set(item.streamSeq, item.messageId);
-              positions.set(item.messageId, item.streamSeq);
+              positions.set(item.messageId, `${op.channel}:${item.streamSeq}`);
             }
           } else {
             const ids = active[op.channel];
@@ -537,11 +542,13 @@ oracleProperty({
               const events = exit.value.events
                 .filter((event) => event.streamSeq !== null)
                 .map(({ type, streamSeq, streamId: id, orgId, payload }) => {
-                  if (id !== streamId || orgId !== org1) {
+                  if (id !== streamId || payload.streamId !== streamId || orgId !== org1) {
                     return "wrong stream or organization";
                   }
 
-                  return `${streamSeq} ${type} ${positions.get(Predicate.isString(payload.messageId) ? payload.messageId : "")}`;
+                  const messageId = Predicate.isString(payload.messageId) ? payload.messageId : "";
+
+                  return `${streamSeq} ${type} ${positions.get(messageId)}`;
                 });
 
               if (op.actor === "alice" && exit.value.nextOffset !== null) {
@@ -577,6 +584,22 @@ oracleProperty({
   },
   calibrations: [
     {
+      name: "rejects a private message ID at the same position in a public stream",
+      law: "ml-neon-durable-streams",
+      history: { constructed: "channel deletion removes mirrored stream" },
+      corrupt: (trace) => trace.map((entry) => {
+        const { value } = entry;
+
+        if (!isStepOutcome(value) || value.kind !== "read" || value.channel !== "pub") {
+          return entry;
+        }
+
+        const events = value.events.map((event) => event.replace("pub:1", "priv:1"));
+
+        return { ...entry, value: { ...value, events } };
+      }),
+    },
+    {
       name: "rejects a redaction linked to the wrong message",
       law: "ml-neon-durable-streams",
       history: { constructed: "resume after edit, empty read, revoke, redact and restore access" },
@@ -587,7 +610,9 @@ oracleProperty({
           return entry;
         }
 
-        const events = value.events.map((event) => event.replace("message.redacted 2", "message.redacted 1"));
+        const events = value.events.map((event) =>
+          event.replace("message.redacted priv:2", "message.redacted priv:1"),
+        );
 
         return { ...entry, value: { ...value, events } };
       }),

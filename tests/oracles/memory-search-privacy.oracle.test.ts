@@ -14,6 +14,7 @@ const PUBLIC = "orchid jade";
 const EDIT = "orchid violet";
 
 type Plan = {
+  readonly promoteRoot: boolean;
   readonly before: boolean;
   readonly after: boolean;
   readonly change: "edit" | "redact";
@@ -25,10 +26,12 @@ const histories: Plan[] = [];
 for (const before of [false, true]) {
   for (const after of [false, true]) {
     for (const change of ["edit", "redact"] as const) {
-      histories.push({ before, after, change });
+      histories.push({ promoteRoot: true, before, after, change });
     }
   }
 }
+
+histories.push({ promoteRoot: false, before: false, after: false, change: "redact" });
 
 type Unit = {
   readonly text: string;
@@ -71,22 +74,22 @@ const view = (units: readonly Unit[], title?: string, shared: readonly Unit[] = 
 
 const readerView = (approved: readonly Unit[]) => view([publicUnit], undefined, approved);
 
-const model = ({ before, after, change }: Plan) => {
+const model = ({ promoteRoot, before, after, change }: Plan) => {
   const root: Unit = {
     text: ROOT, stream: "private", sources: before ? ["root", "early"] : ["root"], promoted: false,
   };
 
-  const approved = { ...root, promoted: true };
+  const decision = { ...root, promoted: promoteRoot };
   const reply = { ...replyUnit, promoted: true };
   const later = after ? [{ ...root, sources: ["late"] }] : [];
-  const retained = before ? [{ ...approved, sources: ["early"] }] : [];
+  const retained = before ? [{ ...decision, sources: ["early"] }] : [];
   const edited = change === "edit" ? [{ ...root, text: EDIT, sources: ["root"] }] : [];
 
   return {
     initial: view([publicUnit, root, replyUnit], ROOT),
     hidden: readerView([]),
-    promoted: view([publicUnit, approved, reply, ...later], ROOT),
-    shared: readerView([approved, reply]),
+    promoted: view([publicUnit, decision, reply, ...later], ROOT),
+    shared: readerView(promoteRoot ? [decision, reply] : [reply]),
     outsider: [403, 403, 403],
     nonmatch: [0, 0],
     changed: view([publicUnit, ...retained, ...later, ...edited, reply], change === "edit" ? EDIT : undefined),
@@ -259,12 +262,14 @@ oracleProperty({
   ],
   histories: {
     enumerated: histories,
-    states: ["edit", "redact", "shared sources", "later duplicate", "channel deleted"],
+    states: ["edit", "redact", "unpromoted sole source redacted", "shared sources", "later duplicate", "channel deleted"],
   },
-  label: ({ change, before, after }) =>
-    `${change} with ${Number(before)} earlier and ${Number(after)} later duplicates`,
+  label: ({ promoteRoot, change, before, after }) =>
+    promoteRoot
+      ? `${change} with ${Number(before)} earlier and ${Number(after)} later duplicates`
+      : "redact an unpromoted sole source",
   model,
-  driver: async ({ before, after, change }, observe) => {
+  driver: async ({ promoteRoot, before, after, change }, observe) => {
     const { owner, reader, outsider, channel, control, labels, append, snapshot, unit } = await setup();
     const root = await append(channel, "root", ROOT);
     const { threadId } = await owner.createThread(channel, root, "private");
@@ -283,7 +288,10 @@ oracleProperty({
     observe("initial", await snapshot(owner));
     observe("hidden", await snapshot(reader));
 
-    await owner.promoteMemory(rootMemory, "Approved decision");
+    if (promoteRoot) {
+      await owner.promoteMemory(rootMemory, "Approved decision");
+    }
+
     await owner.promoteMemory(replyMemory, "Approved reply");
 
     if (after) {
@@ -307,6 +315,9 @@ oracleProperty({
       await indexed(owner, root, EDIT);
     } else {
       await owner.redactMessage(root);
+      if (!promoteRoot && !before && !after) {
+        observe("reach", "unpromoted sole source redacted");
+      }
     }
 
     observe("reach", change);
@@ -346,6 +357,12 @@ oracleProperty({
       law: LAW,
       history: { enumerated: 1 },
       corrupt: corrupt("sourceList", [{ text: ROOT, stream: "private", sources: ["root"], promoted: true }]),
+    },
+    {
+      name: "catches an unpromoted memory retained after its sole source is redacted",
+      law: LAW,
+      history: { enumerated: "redact an unpromoted sole source" },
+      corrupt: corrupt("sourceList", [{ text: ROOT, stream: "private", sources: ["root"], promoted: false }]),
     },
     {
       name: "catches a later duplicate inheriting promotion",
