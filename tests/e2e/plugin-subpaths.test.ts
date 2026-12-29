@@ -13,7 +13,9 @@
  *   4. Storage factories return the correct descriptors and createXxx functions work
  */
 
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { WebSocket as NodeWebSocket } from "ws";
 
@@ -102,6 +104,25 @@ describe("storage factories", () => {
     const result = await db.query("SELECT 1 AS n");
     expect(result.rows[0]).toMatchObject({ n: 1 });
     await db.close?.();
+  });
+
+  test.each(["", "file://"])("createPgliteDatabase(%j + path) keeps data in a new nested folder", async (scheme) => {
+    const root = mkdtempSync(join(tmpdir(), "ml-pglite-"));
+    const path = `${scheme}${join(root, ".data", "db")}`;
+
+    try {
+      const first = await createPgliteDatabase(path);
+      const orgId = await new MessageLayer(first).createOrg("Kept Org");
+      await first.close?.();
+
+      const second = await createPgliteDatabase(path);
+      const { rows } = await second.query("SELECT id FROM organizations");
+      await second.close?.();
+
+      expect(rows).toEqual([{ id: orgId }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("pglite descriptor can be passed to MessageLayer via createPgliteDatabase", async () => {

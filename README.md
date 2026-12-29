@@ -83,6 +83,8 @@ PLUGINS=websocket,request-logging \
 node --enable-source-maps dist/server.js
 ```
 
+In a project that installed the package from npm, `dist/server.js` is `node_modules/message-layer/dist/server.js`.
+
 ### Securing a public deployment
 
 When the server is reachable over the public internet, gate it with a shared secret:
@@ -159,7 +161,7 @@ import { MessageLayerClient } from "message-layer/sdk";
 
 const client = new MessageLayerClient({
   baseUrl: "http://localhost:3000",
-  principal: { actorId: "actor_123", orgId: "org_456", scopes: [], provider: "myapp" },
+  principal: { actorId: "actor_123", orgId: "org_456", scopes: ["message:append"], provider: "myapp" },
 });
 
 // List channels
@@ -198,7 +200,7 @@ const { actorId } = await bootstrap.createActor({
 // Authenticated client
 const client = new MessageLayerClient({
   baseUrl: "http://localhost:3000",
-  principal: { actorId, orgId, scopes: ["channel:create", "grant:create"], provider: "myapp" },
+  principal: { actorId, orgId, scopes: ["channel:create", "message:append"], provider: "myapp" },
 });
 
 const { channelId } = await client.createChannel("general");
@@ -270,7 +272,7 @@ await startServer({
 });
 ```
 
-Plugins can also be specified by name via environment variable:
+Plugins can also be specified by name via environment variable. A `plugins` list in code replaces the one from `PLUGINS`, so put every plugin that the server needs in it, auth included:
 
 ```bash
 PLUGINS=request-logging,websocket,webhooks node dist/server.js
@@ -564,9 +566,9 @@ actor; long-form (`command: "deploybot:deploy"`) names the owner by display name
 in the same channel or org scope.
 Multiple owners may hold the same short name; invoking the short form when
 two registrations are active is a `ValidationError` — use the long form.
-Invocations of unregistered commands pass through with `commandId: null`
-(backward compatible). `command.invoked` events now carry `commandId` and
-`ownerActorId` so subscribers can route without polling.
+Invocations of unregistered commands pass through with `commandId: null`.
+`command.invoked` events carry `commandId` and `ownerActorId` so subscribers can
+route without polling.
 
 ---
 

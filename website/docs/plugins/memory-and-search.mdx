@@ -15,13 +15,13 @@ Source `streamId`, `streamType` and `visibility` are snapshotted on insert so de
 Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotion` (requiring `memory:promote`), which writes `memory.promoted` into the per-org audit log before the plugin flips `promoted: true`. A promoted unit takes no more messages: when someone writes the same text again, that is a unit of its own, for readers of the stream.
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { memoryPlugin } from "message-layer/plugins/memory";
 import { lakebaseSearch } from "message-layer/plugins/search";
 
 await startServer({
   config: {
-    // ...
+    ...defaultServerConfig(),
     plugins: [
       memoryPlugin({ index: lakebaseSearch({ embedder }) }), // embedder: see `search` below
     ],
@@ -130,7 +130,7 @@ const embedder = openAiEmbedder({
 
 await startServer({
   config: {
-    // ...
+    ...defaultServerConfig(),
     plugins: [searchPlugin({ index: lakebaseSearch({ embedder }) })],
   },
 });
@@ -149,7 +149,7 @@ import { createPgliteDatabase, vector } from "message-layer/storage/pglite";
 
 const db = await createPgliteDatabase("./.data/db", { extensions: { vector } });
 
-await startServer({ db, config: { /* ... */ plugins: [searchPlugin({ index: postgresSearch({ embedder }) })] } });
+await startServer({ db, config: { ...defaultServerConfig(), plugins: [searchPlugin({ index: postgresSearch({ embedder }) })] } });
 ```
 
 ### Bring your own
