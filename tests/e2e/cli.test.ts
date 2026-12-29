@@ -18,7 +18,7 @@ import {
   Stream,
 } from "effect";
 import { FetchHttpClient } from "effect/http";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, describe, expect, onTestFinished, test } from "vitest";
 import { runCli } from "../../src/cli/program.js";
 import type { ServerPlugin } from "../../src/plugins.js";
 import { apiKeyAuthPlugin } from "../../src/plugins/api-key-auth.js";
@@ -730,6 +730,10 @@ describe("errors", () => {
       response.end("{}");
     }).listen(0);
 
+    onTestFinished(() => {
+      other.close();
+    });
+
     const portOf = (address: ReturnType<typeof other.address>) =>
       typeof address === "object" ? address?.port : undefined;
 
@@ -741,13 +745,15 @@ describe("errors", () => {
         .end();
     }).listen(0);
 
+    onTestFinished(() => {
+      redirect.close();
+    });
+
     await once(redirect, "listening");
     await expect(
       failure(["health", "--base-url", `http://127.0.0.1:${portOf(redirect.address())}`]),
     ).resolves.toMatchObject({ err: expect.stringContaining("status 307") });
     expect(visited).toStrictEqual([]);
-    redirect.close();
-    other.close();
   });
 
   test("watching a stream that does not exist", async () => {
