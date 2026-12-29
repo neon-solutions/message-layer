@@ -185,6 +185,13 @@ describe("startServer() with options that it does not know", () => {
       part: { plugins: [{ name: "websocket", option: { path: "/ws" } }] },
       message: 'plugin "websocket" got the unknown key "option". An entry by name takes name and options',
     },
+    {
+      name: "a plugin by name, next to an undefined hook",
+      part: {
+        plugins: [{ name: "api-key-header-auth", setup: undefined, options: { strict: true } }],
+      },
+      message: 'plugin "api-key-header-auth" got the unknown key "setup". An entry by name takes name and options',
+    },
   ])("a misspelled key in $name is refused", async ({ part, message }) => {
     const config = Object.assign(defaultServerConfig({}), part);
 

@@ -256,20 +256,17 @@ export type PluginSpec =
   | { readonly name: string; readonly options?: JsonObject }
   | ServerPlugin;
 
-const isPluginInstance = (spec: PluginSpec): spec is ServerPlugin => {
-  if (Predicate.isString(spec)) {
-    return false;
-  }
+const INSTANCE_KEYS = [
+  "setup",
+  "registerRoutes",
+  "onEvent",
+  "onServerBound",
+  "dispose",
+  "schemaSql",
+] as const satisfies readonly (keyof ServerPlugin)[];
 
-  return (
-    "setup" in spec ||
-    "registerRoutes" in spec ||
-    "onEvent" in spec ||
-    "onServerBound" in spec ||
-    "dispose" in spec ||
-    "schemaSql" in spec
-  );
-};
+const isPluginInstance = (spec: PluginSpec): spec is ServerPlugin =>
+  INSTANCE_KEYS.some((key) => Predicate.hasProperty(spec, key) && spec[key] !== undefined);
 
 const rejectUnknownEntryKeys = (spec: { readonly name: string }): void => {
   const unknown = Object.keys(spec).filter((key) => key !== "name" && key !== "options");
