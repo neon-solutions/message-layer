@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import type { ServerPlugin } from "../plugins.js";
 import { registerMemoryIndexProvider } from "./memory.js";
 import {
@@ -38,7 +39,7 @@ export type SearchPluginOptions = {
   readonly index?: SearchIndexFactory;
 };
 
-export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin => {
+const makePlugin = (options: SearchPluginOptions = {}): ServerPlugin => {
   const createIndex = options.index ?? postgresSearch();
   const stopListening: (() => void)[] = [];
   let writes: WriteQueue | undefined = undefined;
@@ -110,3 +111,5 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
     dispose: stop,
   };
 };
+
+export const searchPlugin = perServer(makePlugin);

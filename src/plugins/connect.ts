@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import type { ServerPlugin } from "../plugins.js";
 import { createConnect } from "./connect/connect.js";
 import type { Connect, ConnectOptions } from "./connect/connect.js";
@@ -29,7 +30,7 @@ const SHARED_EVENTS: ReadonlySet<string> = new Set([
   "message.redacted",
 ]);
 
-export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
+const makePlugin = (options: ConnectPluginOptions): ServerPlugin => {
   let connect: Connect | null = null;
   let timer: NodeJS.Timeout | undefined = undefined;
 
@@ -70,3 +71,5 @@ export const connectPlugin = (options: ConnectPluginOptions): ServerPlugin => {
     },
   };
 };
+
+export const connectPlugin = perServer(makePlugin);

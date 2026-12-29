@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { ServerPlugin } from "../plugins.js";
 import { ReplayWindow, claimsToPrincipal, verifyJwt } from "./principal-token-auth/jwt.js";
@@ -174,7 +175,7 @@ const handleUpgradeAuth = (
   }
 };
 
-export const principalTokenAuthPlugin = (
+const makePlugin = (
   options: PrincipalTokenAuthOptions = {},
 ): ServerPlugin => {
   const cfg: ResolvedTokenAuthConfig = {
@@ -218,3 +219,5 @@ export const principalTokenAuthPlugin = (
     },
   };
 };
+
+export const principalTokenAuthPlugin = perServer(makePlugin);

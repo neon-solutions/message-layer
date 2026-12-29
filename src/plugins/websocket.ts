@@ -1,22 +1,22 @@
+import { perServer } from "./per-server.js";
 import type { EventBus } from "../event-bus.js";
 import type { PluginLogger, ServerPlugin } from "../plugins.js";
 import type { MessageLayerService } from "../service.js";
 import { attachWebSocketServer } from "../ws.js";
 import type { WebSocketServerHandle } from "../ws.js";
-import { websocketOptions } from "./websocket-runtime.js";
 
 export type WebSocketPluginOptions = {
   /** WebSocket endpoint path. Defaults to `"/v1/ws"`. */
   readonly path?: string;
 };
 
-export const websocketPlugin = (options: WebSocketPluginOptions = {}): ServerPlugin => {
+const makePlugin = (options: WebSocketPluginOptions = {}): ServerPlugin => {
   let handle: WebSocketServerHandle | null = null;
   let capturedService: MessageLayerService | null = null;
   let capturedBus: EventBus | null = null;
   let capturedLogger: PluginLogger | undefined = undefined;
 
-  const plugin: ServerPlugin = {
+  return {
     name: "websocket",
 
     setup: (ctx) => {
@@ -41,8 +41,6 @@ export const websocketPlugin = (options: WebSocketPluginOptions = {}): ServerPlu
       handle = null;
     },
   };
-
-  websocketOptions.set(plugin, options);
-
-  return plugin;
 };
+
+export const websocketPlugin = perServer(makePlugin);

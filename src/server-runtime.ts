@@ -18,6 +18,7 @@ import {
   resolvePlugins,
 } from "./plugins.js";
 import type { PluginLogger } from "./plugins.js";
+import { claimPlugins } from "./plugins/per-server.js";
 import { MessageLayer } from "./service.js";
 import type { MessageLayerService } from "./service.js";
 import { createStorageAdapter } from "./storage.js";
@@ -281,7 +282,7 @@ const bindServer = Effect.fn("server.listen")(function* (app: MessageLayerHttpAp
 const acquireServer = Effect.fn("server.start")(function* (options: StartServerOptions = {}) {
   const env = options.env ?? process.env;
   const config = resolveConfig(options, env);
-  const plugins = resolvePlugins(config.plugins);
+  const plugins = yield* claimPlugins(resolvePlugins(config.plugins));
 
   const logger: PluginLogger =
     options.logger ??

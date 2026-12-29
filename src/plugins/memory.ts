@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import { Effect, Exit, Predicate, Scope } from "effect";
 import type { PluginRuntimeContext, ServerPlugin } from "../plugins.js";
 import type { DomainEvent } from "../types.js";
@@ -127,7 +128,7 @@ const start = Effect.fn("memory.start")(function* (
   }
 });
 
-export const memoryPlugin = (options: MemoryPluginOptions = {}): ServerPlugin => {
+const makePlugin = (options: MemoryPluginOptions = {}): ServerPlugin => {
   let release: (() => Promise<void>) | undefined = undefined;
 
   return {
@@ -156,3 +157,5 @@ export const memoryPlugin = (options: MemoryPluginOptions = {}): ServerPlugin =>
     },
   };
 };
+
+export const memoryPlugin = perServer(makePlugin);

@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import type { LiveOptions, StorageOptions } from "@neon/durable-streams";
 import { Pool } from "pg";
 import type { PluginRuntimeContext, ServerPlugin } from "../plugins.js";
@@ -93,7 +94,7 @@ export type NeonDurableStreamsServerPlugin = ServerPlugin & {
   readonly getTransport: () => NeonDurableStreamsTransport | null;
 };
 
-export const neonDurableStreamsPlugin = (
+const makePlugin = (
   options?: NeonDurableStreamsPluginOptions,
 ): NeonDurableStreamsServerPlugin => {
   const basePath = normalizeBasePath(options?.basePath);
@@ -185,3 +186,5 @@ export const neonDurableStreamsPlugin = (
     },
   };
 };
+
+export const neonDurableStreamsPlugin = perServer(makePlugin);

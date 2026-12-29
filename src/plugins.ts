@@ -20,7 +20,6 @@ import { requestLoggingPlugin } from "./plugins/request-logging.js";
 import { searchPlugin } from "./plugins/search.js";
 import { telegramBridgePlugin } from "./plugins/telegram-bridge.js";
 import { webhookPlugin } from "./plugins/webhooks.js";
-import { websocketOptions } from "./plugins/websocket-runtime.js";
 import { websocketPlugin } from "./plugins/websocket.js";
 import type { MessageLayerService } from "./service.js";
 import type { DomainEvent } from "./types.js";
@@ -285,10 +284,7 @@ const lookupBuiltInFactory = (name: string): PluginFactory | undefined =>
 export const instantiatePlugins = (specs: readonly PluginSpec[]): ServerPlugin[] =>
   specs.map((spec) => {
     if (isPluginInstance(spec)) {
-      // Each server owns the handle it binds, even when callers reuse the same config.
-      const websocket = websocketOptions.get(spec);
-
-      return websocket === undefined ? spec : websocketPlugin(websocket);
+      return spec;
     }
 
     if (!Predicate.isString(spec)) {
