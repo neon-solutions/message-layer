@@ -304,6 +304,11 @@ describe("requests of the Effect client", () => {
           Effect.gen(function* () {
             const client = yield* MessageLayerClient;
 
+            const withBrokenKey = yield* MessageLayerClient.make({
+              baseUrl,
+              apiKey: Redacted.make("broken\nkey"),
+            });
+
             const errors = yield* Effect.all([
               Effect.flip(
                 client.editMessage("msg", [
@@ -311,7 +316,11 @@ describe("requests of the Effect client", () => {
                 ]),
               ),
               Effect.flip(client.listChannels()),
+              Effect.flip(client.search("private words")),
+              Effect.flip(withBrokenKey.listChannels()),
             ]);
+
+            expect(inspect(errors, { depth: 10 })).not.toMatch(/private|broken/u);
 
             return errors.map((error) =>
               error._tag === "HttpClientError"
@@ -324,6 +333,8 @@ describe("requests of the Effect client", () => {
         expect(reasons).toEqual([
           ["EncodeError", false],
           ["DecodeError", expect.stringContaining("unexpected response shape from /v1/channels")],
+          ["DecodeError", expect.stringContaining("unexpected response shape from /v1/search:")],
+          ["EncodeError", expect.stringContaining("characters that a header cannot contain")],
         ]);
       },
     );

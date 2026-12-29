@@ -136,20 +136,32 @@ const refused = ({
     : Option.getOrElse(accessError(refusal), () => unexpected);
 };
 
-const buildRequest = (
+const buildRequest = Effect.fnUntraced(function* (
   connection: SdkConnection,
   path: string,
   options: RequestOptions,
-): Effect.Effect<HttpClientRequest.HttpClientRequest, HttpClientError.HttpClientError> => {
-  const request = HttpClientRequest.make(options.method ?? "GET")(`${connection.baseUrl}${path}`, {
-    headers: requestHeaders(connection, options),
+) {
+  const request = HttpClientRequest.make(options.method ?? "GET")(`${connection.baseUrl}${path}`);
+
+  const headers = yield* Effect.try({
+    try: () => requestHeaders(connection, options),
+    // The cause is left out, because its message can contain the API key.
+    catch: () =>
+      new HttpClientError.HttpClientError({
+        reason: new HttpClientError.EncodeError({
+          request,
+          description: "The principal or the API key has characters that a header cannot contain",
+        }),
+      }),
   });
 
+  const withHeaders = HttpClientRequest.setHeaders(request, headers);
+
   if (options.body === undefined) {
-    return Effect.succeed(request);
+    return withHeaders;
   }
 
-  return HttpClientRequest.bodyJson(request, options.body).pipe(
+  return yield* HttpClientRequest.bodyJson(withHeaders, options.body).pipe(
     Effect.mapError(
       ({ cause }) =>
         new HttpClientError.HttpClientError({
@@ -157,7 +169,7 @@ const buildRequest = (
         }),
     ),
   );
-};
+});
 
 const sendWith =
   (http: HttpClient.HttpClient, connection: SdkConnection) =>

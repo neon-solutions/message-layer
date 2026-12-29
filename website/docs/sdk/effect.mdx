@@ -87,7 +87,7 @@ const channels = client.listChannels().pipe(
 );
 ```
 
-The client doesn't retry by itself. `appendMessage` is safe to retry, because the server stores one message per `idempotencyKey`.
+The client doesn't retry by itself. `appendMessage` is safe to retry, because the server stores one message per `idempotencyKey`. With `autoRequestOnDeny`, a retry can open a second permission request.
 
 ## Realtime events
 

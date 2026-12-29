@@ -82,23 +82,27 @@ export const buildTransport = <R extends { readonly status: number }, E>(client:
     path: string,
     schema: Schema.Codec<A, I>,
     reply: Reply<R>,
-  ): Effect.Effect<A, E> =>
-    Schema.decodeEffect(JsonTextSchema)(reply.text.length === 0 ? "{}" : reply.text).pipe(
+  ): Effect.Effect<A, E> => {
+    // The query can contain what somebody searches for.
+    const address = path.replace(/\?.*$/su, "");
+
+    return Schema.decodeEffect(JsonTextSchema)(reply.text.length === 0 ? "{}" : reply.text).pipe(
       Effect.mapError((cause) =>
-        client.unreadable(reply, `message-layer invalid JSON response from ${path}`, cause),
+        client.unreadable(reply, `message-layer invalid JSON response from ${address}`, cause),
       ),
       Effect.flatMap((json) =>
         Schema.decodeUnknownEffect(schema)(json).pipe(
           Effect.mapError((cause) =>
             client.unreadable(
               reply,
-              `message-layer unexpected response shape from ${path}: ${formatSchemaError(cause)}`,
+              `message-layer unexpected response shape from ${address}: ${formatSchemaError(cause)}`,
               cause,
             ),
           ),
         ),
       ),
     );
+  };
 
   return {
     requestJson: (path, schema, options = {}) =>
