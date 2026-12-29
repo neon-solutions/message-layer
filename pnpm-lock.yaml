@@ -42,6 +42,9 @@ importers:
       '@mastra/memory':
         specifier: 1.45.0
         version: 1.45.0(@mastra/core@1.91.0(zod@4.6.7))
+      '@neon/verify':
+        specifier: 0.1.0
+        version: 0.1.0(pg@8.20.0)
       '@oxlint/plugins':
         specifier: 1.96.0
         version: 1.96.0
@@ -964,6 +967,12 @@ packages:
     peerDependenciesMeta:
       ws:
         optional: true
+
+  '@neon/verify@0.1.0':
+    resolution: {integrity: sha512-4r8WzPVwRDt9xzujUlrN5CoP8oYg6T3aZ582xrWanwMa1KCld6WXrgnVbCJ4CHJfqYbapbo8jLHqbOkgmVg7bA==}
+    engines: {node: '>=20.19.0'}
+    peerDependencies:
+      pg: ^8.16.3
 
   '@oxlint-tsgolint/darwin-arm64@7.0.2009':
     resolution: {integrity: sha512-yPUFODKwEHNvSI54M6samyEAkjwe+Tt+MgPy5k6f2tojZ1YIEufwubkY7B8Ry2EJ3uOBGwO+lrHTfd3d3/LNeg==}
@@ -4191,6 +4200,11 @@ snapshots:
       postgres-array: 3.0.4
     optionalDependencies:
       ws: 8.23.1
+
+  '@neon/verify@0.1.0(pg@8.20.0)':
+    dependencies:
+      '@types/pg': 8.20.0
+      pg: 8.20.0
 
   '@oxlint-tsgolint/darwin-arm64@7.0.2009':
     optional: true

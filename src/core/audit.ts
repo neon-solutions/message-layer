@@ -14,6 +14,8 @@ const AuditEventRowSchema = Schema.Struct({
   created_at: Schema.String,
 });
 
+const auditQuery = "SELECT id,event_type,payload_json,prev_hash,event_hash,created_at FROM audit_events WHERE org_id=? ORDER BY audit_seq";
+
 const ACTOR_ATTRIBUTION_FIELDS = [
   "actorId",
   "createdByActorId",
@@ -92,11 +94,18 @@ export class AuditService extends Context.Service<
       orgId: string,
       options: AuditRowsOptions = {},
     ) {
-      const rows = yield* db.queryRows(
-        "SELECT id,event_type,payload_json,prev_hash,event_hash,created_at FROM audit_events WHERE org_id=? ORDER BY audit_seq ASC",
-        [orgId],
-        AuditEventRowSchema,
-      );
+      const { actorId, limit } = options;
+
+      // Apply an actor filter before taking the tail, even when the latest rows are unrelated.
+      const takeTail =
+        (actorId === undefined || actorId.length === 0) &&
+        limit !== undefined &&
+        Number.isSafeInteger(limit) &&
+        limit > 0;
+
+      const rows = takeTail
+        ? yield* db.queryRows(`${auditQuery} DESC LIMIT ?`, [orgId, limit], AuditEventRowSchema)
+        : yield* db.queryRows(`${auditQuery} ASC`, [orgId], AuditEventRowSchema);
 
       const all: AuditRow[] = rows.map((row) => ({
         id: row.id,
@@ -107,12 +116,14 @@ export class AuditService extends Context.Service<
         createdAt: row.created_at,
       }));
 
-      const filterActorId = options.actorId;
+      if (takeTail) {
+        return all.toReversed();
+      }
 
       const filtered =
-        filterActorId === undefined || filterActorId.length === 0
+        actorId === undefined || actorId.length === 0
           ? all
-          : all.filter((row) => actorAppearsIn(row, filterActorId));
+          : all.filter((row) => actorAppearsIn(row, actorId));
 
       if (options.limit !== undefined && options.limit > 0 && filtered.length > options.limit) {
         return filtered.slice(-options.limit);
@@ -123,7 +134,7 @@ export class AuditService extends Context.Service<
 
     const verifyAuditChain = Effect.fn("audit.verify_chain")(function* (orgId: string) {
       const rows = yield* db.queryRows(
-        "SELECT id,event_type,payload_json,prev_hash,event_hash,created_at FROM audit_events WHERE org_id=? ORDER BY audit_seq ASC",
+        `${auditQuery} ASC`,
         [orgId],
         AuditEventRowSchema,
       );

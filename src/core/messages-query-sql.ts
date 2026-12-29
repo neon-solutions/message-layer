@@ -48,8 +48,7 @@ const buildReadableStreamsCte = (principal: Principal, scope: MessageQueryScope)
 const watermarkColumn = (unread: UnreadWatermark): string =>
   unread === "ack" ? "cur.last_ack_seq" : "cur.last_seen_seq";
 
-const pushStreamAndAuthorPredicates = (
-  principal: Principal,
+const pushStreamPredicates = (
   filter: ValidatedMessageQueryFilter,
   clauses: string[],
   params: SqlValue[],
@@ -68,7 +67,14 @@ const pushStreamAndAuthorPredicates = (
     clauses.push(`rs.stream_type IN (${filter.streamTypes.map(() => "?").join(",")})`);
     params.push(...filter.streamTypes);
   }
+};
 
+const pushAuthorPredicates = (
+  principal: Principal,
+  filter: ValidatedMessageQueryFilter,
+  clauses: string[],
+  params: SqlValue[],
+): void => {
   if (filter.authorActorId !== undefined) {
     clauses.push("m.actor_id = ?");
     params.push(filter.authorActorId);
@@ -166,7 +172,7 @@ const buildWhereClauses = (
     clauses.push(`m.stream_seq > COALESCE(${watermarkColumn(unread)}, 0)`);
   }
 
-  pushStreamAndAuthorPredicates(principal, filter, clauses, params);
+  pushAuthorPredicates(principal, filter, clauses, params);
   pushTimePredicates(filter, clauses, params);
   pushTargetPredicates(filter, clauses, params);
 
@@ -179,6 +185,8 @@ export const buildQueryMessagesSql = (
 ): SqlQuery => {
   const cte = buildReadableStreamsCte(principal, options.scope);
   const where = buildWhereClauses(principal, options, options.unread);
+  pushStreamPredicates(options, where.clauses, where.params);
+
   const params: SqlValue[] = [...cte.params];
 
   const cursorJoin =
@@ -225,7 +233,20 @@ export const buildUnreadSummarySql = (
   const where = buildWhereClauses(principal, options, options.unread);
   const col = watermarkColumn(options.unread);
 
-  const params: SqlValue[] = [...cte.params, principal.actorId, ...where.params, options.limit];
+  const streams: WhereBuild = { clauses: [], params: [] };
+
+  pushStreamPredicates(options, streams.clauses, streams.params);
+
+  const streamFilter = streams.clauses.length === 0 ? "" : `WHERE ${streams.clauses.join(" AND ")}`;
+
+  const params: SqlValue[] = [
+    ...cte.params,
+    principal.orgId,
+    principal.actorId,
+    ...where.params,
+    ...streams.params,
+    options.limit,
+  ];
 
   const sql = `WITH ${cte.sql},
 per_stream AS (
@@ -233,14 +254,18 @@ per_stream AS (
          rs.stream_type,
          rs.channel_id,
          COALESCE(${col}, 0)::int AS cursor_seq,
-         COUNT(*)::int AS unread_count,
-         MAX(m.stream_seq)::int AS latest_seq,
-         MAX(m.created_at) AS latest_created_at
-  FROM messages m
-  INNER JOIN readable_streams rs ON rs.stream_id = m.stream_id
-  LEFT JOIN cursors cur ON cur.org_id = m.org_id AND cur.actor_id = ? AND cur.stream_id = m.stream_id
-  WHERE ${where.clauses.join(" AND ")}
-  GROUP BY rs.stream_id, rs.stream_type, rs.channel_id, COALESCE(${col}, 0)
+         unread.*
+  FROM readable_streams rs
+  LEFT JOIN cursors cur ON cur.org_id = ? AND cur.actor_id = ? AND cur.stream_id = rs.stream_id
+  CROSS JOIN LATERAL (
+    SELECT COUNT(*)::int AS unread_count,
+           MAX(m.stream_seq)::int AS latest_seq,
+           MAX(m.created_at) AS latest_created_at
+    FROM messages m
+    WHERE m.stream_id = rs.stream_id AND ${where.clauses.join(" AND ")}
+    HAVING COUNT(*) > 0
+  ) unread
+  ${streamFilter}
 )
 SELECT stream_id,
        stream_type,

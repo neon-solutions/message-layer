@@ -1,5 +1,23 @@
 # Benchmarks
 
+## Messaging
+
+```bash
+pnpm bench:messaging
+BENCH_HISTORY=10000 BENCH_SAMPLES=100 BENCH_READERS=16 pnpm bench:messaging
+pnpm bench:fanout
+```
+
+`bench:messaging` runs the service on in-memory PGlite. Set `BENCH_POSTGRES_URL` to an empty, disposable Postgres database to use Postgres. Each run creates a new org and leaves its data in Postgres. Use a fresh database for each comparison.
+
+The defaults are 1,000 existing messages, five warmups and 50 measured calls per workload, and eight distinct private-channel subscribers. Each JSON line reports p50, p95 and p99 latency in milliseconds for the whole call and throughput over the measured calls. Use at least 100 samples for p99. Run the same script on both revisions, alternate their order, and keep the machine, database and inputs the same.
+
+- Append, retry and burst measure writes, including the transaction and audit chain. Burst latency covers eight concurrent writes to one stream. Throughput counts messages. The 64-part workload counts one message per call.
+- List, inbox, replay and audit report rows per second. Unread reports summaries per second with ten unseen messages.
+- Append to last reader starts before the write and waits for the write result and the matching WebSocket frame on every connection. Throughput counts completed writes. The run checks the audit chain after delivery.
+
+`bench:fanout` isolates synchronous event routing. Eight listeners per stream and two listeners across streams subscribe to the in-process bus. One stream receives the writes. The steady case keeps all listeners and the replacement case reconnects one listener during each publish. Each sample averages 100 publishes in microseconds, with 50 samples after five warmups. The benchmark checks the delivery count. Use the last-reader workload for network latency.
+
 ## Search
 
 `pnpm bench:search` measures `GET /v1/search` on [LongMemEval-S](https://huggingface.co/datasets/xiaowu0162/longmemeval-cleaned), a public set of questions about long chat histories. Each question becomes an org, each of its about 50 conversations a public channel, and each of its about 500 turns a message. The dataset names the messages and conversations that hold the answer, so scoring needs no model.
