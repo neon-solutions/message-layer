@@ -421,6 +421,17 @@ const upload = (...name: readonly PieceName[]): Upload => ({
 
 const constructed = [
   {
+    name: "repeated multilingual filenames retain each upload's bytes",
+    enters: ["name outside Latin-1", "name outside the basic plane"],
+    build: (): History => ({
+      uploads: CONTENTS.map((bytes) => ({
+        name: ["japanese", "emoji", "extension"],
+        type: "text",
+        bytes,
+      })),
+    }),
+  },
+  {
     name: "a leading byte order mark belongs to the filename",
     enters: ["leading byte order mark"],
     build: (): History => ({

@@ -31,7 +31,9 @@ for (const before of [false, true]) {
   }
 }
 
-histories.push({ promoteRoot: false, before: false, after: false, change: "redact" });
+for (const change of ["redact", "edit"] as const) {
+  histories.push({ promoteRoot: false, before: false, after: false, change });
+}
 
 type Unit = {
   readonly text: string;
@@ -267,7 +269,7 @@ oracleProperty({
   label: ({ promoteRoot, change, before, after }) =>
     promoteRoot
       ? `${change} with ${Number(before)} earlier and ${Number(after)} later duplicates`
-      : "redact an unpromoted sole source",
+      : `${change} an unpromoted sole source`,
   model,
   driver: async ({ promoteRoot, before, after, change }, observe) => {
     const { owner, reader, outsider, channel, control, labels, append, snapshot, unit } = await setup();

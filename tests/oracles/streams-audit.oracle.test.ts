@@ -279,6 +279,19 @@ oracleProperty({
       "delete-org-with-plugins",
     ],
     constructed: [
+      ...[0, 4].map((redactIndex) => ({
+        name: `redaction keeps slot ${redactIndex + 1} of five through cleanup`,
+        enters: ["delete-channel-cleanup", "delete-org-with-plugins"],
+        build: (): IntegrityScenario => ({
+          messageCount: 5,
+          redactIndex,
+          tamper: "none",
+          editLast: true,
+          reRegisterDisabledCommand: true,
+          deleteChannelCleanup: true,
+          deleteOrgWithPluginRows: true,
+        }),
+      })),
       {
         name: "edit and redact the same message before retry and payload tampering",
         enters: ["tampered-payload", "edit-before-retry"],

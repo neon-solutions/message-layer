@@ -358,6 +358,18 @@ const granting = (resource: Resource, expiry: Grant["expiry"] = "none"): History
 
 const constructed = [
   {
+    name: "a replacement read grant coexists with revoked stream grants",
+    enters: ["a revoked grant", "durable_stream:read for the org", "a scope"],
+    build: (): History => ({
+      scopes: ["durable_stream:write"],
+      grants: [
+        { capability: "durable_stream:read", resource: "any org", isRevoked: true, expiry: "none" },
+        { capability: "durable_stream:write", resource: "the org", isRevoked: true, expiry: "none" },
+        { capability: "durable_stream:read", resource: "the org", isRevoked: false, expiry: "none" },
+      ],
+    }),
+  },
+  {
     name: "expired org grants with a positive timezone offset",
     enters: ["expired grant"],
     build: (): History => granting("the org", "past"),

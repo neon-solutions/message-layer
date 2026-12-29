@@ -481,6 +481,20 @@ afterAll(async () => {
   await (await running)?.close();
 });
 
+const statusOf = async (response: Response): Promise<string> => {
+  try {
+    const answer = await response.json();
+
+    return response.ok ? "accepted" : `${response.status} ${answer.code}`;
+  } catch (error) {
+    if (error instanceof SyntaxError) {
+      return `${response.status} invalid JSON`;
+    }
+
+    throw error;
+  }
+};
+
 const drive = async (
   { attempts }: History,
   observe: (checkpoint: string, value: unknown) => void,
@@ -551,9 +565,7 @@ const drive = async (
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
 
-    const answer = await response.json();
-
-    let status = response.ok ? "accepted" : `${response.status} ${answer.code}`;
+    let status = await statusOf(response);
 
     if (response.ok && readBack !== undefined) {
       const messages = await service.listMessages(caller, readBack.streamId);
@@ -586,6 +598,10 @@ const check = (_: History, trace: readonly Observation[], model: readonly Answer
   ) ?? pass;
 
 const namesOf = (attempts: readonly Attempt[]): string[] => [...reached({ attempts })];
+
+const cursorAttempts = everyAttempt.filter(({ request, field }) =>
+  request === "move a cursor" && (field === "lastSeenSeq" || field === "lastAckSeq"),
+);
 
 const everyField = VALUES.map((value) => {
   const attempts = attemptsWith((_, tried) => tried === value);
@@ -621,7 +637,14 @@ oracleProperty({
     runs: 15,
     fixedSeeds: [7, 2026],
     states: everyField.flatMap((history) => history.enters),
-    constructed: everyField,
+    constructed: [
+      ...everyField,
+      {
+        name: "an out-of-range cursor is followed by a valid update",
+        enters: namesOf(cursorAttempts),
+        build: (): History => ({ attempts: cursorAttempts.toReversed() }),
+      },
+    ],
     bases: 1,
   },
   model: answersTo,

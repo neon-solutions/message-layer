@@ -395,6 +395,17 @@ const command = (
 
 const constructed = [
   {
+    name: "restart restores missing first targets across messages without duplicating later ones",
+    enters: ["message that lost one of its targets"],
+    build: (): History => ({
+      messages: [
+        [mention("two\nlines"), command("deploy", "two\nlines"), mention("two\nlines")],
+        [command("status", "two\nlines", { owner: "bot" }), mention("two\nlines")],
+      ],
+      lost: "of the first part",
+    }),
+  },
+  {
     name: "a command and a mention on opposite sides of the 500-part boundary",
     enters: ["one message spans two backfill pages"],
     build: (): History => ({

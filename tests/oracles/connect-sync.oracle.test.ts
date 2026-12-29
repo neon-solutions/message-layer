@@ -295,7 +295,7 @@ const deliver = async (
   }
 
   const answer = await current.hosts[to][0].fetch(
-    new Request(`http://127.0.0.1${request.url ?? ""}`, { method: "POST", headers, body }),
+    new Request(`http://127.0.0.1${request.url ?? ""}`, { method: "POST", headers, body: new Uint8Array(body) }),
   );
 
   const accepted = answer.status === 200 && message !== undefined ? sent : undefined;
@@ -991,6 +991,25 @@ const during = (on: SideName, moment: Moment, op: Write | "other host" | "peer")
 const constructed = [
   {
     enters: STATES.retried,
+    name: "lost answers and a busy peer across hosts with edits and replies",
+    ops: [
+      post("acme"),
+      post("acme"),
+      flush("acme", "answer lost"),
+      edit("acme"),
+      { ...flush("acme", "busy"), host: 1 },
+      flush("acme", "request lost"),
+      edit("acme"),
+      { ...flush("acme", "answer lost"), host: 1 },
+      post("globex", 0),
+      post("acme", 0),
+      flush("acme"),
+      flush("globex", "answer lost"),
+      edit("globex"),
+    ],
+  },
+  {
+    enters: STATES.retried,
     ops: [
       post("acme"),
       flush("acme", "answer lost"),
@@ -1075,7 +1094,7 @@ const constructed = [
     enters: STATES.moderated,
     ops: [post("acme"), flush("acme"), moderate("globex"), edit("acme"), post("globex", 0)],
   },
-] as const satisfies readonly { readonly enters: string; readonly ops: History["ops"] }[];
+] as const satisfies readonly { readonly name?: string; readonly enters: string; readonly ops: History["ops"] }[];
 
 const corrupt =
   (side: SideName, change: (seen: readonly Seen[]) => readonly Seen[]) =>
@@ -1110,10 +1129,10 @@ oracleProperty({
     runs: 25,
     fixedSeeds: [7, 2026],
     states: Object.values(STATES),
-    constructed: constructed.map(({ enters, ops }) => ({
-      name: enters,
-      enters: [enters],
-      build: (): History => ({ ops }),
+    constructed: constructed.map((entry) => ({
+      name: "name" in entry ? entry.name : entry.enters,
+      enters: [entry.enters],
+      build: (): History => ({ ops: entry.ops }),
     })),
     bases: 1,
   },

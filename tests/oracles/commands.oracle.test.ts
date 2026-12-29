@@ -403,6 +403,7 @@ const check = (
     ["setup", "ready"],
     ...calls.map((call, index) => [outcomeAt(index), call] as const),
     ["nonmember listing", isDeleted(registry, 1) ? "missing" : "denied"],
+    ["resolution orgs match", true],
     ["activated commands", registry.activations],
     ["listings", listings(registry)],
     ...PLACES.flatMap(({ place, scope }) =>
@@ -816,6 +817,13 @@ const drive = async (
 
     observe(outcomeAt(index), { outcome, stored: await storedRegistrations(world) });
   }
+
+  observe(
+    "resolution orgs match",
+    world.events.every(({ type, orgId, payload }) =>
+      type !== "permission_request.resolved" || payload.orgId === orgId,
+    ),
+  );
 
   observe(
     "activated commands",

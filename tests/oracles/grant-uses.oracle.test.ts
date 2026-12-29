@@ -572,6 +572,12 @@ const expectedEvents = (
 };
 
 const check = (history: UsesHistory, trace: readonly Observation[], start: Uses): Verdict => {
+  const failure = trace.find(({ checkpoint }) => checkpoint === "grant failure");
+
+  if (failure !== undefined) {
+    return violation(failure.checkpoint, String(failure.value), LAW);
+  }
+
   let before = start;
 
   for (const [index, step] of stepsOf(history, trace).entries()) {
@@ -629,6 +635,11 @@ const isCommandRollback = (grants: readonly GrantSpec[], op: WriteOp, before: Us
 
 const reached = (history: UsesHistory, trace: readonly Observation[]): Set<string> => {
   const states = new Set<string>();
+
+  if (trace.some(({ checkpoint }) => checkpoint === "grant failure")) {
+    return states;
+  }
+
   let before: Uses = history.grants.map(() => 0);
 
   for (const [index, step] of stepsOf(history, trace).entries()) {
@@ -745,6 +756,12 @@ const drive = async (history: UsesHistory, observe: Observe): Promise<void> => {
 
   try {
     await sendWrites({ db, bus, service }, history, observe);
+  } catch (error) {
+    if (!(error instanceof PermissionError)) {
+      throw error;
+    }
+
+    observe("grant failure", "an admin write was refused while preparing a grant or its target");
   } finally {
     await service.dispose();
   }
@@ -782,7 +799,11 @@ const sendWrites = async (
   let announced: unknown[] = [];
   let events: string[] = [];
 
-  bus.subscribe(({ type, payload }) => {
+  bus.subscribe(({ type, payload, orgId }) => {
+    if (type === "grant.revoked" && payload.orgId !== orgId) {
+      observe("grant failure", "the revocation names a different org than its event");
+    }
+
     if (type === "message.appended" || type === "command.invoked") {
       events.push(type);
     } else if (type === "permission_request.created") {
@@ -870,6 +891,20 @@ const plain = (...names: readonly WriteName[]): WriteOp[] =>
 const ROLLBACK = "missing command capability rolls back the last append use";
 
 const constructed = [
+  {
+    name: "a retry leaves the last use for an edit and still works afterwards",
+    enters: ["repeat write while a grant could pay", pays("edit a message"), "write after the last use"],
+    build: (): UsesHistory => ({
+      grants: [grant("message:append", 2)],
+      ops: [
+        ...plain("append a message"),
+        { write: "append a message", variant: "repeat" },
+        ...plain("edit a message"),
+        { write: "append a message", variant: "repeat" },
+        ...plain("append a message"),
+      ],
+    }),
+  },
   {
     name: ROLLBACK,
     enters: ["append rolled back for command denial", "append rolled back for command request"],

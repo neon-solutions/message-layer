@@ -16,7 +16,8 @@
  * listener behind. When it breaks, a client that tracks the last `streamSeq` never learns of the
  * event it missed.
  *
- * A redaction has a position of its own, so a client that was away learns of it from the replay.
+ * Edits and redactions take their own positions. An edit records only newly added mentions.
+ * Retrying an append with the same key takes no position, even after an edit or redaction.
  *
  * The server's database is a real one whose answers the history can hold back and release in either
  * order, as a slow connection would. Writes go through a second service that is never held back, so
@@ -44,7 +45,7 @@ import type { SqlDatabase } from "../../src/db.js";
 import { connect } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
 import { MessageLayer } from "../../src/service.js";
-import type { Principal } from "../../src/types.js";
+import type { MessagePart, Principal } from "../../src/types.js";
 import { attachWebSocketServer } from "../../src/ws.js";
 
 const LAW = "ml-websocket-delivery";
@@ -52,13 +53,16 @@ const LAW = "ml-websocket-delivery";
 /** What waits: the replay before it is read, the replay's answer, or every answer. */
 type Held = "replay" | "replay answer" | "all answers";
 
+type Start = "start" | "previous" | "latest" | "next";
+
 type Op =
   | { readonly op: "append"; readonly mention: boolean }
-  | { readonly op: "edit" }
+  | { readonly op: "edit"; readonly mention: boolean }
+  | { readonly op: "retry" }
   /** Redacts the latest message that isn't. */
   | { readonly op: "redact" }
   /** From `next`, the client already knows of a message that isn't there yet. */
-  | { readonly op: "subscribe"; readonly from: "start" | "latest" | "next" }
+  | { readonly op: "subscribe"; readonly from: Start }
   | { readonly op: "unsubscribe" }
   | { readonly op: "lose access" }
   | { readonly op: "hold"; readonly what: Held }
@@ -78,11 +82,12 @@ const historyArb: Arbitrary<History> = record({
       appendArb,
       appendArb,
       appendArb,
-      record({ op: constant("edit" as const) }),
+      record({ op: constant("edit" as const), mention: boolean() }),
+      record({ op: constant("retry" as const) }),
       record({ op: constant("redact" as const) }),
       record({
         op: constant("subscribe" as const),
-        from: constantFrom<("start" | "latest" | "next")[]>("start", "latest", "next"),
+        from: constantFrom<Start[]>("start", "previous", "latest", "next"),
       }),
       record({ op: constant("unsubscribe" as const) }),
       record({ op: constant("lose access" as const) }),
@@ -95,7 +100,7 @@ const historyArb: Arbitrary<History> = record({
         first: constantFrom<("oldest" | "newest")[]>("oldest", "newest"),
       }),
     ),
-    { minLength: 3, maxLength: 12 },
+    { minLength: 3, maxLength: 16 },
   ),
   hangsUp: boolean(),
 });
@@ -274,40 +279,55 @@ const createModel = () => {
   };
 };
 
-const fromSeqOf = (from: "start" | "latest" | "next", lastSeq: number): number => {
+const fromSeqOf = (from: Start, lastSeq: number): number => {
   if (from === "start") {
     return 0;
+  }
+
+  if (from === "previous") {
+    return Math.max(0, lastSeq - 1);
   }
 
   return from === "latest" ? lastSeq : lastSeq + 1;
 };
 
+// Each surviving append contributes one current mention flag. An edit replaces the top one.
+const writeEvents = (
+  mentions: boolean[],
+  op: Extract<Op, { op: "append" | "edit" }>,
+  seq: number,
+): Committed[] => {
+  const previous = op.op === "edit" ? mentions.pop() : false;
+
+  if (previous === undefined) {
+    return [];
+  }
+
+  mentions.push(op.mention);
+
+  const type = op.op === "edit" ? "message.edited" : "message.appended";
+  const events = [{ name: `${seq} ${type}`, seq }];
+
+  if (op.mention && !previous) {
+    events.push({ name: `${seq} mention.recorded`, seq });
+  }
+
+  return events;
+};
+
 /** `hangsUp` is null for a history that is still going on. */
 const modelAfter = (ops: readonly Op[], hangsUp: boolean | null): Model => {
   const model = createModel();
-  let unredacted = 0;
+  const mentions: boolean[] = [];
   let access = true;
 
   for (const op of ops) {
-    if (op.op === "append") {
-      const seq = model.lastSeq() + 1;
-
-      unredacted += 1;
-      model.commit(
-        { name: `${seq} message.appended`, seq },
-        ...(op.mention ? [{ name: `${seq} mention.recorded`, seq }] : []),
-      );
-    } else if (op.op === "edit") {
-      if (unredacted > 0) {
-        const seq = model.lastSeq() + 1;
-
-        model.commit({ name: `${seq} message.edited`, seq });
-      }
+    if (op.op === "append" || op.op === "edit") {
+      model.commit(...writeEvents(mentions, op, model.lastSeq() + 1));
     } else if (op.op === "redact") {
-      if (unredacted > 0) {
+      if (mentions.pop() !== undefined) {
         const seq = model.lastSeq() + 1;
 
-        unredacted -= 1;
         model.commit({ name: `${seq} message.redacted`, seq });
       }
     } else if (op.op === "hold") {
@@ -317,7 +337,7 @@ const modelAfter = (ops: readonly Op[], hangsUp: boolean | null): Model => {
     } else if (op.op === "lose access") {
       access = false;
       model.loseAccess();
-    } else if (access) {
+    } else if (access && op.op !== "retry") {
       model.request(
         op.op === "unsubscribe" ? "unsubscribe" : { fromSeq: fromSeqOf(op.from, model.lastSeq()) },
       );
@@ -345,7 +365,10 @@ const inSeqOrder = (frames: readonly string[]): string[] => {
     const previous = ordered.at(-1);
     const [seq] = frame.split(" ");
 
-    if (previous === `${seq} mention.recorded` && frame === `${seq} message.appended`) {
+    if (
+      previous === `${seq} mention.recorded` &&
+      (frame === `${seq} message.appended` || frame === `${seq} message.edited`)
+    ) {
       ordered.splice(-1, 1, frame, previous);
     } else {
       ordered.push(frame);
@@ -402,7 +425,7 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
   let heldEvents = 0;
   let access = true;
   let lastSeq = 0;
-  let unredacted = 0;
+  const mentions: boolean[] = [];
   let known = 0;
 
   for (const op of ops) {
@@ -438,6 +461,10 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
         subscribing = held !== null;
         live = held === null;
         known = fromSeqOf(op.from, lastSeq);
+
+        if (op.from === "previous" && known > 0) {
+          states.add("replay from one position behind");
+        }
       }
     } else if (op.op === "unsubscribe") {
       if (subscribing) {
@@ -451,7 +478,19 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
       live = false;
       subscribing = false;
       heldEvents = 0;
-    } else if (op.op === "append" || unredacted > 0) {
+    } else if (op.op === "retry") {
+      if (lastSeq > 0 && live) {
+        states.add("retry while subscribed");
+      }
+    } else if (op.op === "append" || mentions.length > 0) {
+      if (op.op === "edit") {
+        if (live && op.mention && mentions.at(-1) === true) {
+          states.add("live edit keeps a mention");
+        }
+
+        mentions[mentions.length - 1] = op.mention;
+      }
+
       const action = { append: "message", edit: "edit", redact: "redaction" }[op.op];
 
       if (subscribing && held === "replay answer") {
@@ -462,7 +501,12 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
 
       heldEvents += live && held === "all answers" ? 1 : 0;
       lastSeq += 1;
-      unredacted += { edit: 0, append: 1, redact: -1 }[op.op];
+
+      if (op.op === "append") {
+        mentions.push(op.mention);
+      } else if (op.op === "redact") {
+        mentions.pop();
+      }
 
       if (live && op.op === "append" && lastSeq === known) {
         states.add("a message the client already knows");
@@ -702,6 +746,22 @@ const drive = async (
   let lastSeq = 0;
   const unredacted: string[] = [];
 
+  const parts = (index: number, mention: boolean): MessagePart[] => {
+    const text: MessagePart = { type: "text", payload: { text: `version ${index}` } };
+
+    return mention ? [text, { type: "mention", payload: { actorId: admin.actorId } }] : [text];
+  };
+
+  const post = async (index: number, mention: boolean) =>
+    writer.appendMessage(admin, {
+      streamId: channel,
+      streamType: "channel",
+      parts: parts(index, mention),
+      idempotencyKey: String(index),
+    });
+
+  let retry: (() => ReturnType<typeof post>) | undefined = undefined;
+
   try {
     for (const [index, op] of ops.entries()) {
       if (op.op === "hold") {
@@ -712,30 +772,19 @@ const drive = async (
         access = false;
         await writer.removeChannelMember(admin, channel, reader.actorId);
       } else if (op.op === "append") {
-        const appended = await writer.appendMessage(admin, {
-          streamId: channel,
-          streamType: "channel",
-          parts: [
-            { type: "text", payload: { text: "hi" } },
-            ...(op.mention
-              ? [{ type: "mention" as const, payload: { actorId: admin.actorId } }]
-              : []),
-          ],
-          idempotencyKey: String(lastSeq),
-        });
+        const appended = await post(index, op.mention);
 
-        if (!("messageId" in appended)) {
-          throw new Error("the append was denied");
-        }
-
+        retry = async () => post(index, op.mention);
         lastSeq += 1;
         unredacted.push(appended.messageId);
+      } else if (op.op === "retry") {
+        await retry?.();
       } else if (op.op === "edit") {
         const target = unredacted.at(-1);
 
         if (target !== undefined) {
+          await writer.editMessage(admin, target, parts(index, op.mention));
           lastSeq += 1;
-          await writer.editMessage(admin, target, [{ type: "text", payload: { text: `edit-${lastSeq}` } }]);
         }
       } else if (op.op === "redact") {
         const target = unredacted.pop();
@@ -801,13 +850,34 @@ const release: Op = { op: "release", first: "oldest" };
 
 const history = (...ops: readonly Op[]): History => ({ ops, hangsUp: false });
 
+const addMention: Op = { op: "edit", mention: true };
+const retry: Op = { op: "retry" };
+
 const constructed = [
   {
     name: "an edit before replay and another while the next replay waits",
     enters: ["edit before the replay", "edit during a replay"],
     build: (): History =>
-      history(append, holdReplay, subscribe, { op: "edit" }, release, { op: "unsubscribe" },
-        holdAnswer, { op: "subscribe", from: "latest" }, { op: "edit" }, release, { op: "redact" }),
+      history(append, holdReplay, subscribe, { op: "edit", mention: false }, release, { op: "unsubscribe" },
+        holdAnswer, { op: "subscribe", from: "latest" }, { op: "edit", mention: false }, release, { op: "redact" }),
+  },
+  {
+    name: "edits add, keep, remove and restore a mention across replay and live delivery",
+    enters: ["edit during a replay", "live edit keeps a mention", "retry while subscribed"],
+    build: (): History =>
+      history(
+        append, holdAnswer, subscribe, addMention, retry, release, addMention,
+        { op: "edit", mention: false }, addMention, { op: "redact" }, retry, mention,
+      ),
+  },
+  {
+    name: "resume after the append but before the edit",
+    enters: ["replay from one position behind"],
+    build: (): History =>
+      history(
+        subscribe, append, { op: "unsubscribe" }, addMention,
+        { op: "subscribe", from: "previous" }, retry, append,
+      ),
   },
   {
     name: "a message and a redaction commit before the replay is read",
@@ -928,6 +998,18 @@ oracleProperty({
       law: LAW,
       history: { constructed: "an edit before replay and another while the next replay waits" },
       corrupt: changeFrames((frames) => frames.filter((frame) => frame !== "3 message.edited")),
+    },
+    {
+      name: "rejects a missing mention at the resumed edit",
+      law: LAW,
+      history: { constructed: "resume after the append but before the edit" },
+      corrupt: changeFrames((frames) => frames.filter((frame) => frame !== "2 mention.recorded")),
+    },
+    {
+      name: "rejects new delivery of a retried append",
+      law: LAW,
+      history: { constructed: "resume after the append but before the edit" },
+      corrupt: changeFrames((frames) => [...frames, "1 message.appended"]),
     },
     {
       name: "rejects an event that the replay had already",

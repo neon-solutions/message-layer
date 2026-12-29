@@ -266,12 +266,30 @@ oracleProperty({
     states: [
       "resumed-offset-read",
       "redaction-after-edit",
+      "empty-resume",
       "private-denied-403",
       "outsider-denied-403",
       "bob-granted-and-revoked",
       "deleted-channel-cleaned",
     ],
     constructed: [
+      {
+        name: "independent offsets survive idle reads and deletion of the other stream",
+        enters: ["empty-resume", "resumed-offset-read", "deleted-channel-cleaned"],
+        build: (): StreamOp[] => [
+          { kind: "appendBatch", channel: "pub", texts: ["p1", "p2"] },
+          { kind: "appendBatch", channel: "priv", texts: ["s1"] },
+          { kind: "read", actor: "alice", channel: "pub" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "pub" },
+          { kind: "appendBatch", channel: "priv", texts: ["s2", "s3", "s4"] },
+          { kind: "appendBatch", channel: "pub", texts: ["p3"] },
+          { kind: "read", actor: "alice", channel: "pub" },
+          { kind: "deletePubChannel" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "priv" },
+        ],
+      },
       {
         name: "resume after edit, empty read, revoke, redact and restore access",
         enters: ["redaction-after-edit", "resumed-offset-read", "bob-granted-and-revoked"],
@@ -535,10 +553,6 @@ oracleProperty({
                 );
               }
             } else {
-              if (resumed) {
-                observe("reach", "resumed-offset-read");
-              }
-
               const events = exit.value.events
                 .filter((event) => event.streamSeq !== null)
                 .map(({ type, streamSeq, streamId: id, orgId, payload }) => {
@@ -550,6 +564,10 @@ oracleProperty({
 
                   return `${streamSeq} ${type} ${positions.get(messageId)}`;
                 });
+
+              if (resumed) {
+                observe("reach", events.length === 0 ? "empty-resume" : "resumed-offset-read");
+              }
 
               if (op.actor === "alice" && exit.value.nextOffset !== null) {
                 savedOffsets[op.channel] = exit.value.nextOffset;

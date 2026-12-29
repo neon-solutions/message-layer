@@ -29,7 +29,7 @@
  * The model (serial-writes.ts) applies one write to a small state. The check tries every order of
  * a round, keeps the states whose results equal the observed ones, and requires one of them to
  * equal the settled state; the next round starts from those. When several grants can pay, the
- * contract doesn't say which one does, so each is allowed. The seven constructed histories put the
+ * contract doesn't say which one does, so each is allowed. The constructed histories put the
  * overlaps in one round: a contended last use, a retry beside its original, writes and requests
  * for approval beside the deletion of their channel, the first appends to a stream, an edit beside the
  * redaction of its message, and each one-time write sent twice.
