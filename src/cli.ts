@@ -1,5 +1,8 @@
 #!/usr/bin/env node
-import { NodeRuntime, NodeServices, NodeWS } from "@effect/platform-node";
+// By module, because the index also loads servers and clusters, a third of the start-up time.
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeWS from "@effect/platform-node/NodeWS";
 import { Effect, Runtime } from "effect";
 import { FetchHttpClient } from "effect/http";
 import { runCli } from "./cli/program.js";
