@@ -36,7 +36,7 @@ await startServer({
 });
 ```
 
-Plugins can also be specified by string name via `PLUGINS` env var. A `plugins` list in code replaces that one, so put every plugin that the server needs in it, auth included:
+Plugins can also be specified by string name via `PLUGINS` env var. A `config` in code is used instead of `MESSAGE_LAYER_CONFIG`, and its `plugins` list instead of `PLUGINS`, so put every plugin that the server needs in it, auth included:
 
 ```bash
 PLUGINS=request-logging,websocket,webhooks node dist/server.js
