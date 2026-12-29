@@ -43,7 +43,7 @@ const presenter: CliOutput.Presenter = {
     Predicate.isTagged(event, "InvalidInvocation")
       ? Effect.flatMap(CliOutput.Formatter, (formatter) =>
           Console.error(
-            `${formatter.formatErrors(event.errors)}\n\nUSAGE\n  ${event.helpDoc.usage}\n\nRun ${event.commandPath.join(" ")} --help for all flags.`,
+            `${formatter.formatErrors(event.errors)}\n\nUSAGE\n  ${event.helpDoc.usage}\n\nRun ${event.commandPath.join(" ")} --help for more.`,
           ),
         )
       : CliOutput.defaultPresenter.present(event),

@@ -117,9 +117,10 @@ export const api = Command.make(
   {
     path: Argument.String("path").pipe(
       Argument.withDescription("With its query, such as /health/meta"),
-      Argument.filter((value) => value.startsWith("/"), () => "The path has to start with /"),
+      Argument.filter((value) => value.startsWith("/"), () => "a path that starts with /"),
     ),
     method: Flag.Literals("method", ["GET", "POST", "PUT", "PATCH", "DELETE"]).pipe(
+      Flag.withDescription("Needed with --body"),
       Flag.withAlias("X"),
       Flag.withDefault("GET"),
     ),
