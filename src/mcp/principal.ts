@@ -1,4 +1,4 @@
-import { Context, Match, Schema } from "effect";
+import { Cause, Context, Effect, ErrorReporter, Match, Schema } from "effect";
 import type { MessageLayerDomainError } from "../core/errors.js";
 import type { Principal } from "../core/schemas.js";
 
@@ -50,3 +50,20 @@ export const mapDomainErrorToMcpToolError = (error: MessageLayerDomainError): Mc
     ),
     Match.exhaustive,
   );
+
+/** Clients get "unexpected error" for these, so the log is where the cause shows. */
+export const logInternalError =
+  (message: string) =>
+  (error: MessageLayerDomainError): Effect.Effect<void> =>
+    Match.value(error).pipe(
+      Match.tag("DatabaseError", "StorageError", "TransportError", (err) =>
+        Effect.logError(message, {
+          operation: err.operation,
+          message: err.message,
+        }).pipe(Effect.andThen(err.pipe(Cause.fail, ErrorReporter.report))),
+      ),
+      Match.orElse(() => Effect.void),
+    );
+
+export const logDefects = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.tapDefect(self, (defect) => Effect.logError("Unhandled MCP events defect", defect));

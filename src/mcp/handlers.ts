@@ -1,4 +1,4 @@
-import { Cause, Effect, ErrorReporter, Match } from "effect";
+import { Effect } from "effect";
 import type { Tool } from "effect/ai";
 import { ChannelService } from "../core/channels.js";
 import type { MessageLayerDomainError } from "../core/errors.js";
@@ -6,7 +6,7 @@ import { MessageService } from "../core/messages.js";
 import { OrgService } from "../core/orgs.js";
 import { PermissionRequestService } from "../core/permission-requests.js";
 import type { JsonObject } from "../core/schemas.js";
-import { CurrentPrincipal, mapDomainErrorToMcpToolError } from "./principal.js";
+import { CurrentPrincipal, logInternalError, mapDomainErrorToMcpToolError } from "./principal.js";
 import type { McpToolError } from "./principal.js";
 import { MessageLayerMcpToolkit } from "./tools.js";
 
@@ -14,24 +14,13 @@ type Tools = typeof MessageLayerMcpToolkit.tools;
 
 type ToolInput<Name extends keyof Tools> = Tool.Parameters<Tools[Name]>;
 
-const logInternalToolError = (error: MessageLayerDomainError): Effect.Effect<void> =>
-  Match.value(error).pipe(
-    Match.tag("DatabaseError", "StorageError", "TransportError", (err) =>
-      Effect.logError("MCP tool failed", {
-        operation: err.operation,
-        message: err.message,
-      }).pipe(Effect.andThen(err.pipe(Cause.fail, ErrorReporter.report))),
-    ),
-    Match.orElse(() => Effect.void),
-  );
-
 // Match the HTTP transport's uninterruptible boundary so a client cancellation mid-commit
 // cannot commit a row to Postgres while dropping its post-commit EventBus publish.
 const mapToolFailure = <A, R>(
   effect: Effect.Effect<A, MessageLayerDomainError, R>,
 ): Effect.Effect<A, McpToolError, R> =>
   effect.pipe(
-    Effect.tapError(logInternalToolError),
+    Effect.tapError(logInternalError("MCP tool failed")),
     Effect.mapError(mapDomainErrorToMcpToolError),
     Effect.uninterruptible,
   );

@@ -7,6 +7,7 @@ import { ClientService } from "./clients.js";
 import { RuntimeClockId } from "./clock-id.js";
 import { CommandService } from "./commands.js";
 import { DatabaseService } from "./db.js";
+import { EventFeedService } from "./event-feed.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
 import { MessageService } from "./messages.js";
@@ -31,7 +32,8 @@ export type MessageLayerServices =
   | CommandService
   | MessageService
   | ArtifactService
-  | ClientService;
+  | ClientService
+  | EventFeedService;
 
 export const buildMessageLayerLive = (
   db: SqlDatabase,
@@ -64,5 +66,6 @@ export const buildMessageLayerLive = (
     MessageService.layer,
     ArtifactService.layer,
     ClientService.layer,
+    EventFeedService.layer,
   ).pipe(Layer.provideMerge(tier2b));
 };

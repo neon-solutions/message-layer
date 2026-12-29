@@ -648,6 +648,35 @@ await mcp.dispose();
 
 `createMessageLayerMcpHandler` resolves the caller's `Principal` on every request via `resolvePrincipal`, rejects unauthenticated requests with HTTP `401` before entering MCP dispatch, and exposes 14 scoped tools (`whoami`, `list_channels`, `create_channel`, `list_threads`, `create_thread`, `list_messages`, `post_message`, `edit_message`, `redact_message`, `update_cursor`, `get_cursor`, `list_members`, `list_permission_requests`, `resolve_permission_request`). Pass `requestScoped: true` for stateless MCP `2026-07-28` hosts.
 
+The server also implements [MCP Events](https://modelcontextprotocol.io/extensions/events), so a client hears about replies without polling `list_messages`:
+
+```typescript
+import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
+import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
+
+const events = new EventsClientExtension();
+const client = new Client(
+  { name: "my-agent", version: "1.0.0" },
+  { versionNegotiation: { mode: "auto" }, extensions: [events] },
+);
+await client.connect(
+  new StreamableHTTPClientTransport(new URL("https://example.com/mcp"), {
+    authProvider: { token: async () => process.env.MESSAGES_TOKEN },
+  }),
+);
+
+const replies = await events.subscribe({
+  name: "message.appended",
+  arguments: { streamId: threadId },
+});
+
+for await (const { data } of replies) {
+  console.log(data.actorId, data.preview); // act_01 Use us-east-1
+}
+```
+
+The event types are `message.appended`, `message.edited`, `message.redacted`, `mention.recorded`, `permission_request.created` and `permission_request.resolved`. See the [MCP server reference](https://message-layer.dev/reference/mcp).
+
 ---
 
 ## Agent kernel & clients

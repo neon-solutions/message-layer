@@ -99,6 +99,7 @@ src/
   config.ts             Env → ServerConfig parsing
   server-runtime.ts     startServer() — composes DB, service, HTTP, WS, plugins
   server.ts             CLI entry point
+  mcp/                  MCP server: tools on Effect's McpServer, and MCP Events on the MCP SDK
   sdk/                  HTTP client SDK: index.ts is message-layer/sdk, effect.ts is message-layer/sdk/effect
   agent-kernel/         Pi coding-agent integration (exported as message-layer/agent-kernel)
 

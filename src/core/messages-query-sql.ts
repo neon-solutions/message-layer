@@ -17,7 +17,7 @@ type WhereBuild = {
   readonly params: SqlValue[];
 };
 
-const buildReadableStreamsCte = (principal: Principal, scope: MessageQueryScope): SqlQuery => {
+export const buildReadableStreamsCte = (principal: Principal, scope: MessageQueryScope): SqlQuery => {
   const channelAccess =
     scope === "member"
       ? "EXISTS (SELECT 1 FROM memberships mem WHERE mem.org_id = c.org_id AND mem.actor_id = ? AND mem.channel_id = c.id)"
