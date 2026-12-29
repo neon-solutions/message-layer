@@ -1,6 +1,6 @@
 {
   "name": "message-layer",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "license": "MIT",
   "type": "module",
   "description": "Headless messaging and coordination layer for humans, agents, and apps",
@@ -157,6 +157,7 @@
     "@aws-sdk/client-s3": "^3.1030.0",
     "@effect/platform-node": "4.2.2",
     "@electric-sql/pglite": "0.3.11",
+    "@modelcontextprotocol/server": "2.6.0",
     "@neon/durable-streams": "0.0.2",
     "effect": "^4.2.2",
     "pg": "^8.20.0",
@@ -183,6 +184,7 @@
     "@mariozechner/pi-coding-agent": "0.66.1",
     "@mastra/core": "1.91.0",
     "@mastra/memory": "1.45.0",
+    "@modelcontextprotocol/client": "2.6.0",
     "@neon/verify": "0.1.0",
     "@oxlint/plugins": "1.96.0",
     "@tanstack/oracles": "0.0.11",

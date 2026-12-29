@@ -10,5 +10,6 @@ export default defineMeta({
     "permissions-and-commands",
     "artifacts-and-audit",
     "websocket",
+    "mcp",
   ],
 });
