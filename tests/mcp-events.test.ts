@@ -438,15 +438,33 @@ describe("MCP events", () => {
     await expect(poll(mcp, { cursor }).then(messageIds)).resolves.toStrictEqual([]);
   });
 
-  it("sends a private thread only to channel members, and nothing to other organizations", async () => {
+  it.each([
+    { visibility: "public", seesChannel: true },
+    { visibility: "private", seesChannel: false },
+  ] as const)("sends a private thread in a $visibility channel only to its members", async (row) => {
     const { service, mcp, alice, agent } = await setup();
     const { cursor } = await poll(mcp, { cursor: null });
-    const channelId = await service.createChannel(alice, "general", "public");
-    const parent = await post(service, agent, channelId, text("Parent"));
+    const channelId = await service.createChannel(alice, "general", row.visibility);
+    const parent = await post(service, alice, channelId, text("Parent"));
     const threadId = await service.createThread(alice, channelId, parent, "private");
 
     await post(service, alice, threadId, text("Between members"));
 
+    const read = async () =>
+      poll(mcp, { cursor }).then(({ events }) => events.map(({ data }) => data.streamId));
+
+    const outside = row.seesChannel ? [channelId] : [];
+
+    await expect(read()).resolves.toStrictEqual(outside);
+    await service.addChannelMember(alice, channelId, agent.actorId);
+    await expect(read()).resolves.toStrictEqual([channelId, threadId]);
+    await service.removeChannelMember(alice, channelId, agent.actorId);
+    await expect(read()).resolves.toStrictEqual(outside);
+  });
+
+  it("sends nothing to other organizations", async () => {
+    const { service, mcp } = await setup();
+    const { cursor } = await poll(mcp, { cursor: null });
     const orgId = await service.createOrg("Other");
     const actorId = await service.createActor(orgId, "human", "Mallory");
     const scopes = ["channel:create", "message:append"];
@@ -456,15 +474,11 @@ describe("MCP events", () => {
     await post(service, outsider, elsewhere, text("Another org"));
     await service.createPermissionRequest(outsider, "org:admin", "org", orgId);
 
-    const read = async (name: string, actor: string) =>
-      poll(mcp, { name, cursor, arguments: { includeOwn: true } }, actor).then(({ events }) =>
-        events.map(({ data }) => data.streamId),
-      );
+    await expect(poll(mcp, { cursor }).then(messageIds)).resolves.toStrictEqual([]);
 
-    await expect(read("message.appended", "agent")).resolves.toStrictEqual([channelId]);
-    await service.addChannelMember(alice, channelId, agent.actorId);
-    await expect(read("message.appended", "agent")).resolves.toStrictEqual([channelId, threadId]);
-    await expect(read("permission_request.created", "alice")).resolves.toStrictEqual([]);
+    const requests = await poll(mcp, { name: "permission_request.created", cursor }, "alice");
+
+    expect(requests.events).toStrictEqual([]);
   });
 
   it("tells an approver about requests only while the grant lasts", async () => {
