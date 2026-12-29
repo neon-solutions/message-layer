@@ -121,7 +121,7 @@ const decodeOptional = <A, I>(
     return undefined;
   }
 
-  const decoded = Schema.decodeUnknownResult(schema)(raw);
+  const decoded = Schema.decodeUnknownResult(schema, { onExcessProperty: "error" })(raw);
 
   if (Result.isFailure(decoded)) {
     throw new Error(

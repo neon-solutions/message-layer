@@ -24,7 +24,6 @@ describe("Effect v4 migration regressions and security fixes", () => {
         storage: { adapter: "pglite", path: "memory://" },
         artifacts: { kind: "memory", maxBytes: 1024 * 1024 },
         plugins: [memoryPlugin()],
-        auth: { provider: "none" },
       },
     });
 
@@ -205,7 +204,6 @@ describe("Effect v4 migration regressions and security fixes", () => {
         storage: { adapter: "pglite", path: "memory://" },
         artifacts: { kind: "memory", maxBytes: 1024 * 1024 },
         plugins: [durableStreamsPlugin(), durableStreamsStoragePlugin()],
-        auth: { provider: "none" },
       },
     });
 
@@ -410,7 +408,6 @@ describe("Effect v4 migration regressions and security fixes", () => {
             },
           },
         ],
-        auth: { provider: "none" },
       },
     });
 
@@ -569,7 +566,6 @@ describe("Effect v4 migration regressions and security fixes", () => {
         storage: { adapter: "pglite", path: "memory://" },
         artifacts: { kind: "memory", maxBytes: 1024 * 1024 },
         plugins: [],
-        auth: { provider: "none" },
       },
     });
 
@@ -696,7 +692,6 @@ describe("Effect v4 migration regressions and security fixes", () => {
         storage: { adapter: "pglite", path: "memory://" },
         artifacts: { kind: "memory", maxBytes: 1024 * 1024 },
         plugins: [apiKeyAuthPlugin({ strict: true })],
-        auth: { provider: "none" },
       },
     });
 

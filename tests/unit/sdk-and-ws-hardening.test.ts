@@ -172,6 +172,10 @@ describe("SDK decomposition, plugin validation, and WebSocket hardening", () => 
     ).toThrow(/invalid options for plugin "api-key-header-auth"/u);
 
     expect(() =>
+      instantiatePlugins([{ name: "api-key-header-auth", options: { stict: true } }]),
+    ).toThrow(/invalid options for plugin "api-key-header-auth": .*stict/u);
+
+    expect(() =>
       parseServerConfig({
         MESSAGE_LAYER_CONFIG: JSON.stringify({ port: "not-a-number" }),
       }),

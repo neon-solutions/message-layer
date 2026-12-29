@@ -137,6 +137,31 @@ describe("storage factories", () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+describe("startServer() with options that it does not know", () => {
+  // Object.assign gets past the type check, as a JavaScript caller does.
+  test("plugins next to config is refused, with the place where they go", async () => {
+    const options = Object.assign({ port: 0 }, { plugins: [apiKeyAuthPlugin({ strict: true })] });
+
+    await expect(startServer(options)).rejects.toThrow(
+      'startServer got the unknown option "plugins". It belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } })',
+    );
+  });
+
+  test("a misspelled option is refused, with the ones that exist", async () => {
+    await expect(startServer(Object.assign({ port: 0 }, { databse: null }))).rejects.toThrow(
+      'startServer got the unknown option "databse". It takes config, db, storage, logger, env, port.',
+    );
+  });
+
+  test("a misspelled key of config is refused", async () => {
+    const config = Object.assign(defaultServerConfig({}), { plugin: [], websocket: true });
+
+    await expect(startServer({ port: 0, config })).rejects.toThrow(
+      'startServer got the unknown options "config.plugin", "config.websocket". config takes port, storage, artifacts, plugins.',
+    );
+  });
+});
+
 describe("plugin subpaths via startServer()", () => {
   let server: RunningServer | undefined;
 

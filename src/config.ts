@@ -194,7 +194,9 @@ const decodeRawServerConfig = (raw: string): typeof RawServerConfigSchema.Type =
     throw new Error("MESSAGE_LAYER_CONFIG is not valid JSON");
   }
 
-  const decoded = Schema.decodeUnknownResult(RawServerConfigSchema)(rawJson);
+  const decoded = Schema.decodeUnknownResult(RawServerConfigSchema, {
+    onExcessProperty: "error",
+  })(rawJson);
 
   if (Result.isFailure(decoded)) {
     throw new Error(`MESSAGE_LAYER_CONFIG is invalid: ${formatSchemaError(decoded.failure)}`);

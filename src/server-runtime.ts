@@ -30,6 +30,62 @@ export type StartServerOptions = {
   port?: number;
 };
 
+const OPTION_KEYS = {
+  config: true,
+  db: true,
+  storage: true,
+  logger: true,
+  env: true,
+  port: true,
+} satisfies Record<keyof StartServerOptions, true>;
+
+const CONFIG_KEYS = {
+  port: true,
+  storage: true,
+  artifacts: true,
+  plugins: true,
+} satisfies Record<keyof ServerConfig, true>;
+
+const optionKeys = Object.keys(OPTION_KEYS);
+const configKeys = Object.keys(CONFIG_KEYS);
+
+const unknownOptionsError = (keys: readonly string[], hint: string): Error =>
+  new Error(
+    `startServer got the unknown option${keys.length === 1 ? "" : "s"} ${keys.map((key) => `"${key}"`).join(", ")}. ${hint}`,
+  );
+
+// TypeScript catches these, and JavaScript callers would get a server without the plugins that they
+// passed, auth included.
+const rejectUnknownOptions = (options: StartServerOptions): void => {
+  const unknown = Object.keys(options).filter((key) => !optionKeys.includes(key));
+
+  if (unknown.length > 0) {
+    throw unknownOptionsError(
+      unknown,
+      unknown.includes("plugins")
+        ? "It belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } })"
+        : `It takes ${optionKeys.join(", ")}.`,
+    );
+  }
+
+  const unknownInConfig = Object.keys(options.config ?? {}).filter(
+    (key) => !configKeys.includes(key),
+  );
+
+  if (unknownInConfig.length > 0) {
+    throw unknownOptionsError(
+      unknownInConfig.map((key) => `config.${key}`),
+      `config takes ${configKeys.join(", ")}.`,
+    );
+  }
+};
+
+const resolveConfig = (options: StartServerOptions, env: NodeJS.ProcessEnv): ServerConfig => {
+  rejectUnknownOptions(options);
+
+  return options.config ?? loadServerConfig(env);
+};
+
 export type RunningServer = {
   config: ServerConfig;
   service: MessageLayerService;
@@ -186,7 +242,7 @@ export const createServerMainProgram = (options?: StartServerOptions) =>
 
 export const startServer = async (options: StartServerOptions = {}): Promise<RunningServer> => {
   const env = options.env ?? process.env;
-  const config: ServerConfig = options.config ?? loadServerConfig(env);
+  const config = resolveConfig(options, env);
 
   const logger: PluginLogger =
     options.logger ??
