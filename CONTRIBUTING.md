@@ -22,6 +22,7 @@ pnpm --dir website install --frozen-lockfile
 pnpm run dev                    # HTTP + WS server on http://localhost:3000
 pnpm run test                   # full unit + e2e suite (no mocks)
 pnpm run test:oracles           # compare generated histories with their models
+pnpm run oracle:gaps --seed 42 --sample 2  # sample two mutations per file declared in owns
 pnpm run bench:messaging        # writes, reads, replay and WebSocket delivery
 pnpm run bench:fanout           # event routing as the number of streams grows
 pnpm run test:watch             # watch mode

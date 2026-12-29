@@ -732,6 +732,17 @@ export const reachedStates = (
       reached.add("retry overlaps the original");
     }
 
+    const replayFromEarlierRound = appends.some(({ op, outcome }) =>
+      outcome.startsWith("replayed") && !appends.some((other) =>
+        other.outcome.startsWith("appended") && other.op.by === op.by &&
+        other.op.key === op.key && other.op.stream === op.stream,
+      ),
+    );
+
+    if (replayFromEarlierRound && appends.some(({ outcome }) => outcome.startsWith("appended"))) {
+      reached.add("a late retry overlaps a fresh append");
+    }
+
     const first = appends.some(
       ({ op, outcome }) => op.stream === 2 && outcome.startsWith("appended 1 "),
     );
@@ -1140,7 +1151,12 @@ const readSettled = async (world: World): Promise<SettledView> => {
             ? [Number(row.payload.streamSeq)]
             : [],
         ),
-        auditedEdits: audited("message.edited", "messageId", world.seeds[index] ?? ""),
+        // Only seed messages are edited. Each was appended at position 1.
+        auditedEdits: audit.filter(({ eventType, payload }) =>
+          eventType === "message.edited" && payload.messageId === world.seeds[index] &&
+          payload.orgId === world.admin.orgId && payload.streamId === channelId &&
+          payload.streamSeq === 1,
+        ).length,
         auditedRedactions: audited("message.redacted", "messageId", world.seeds[index] ?? ""),
         auditedArtifactDeletions: audited(
           "artifact.deleted",
@@ -1271,6 +1287,18 @@ export const writePairs = writes.flatMap((left) =>
 );
 
 export const constructedHistories = [
+  {
+    name: "a delayed retry shares its key with another author and another stream",
+    enters: ["a late retry overlaps a fresh append"],
+    build: (): WriteHistory => ({
+      rounds: [
+        [grant(2)],
+        [append("bot", 0, "k0")],
+        [append("bot", 0, "k0"), append("admin", 0, "k0"), append("bot", 1, "k0")],
+        [append("bot", 1, "k0"), append("bot", 0, "k1"), append("bot", 0, "k0", true)],
+      ],
+    }),
+  },
   {
     name: "four appends contend for one use across two channels",
     enters: ["last use contended"],

@@ -322,6 +322,7 @@ const check = ({ readers, writes }: History, trace: readonly Observation[]): Ver
 const WRITES = {
   "a chunk": ["append"],
   "chunks at once": ["append", "append", "append"],
+  "chunks and two closes": ["append", "append", "close", "close"],
   "a chunk and the close": ["append", "close"],
   "the close": ["close"],
 } as const satisfies Record<string, readonly Write[]>;
@@ -351,6 +352,10 @@ const triples = stores.flatMap((store) =>
 
 const landingOf = (writes: readonly Write[]): Landing | null => {
   const appends = writes.filter((write) => write === "append").length;
+
+  if (appends > 1 && writes.length - appends > 1) {
+    return "chunks and two closes";
+  }
 
   if (writes.includes("close")) {
     return appends > 0 ? "a chunk and the close" : "the close";

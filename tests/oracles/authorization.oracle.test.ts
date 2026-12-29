@@ -653,6 +653,24 @@ oracleProperty({
         }),
       },
       {
+        name: "a retry after revocation leaves the replacement grant for a fresh key",
+        enters: ["idempotent-replay-after-single-use-grant", "check-grant-after-exhaustion"],
+        build: (): AuthHistory => ({
+          steps: [
+            { kind: "grant", grantee: "agentA", maxUses: 1, expiryOffsetSec: null, tzFormat: "Z" },
+            { kind: "append", key: "k1" },
+            { kind: "revokeAll" },
+            { kind: "checkGrant" },
+            { kind: "append", key: "k1" },
+            { kind: "openAndConcurrentResolve" },
+            { kind: "append", key: "k1" },
+            { kind: "checkGrant" },
+            { kind: "append", key: "k2" },
+            { kind: "checkGrant" },
+          ],
+        }),
+      },
+      {
         name: "expired grant with +02:00 timezone offset is treated as expired",
         enters: ["timezone-offset-expiry"],
         build: () => ({

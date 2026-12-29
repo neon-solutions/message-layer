@@ -980,6 +980,25 @@ oracleProperty({
         }),
       },
       {
+        name: "cursor and replay follow a reader leaving and rejoining a private channel",
+        enters: ["non-member-cursor-access"],
+        build: (): PrivacyHistory => ({
+          steps: [
+            { kind: "createChannel", actor: "aAdmin", visibility: "private", name: "secret" },
+            { kind: "addMember", channelIdx: 0, target: "aOutsider" },
+            { kind: "updateCursor", caller: "aOutsider", target: "channel", idx: 0, seq: 1 },
+            { kind: "removeMember", caller: "aAdmin", channelIdx: 0, target: "aOutsider" },
+            { kind: "appendMessage", caller: "aAdmin", target: "channel", idx: 0, text: "secret note" },
+            { kind: "subscribe", caller: "aOutsider", target: "channel", idx: 0 },
+            { kind: "updateCursor", caller: "aOutsider", target: "channel", idx: 0, seq: 2 },
+            { kind: "getCursor", caller: "aOutsider", target: "channel", idx: 0 },
+            { kind: "addMember", channelIdx: 0, target: "aOutsider" },
+            { kind: "subscribe", caller: "aOutsider", target: "channel", idx: 0 },
+            { kind: "getCursor", caller: "aOutsider", target: "channel", idx: 0 },
+          ],
+        }),
+      },
+      {
         name: "non-member attempts cursor read and write on private channel",
         enters: ["non-member-cursor-access"],
         build: () => ({

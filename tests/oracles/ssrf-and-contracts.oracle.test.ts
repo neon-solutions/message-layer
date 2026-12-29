@@ -275,6 +275,7 @@ const cases = [
   { seen: 0, ack: 0, role: "human", valid: "AA==", bytes: [0], invalid: "%%%not-base64%%%" },
   { seen: 3, ack: 1, role: "agent", valid: "+/8=", bytes: [251, 255], invalid: "AA=A" },
   { seen: 42, ack: 0, role: "app", valid: "AAEC", bytes: [0, 1, 2], invalid: "AAA" },
+  { seen: 2_147_483_646, ack: 1, role: "human", valid: "AA==", bytes: [0], invalid: "AAA" },
 ] as const;
 
 type Contract = (typeof cases)[number];

@@ -266,12 +266,30 @@ oracleProperty({
     states: [
       "resumed-offset-read",
       "redaction-after-edit",
+      "empty-resume",
       "private-denied-403",
       "outsider-denied-403",
       "bob-granted-and-revoked",
       "deleted-channel-cleaned",
     ],
     constructed: [
+      {
+        name: "independent offsets survive idle reads and deletion of the other stream",
+        enters: ["empty-resume", "resumed-offset-read", "deleted-channel-cleaned"],
+        build: (): StreamOp[] => [
+          { kind: "appendBatch", channel: "pub", texts: ["p1", "p2"] },
+          { kind: "appendBatch", channel: "priv", texts: ["s1"] },
+          { kind: "read", actor: "alice", channel: "pub" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "pub" },
+          { kind: "appendBatch", channel: "priv", texts: ["s2", "s3", "s4"] },
+          { kind: "appendBatch", channel: "pub", texts: ["p3"] },
+          { kind: "read", actor: "alice", channel: "pub" },
+          { kind: "deletePubChannel" },
+          { kind: "read", actor: "alice", channel: "priv" },
+          { kind: "read", actor: "alice", channel: "priv" },
+        ],
+      },
       {
         name: "resume after edit, empty read, revoke, redact and restore access",
         enters: ["redaction-after-edit", "resumed-offset-read", "bob-granted-and-revoked"],
@@ -455,6 +473,80 @@ oracleProperty({
           }
         };
 
+        const read = async (op: Extract<StreamOp, { kind: "read" }>, opIndex: number) => {
+          if (op.channel === "pub" && pubDeleted) {
+            return;
+          }
+
+          await transport.flush();
+
+          const streamId = channels[op.channel];
+          const resumed = op.actor === "alice" && savedOffsets[op.channel] !== undefined;
+
+          const exit = await Effect.runPromiseExit(
+            clients[op.actor].readEvents(
+              streamId,
+              resumed ? { offset: savedOffsets[op.channel] } : undefined,
+            ),
+          );
+
+          if (Exit.isFailure(exit)) {
+            const err = Cause.squash(exit.cause);
+
+            const status =
+              err instanceof DurableStreamAccessDeniedError || err instanceof DurableStreamTransportError
+                ? (err.status ?? -1)
+                : -1;
+
+            observe("step", {
+              kind: "read",
+              opIndex,
+              actor: op.actor,
+              channel: op.channel,
+              status,
+              events: [],
+            } satisfies ReadStepOutcome);
+
+            if (status === 403) {
+              observe(
+                "reach",
+                op.actor === "outsider" ? "outsider-denied-403" : "private-denied-403",
+              );
+            }
+
+            return;
+          }
+
+          const events = exit.value.events
+            .filter((event) => event.streamSeq !== null)
+            .map(({ type, streamSeq, streamId: id, orgId, payload }) => {
+              if (id !== streamId || payload.streamId !== streamId || orgId !== org1) {
+                return "wrong stream or organization";
+              }
+
+              const messageId = Predicate.isString(payload.messageId) ? payload.messageId : "";
+
+              return `${streamSeq} ${type} ${positions.get(messageId)}`;
+            });
+
+          if (resumed) {
+            observe("reach", events.length === 0 ? "empty-resume" : "resumed-offset-read");
+          }
+
+          if (op.actor === "alice" && exit.value.nextOffset !== null) {
+            savedOffsets[op.channel] = exit.value.nextOffset;
+          }
+
+          observe("step", {
+            kind: "read",
+            opIndex,
+            actor: op.actor,
+            channel: op.channel,
+            status: 200,
+            events,
+          } satisfies ReadStepOutcome);
+        };
+
         for (let i = 0; i < ops.length; i += 1) {
           const op = ops[i];
           const opIndex = i + 1;
@@ -494,76 +586,7 @@ oracleProperty({
               observe("reach", "deleted-channel-cleaned");
             }
           } else {
-            if (op.channel === "pub" && pubDeleted) {
-              continue;
-            }
-
-            await transport.flush();
-
-            const streamId = channels[op.channel];
-            const resumed = op.actor === "alice" && savedOffsets[op.channel] !== undefined;
-
-            const exit = await Effect.runPromiseExit(
-              clients[op.actor].readEvents(
-                streamId,
-                resumed ? { offset: savedOffsets[op.channel] } : undefined,
-              ),
-            );
-
-            if (Exit.isFailure(exit)) {
-              const err = Cause.squash(exit.cause);
-              const status =
-                err instanceof DurableStreamAccessDeniedError
-                  ? err.status
-                  : err instanceof DurableStreamTransportError && err.status !== undefined
-                    ? err.status
-                    : -1;
-
-              observe("step", {
-                kind: "read",
-                opIndex,
-                actor: op.actor,
-                channel: op.channel,
-                status,
-                events: [],
-              } satisfies ReadStepOutcome);
-
-              if (status === 403) {
-                observe(
-                  "reach",
-                  op.actor === "outsider" ? "outsider-denied-403" : "private-denied-403",
-                );
-              }
-            } else {
-              if (resumed) {
-                observe("reach", "resumed-offset-read");
-              }
-
-              const events = exit.value.events
-                .filter((event) => event.streamSeq !== null)
-                .map(({ type, streamSeq, streamId: id, orgId, payload }) => {
-                  if (id !== streamId || payload.streamId !== streamId || orgId !== org1) {
-                    return "wrong stream or organization";
-                  }
-
-                  const messageId = Predicate.isString(payload.messageId) ? payload.messageId : "";
-
-                  return `${streamSeq} ${type} ${positions.get(messageId)}`;
-                });
-
-              if (op.actor === "alice" && exit.value.nextOffset !== null) {
-                savedOffsets[op.channel] = exit.value.nextOffset;
-              }
-
-              observe("step", {
-                kind: "read",
-                opIndex,
-                actor: op.actor,
-                channel: op.channel,
-                status: 200,
-                events,
-              } satisfies ReadStepOutcome);
-            }
+            await read(op, opIndex);
           }
         }
       } finally {

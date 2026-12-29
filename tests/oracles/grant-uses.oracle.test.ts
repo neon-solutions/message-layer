@@ -24,8 +24,8 @@
  * The model is the table of writes below: for each one, the capabilities it needs. It holds the use
  * count of every grant and lists the counts that a write may leave. The contract doesn't say which
  * of several matching grants pays, or whether an artifact is paid by `artifact:register` or by
- * `message:append`, so the model accepts each. An admin with scopes prepares a fresh target for
- * every write, so no write fails because an earlier one took its target away.
+ * `message:append`, so the model accepts each. Retries and edits target the deputy's latest
+ * grant-funded append. Without one, a scoped append prepares the target.
  *
  * Not covered: writes that overlap (serial-writes.oracle.test.ts), expiry and revocation
  * (authorization.oracle.test.ts), and the capabilities that plugins check.
@@ -46,7 +46,7 @@ import {
   PermissionError,
   ValidationError,
 } from "../../src/service.js";
-import type { MessagePart, Principal } from "../../src/types.js";
+import type { AppendMessageSuccess, MessagePart, Principal } from "../../src/types.js";
 
 const LAW = "ml-grant-uses";
 
@@ -97,6 +97,7 @@ type World = {
   readonly channel: string;
   readonly message: string;
   readonly thread: string;
+  readonly paidAppends: (AppendMessageSuccess & { key: string })[];
   /** A different name for every write. */
   readonly fresh: string;
 };
@@ -144,8 +145,12 @@ const append = async (
     throw new Error("an append without autoRequestOnDeny opened a request");
   }
 
-  return result.messageId;
+  return { ...result, key };
 };
+
+// Standalone retries and edits need a target even when the deputy has no grant.
+const deputyMessage = async (world: World) =>
+  world.paidAppends.at(-1) ?? await append(world, withScopes(world.deputy), world.fresh);
 
 const register = async (
   { service, channel }: World,
@@ -185,14 +190,31 @@ const WRITES = [
     needs: [["message:append"]],
     free: "repeat",
     prepare: async (world, variant) => {
-      if (variant === "repeat") {
-        await append(world, withScopes(world.deputy), world.fresh);
-      }
+      const original = variant === "repeat" ? await deputyMessage(world) : undefined;
 
       const part: MessagePart =
         variant === "failing" ? { type: "mention", payload: { actorId: MISSING } } : text;
 
-      return async (by) => append(world, by, world.fresh, part);
+      return async (by) => {
+        const result = await append(world, by, original?.key ?? world.fresh, part);
+
+        if (result.idempotent !== (original !== undefined)) {
+          throw new Error("the idempotent flag disagrees with the append key");
+        }
+
+        if (
+          original !== undefined &&
+          (result.messageId !== original.messageId || result.streamSeq !== original.streamSeq)
+        ) {
+          throw new Error("a retry did not replay the original append");
+        }
+
+        if (variant === "plain") {
+          world.paidAppends.push(result);
+        }
+
+        return result;
+      };
     },
   },
   {
@@ -224,7 +246,7 @@ const WRITES = [
     needs: [["message:redact"]],
     free: "own",
     prepare: async (world, variant) => {
-      const target = await append(world, maker(world, variant), world.fresh);
+      const { messageId: target } = await append(world, maker(world, variant), world.fresh);
 
       return async (by) =>
         world.service.redactMessage(by, variant === "failing" ? MISSING : target);
@@ -235,8 +257,8 @@ const WRITES = [
     needs: [["message:append"]],
     prepare: async (world, variant) => {
       // Only the author may edit, so the target is always the deputy's.
-      const target = await append(world, withScopes(world.deputy), world.fresh);
-      const parts: MessagePart[] = [{ type: "text", payload: { text: "edited" } }];
+      const { messageId: target } = await deputyMessage(world);
+      const parts: MessagePart[] = [{ type: "text", payload: { text: `edited ${world.fresh}` } }];
 
       return async (by) =>
         world.service.editMessage(by, variant === "failing" ? MISSING : target, parts);
@@ -564,6 +586,10 @@ const expectedEvents = (
     return [];
   }
 
+  if (op.write === "edit a message") {
+    return ["message.edited"];
+  }
+
   if (op.write === "invoke a command") {
     return ["message.appended", "command.invoked"];
   }
@@ -572,6 +598,12 @@ const expectedEvents = (
 };
 
 const check = (history: UsesHistory, trace: readonly Observation[], start: Uses): Verdict => {
+  const failure = trace.find(({ checkpoint }) => checkpoint === "grant failure");
+
+  if (failure !== undefined) {
+    return violation(failure.checkpoint, String(failure.value), LAW);
+  }
+
   let before = start;
 
   for (const [index, step] of stepsOf(history, trace).entries()) {
@@ -629,6 +661,11 @@ const isCommandRollback = (grants: readonly GrantSpec[], op: WriteOp, before: Us
 
 const reached = (history: UsesHistory, trace: readonly Observation[]): Set<string> => {
   const states = new Set<string>();
+
+  if (trace.some(({ checkpoint }) => checkpoint === "grant failure")) {
+    return states;
+  }
+
   let before: Uses = history.grants.map(() => 0);
 
   for (const [index, step] of stepsOf(history, trace).entries()) {
@@ -640,12 +677,12 @@ const reached = (history: UsesHistory, trace: readonly Observation[]): Set<strin
 
     const payable = paid(history.grants, writeNamed(op.write), before).length > 0;
 
-    if (op.variant === "plain" && payable) {
-      states.add(pays(op.write));
-    }
-
-    if (op.variant === "plain" && !payable && usedUp(history.grants, before).length > 0) {
-      states.add("write after the last use");
+    if (op.variant === "plain") {
+      if (payable) {
+        states.add(pays(op.write));
+      } else if (usedUp(history.grants, before).length > 0) {
+        states.add("write after the last use");
+      }
     }
 
     if (op.variant === "request" && step.events.includes("request:command:invoke")) {
@@ -708,9 +745,10 @@ const createWorld = async (service: MessageLayer): Promise<World> => {
     message: "",
     thread: "",
     fresh: "",
+    paidAppends: [],
   };
 
-  const message = await append(world, admin, "seed");
+  const { messageId: message } = await append(world, admin, "seed");
   const thread = await service.createThread(admin, channel, message, "public");
 
   return { ...world, message, thread };
@@ -745,6 +783,12 @@ const drive = async (history: UsesHistory, observe: Observe): Promise<void> => {
 
   try {
     await sendWrites({ db, bus, service }, history, observe);
+  } catch (error) {
+    if (!(error instanceof PermissionError)) {
+      throw error;
+    }
+
+    observe("grant failure", "an admin write was refused while preparing a grant or its target");
   } finally {
     await service.dispose();
   }
@@ -781,10 +825,16 @@ const sendWrites = async (
   const grantIds: string[] = [];
   let announced: unknown[] = [];
   let events: string[] = [];
+  let eventMessageId: unknown = undefined;
 
-  bus.subscribe(({ type, payload }) => {
-    if (type === "message.appended" || type === "command.invoked") {
+  bus.subscribe(({ type, payload, orgId }) => {
+    if (type === "grant.revoked" && payload.orgId !== orgId) {
+      observe("grant failure", "the revocation names a different org than its event");
+    }
+
+    if (type === "message.appended" || type === "message.edited" || type === "command.invoked") {
       events.push(type);
+      eventMessageId = payload.messageId;
     } else if (type === "permission_request.created") {
       events.push(`request:${Schema.is(Schema.String)(payload.action) ? payload.action : "missing"}`);
     }
@@ -830,8 +880,22 @@ const sendWrites = async (
 
     announced = [];
     events = [];
+    eventMessageId = undefined;
 
     const outcome = await outcomeOf(async () => send(callerFor(world.deputy, write, op.variant)));
+    const original = world.paidAppends.at(-1);
+
+    const targetsOriginal =
+      op.write === "edit a message" || (op.write === "append a message" && op.variant === "plain");
+
+    if (
+      targetsOriginal &&
+      original !== undefined &&
+      outcome === "done" &&
+      eventMessageId !== original.messageId
+    ) {
+      observe("grant failure", `write ${index} announced a different message`);
+    }
 
     const { rows } = await db.query("SELECT id, uses_count FROM grants WHERE actor_id=?", [
       world.deputy.actorId,
@@ -869,7 +933,23 @@ const plain = (...names: readonly WriteName[]): WriteOp[] =>
 
 const ROLLBACK = "missing command capability rolls back the last append use";
 
+const RETRY = "a retry leaves the last use for an edit and still works afterwards";
+
 const constructed = [
+  {
+    name: RETRY,
+    enters: ["repeat write while a grant could pay", pays("edit a message"), "write after the last use"],
+    build: (): UsesHistory => ({
+      grants: [grant("message:append", 2)],
+      ops: [
+        ...plain("append a message"),
+        { write: "append a message", variant: "repeat" },
+        ...plain("edit a message"),
+        { write: "append a message", variant: "repeat" },
+        ...plain("append a message"),
+      ],
+    }),
+  },
   {
     name: ROLLBACK,
     enters: ["append rolled back for command denial", "append rolled back for command request"],
@@ -1120,6 +1200,18 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a retry that spends the last use before the edit",
+      law: LAW,
+      history: { constructed: RETRY },
+      corrupt: corrupt(stepAt(1), { uses: [2], effective: [], remaining: [], announced: [0] }),
+    },
+    {
+      name: "rejects a second append event on a retry after the edit",
+      law: LAW,
+      history: { constructed: RETRY },
+      corrupt: corrupt(stepAt(3), { events: ["message.appended"] }),
+    },
     {
       name: "rejects an exhaustion event from a rolled-back append",
       law: LAW,

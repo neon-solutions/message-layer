@@ -258,6 +258,7 @@ export const checkStreams = (
 };
 
 const OVERLAPS = {
+  "two closes overlap two commits": ({ closes, commits }) => closes === 2 && commits === 2,
   "chunks arrive during a commit": ({ appends, commits }) => appends > 0 && commits > 0,
   "two commits overlap": ({ commits }) => commits > 1,
   "a close overlaps a commit": ({ closes, commits }) => closes > 0 && commits > 0,
@@ -356,6 +357,16 @@ export const requestPairs = stores.flatMap((store) =>
 );
 
 const shapes = [
+  {
+    name: "two writers race repeated closes and retry after the commit",
+    enters: ["two closes overlap two commits"],
+    rounds: [
+      [append(2), append()],
+      [commit("guest")],
+      [close, commit("owner"), close, commit("helper", "own")],
+      [append(), commit("helper"), commit("owner", "own"), close],
+    ],
+  },
   {
     name: "chunks arrive during a commit",
     enters: ["chunks arrive during a commit"],
