@@ -220,6 +220,7 @@ describe("MCP events", () => {
     expect(listed.events[0]?.inputSchema).toMatchObject({
       type: "object",
       properties: { streamId: { type: "string" }, includeOwn: { type: "boolean" } },
+      additionalProperties: false,
     });
 
     const { tools } = await client.listTools();
@@ -394,6 +395,22 @@ describe("MCP events", () => {
     ]);
   });
 
+  it("sends one event for a message that mentions the subscriber twice", async () => {
+    const { service, mcp, alice, agent } = await setup();
+    const channelId = await service.createChannel(alice, "general", "public");
+    const { cursor } = await poll(mcp, { cursor: null });
+    const mention: MessagePart = { type: "mention", payload: { actorId: agent.actorId } };
+
+    const first = await post(service, alice, channelId, mention, text("and again"), mention);
+    const second = await post(service, alice, channelId, mention);
+
+    const page = await poll(mcp, { name: "mention.recorded", cursor, maxEvents: 1 });
+    const rest = await poll(mcp, { name: "mention.recorded", cursor: page.cursor });
+
+    expect(messageIds(page)).toStrictEqual([first]);
+    expect(messageIds(rest)).toStrictEqual([second]);
+  });
+
   it("cuts a preview at 280 characters and accepts text it cannot read", async () => {
     const { service, mcp, alice } = await setup();
     const channelId = await service.createChannel(alice, "general", "public");
@@ -521,6 +538,7 @@ describe("MCP events", () => {
     await expect(refusal({ streamId: "null \u0000 character" })).resolves.toBe(-32_602);
     await expect(refusal({ streamId: 7 })).resolves.toBe(-32_602);
     await expect(refusal({ includeOwn: "yes" })).resolves.toBe(-32_602);
+    await expect(refusal({ streamID: "misspelled" })).resolves.toBe(-32_602);
 
     for (const maxEvents of [0, 1.5]) {
       const { body } = await eventsRequest(mcp, "events/poll", {

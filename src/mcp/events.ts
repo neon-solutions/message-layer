@@ -67,7 +67,10 @@ const MessagePayloadSchema = Schema.Struct({
 });
 
 const PermissionRequestPayloadSchema = Schema.Struct({
-  requestId: Schema.String,
+  requestId: Schema.String.annotate({
+    description:
+      "Read the request's context with list_permission_requests. Decide with resolve_permission_request.",
+  }),
   requesterActorId: Schema.String,
   action: Schema.String,
   resourceType: Schema.String,
@@ -90,6 +93,19 @@ const messageEvents: readonly { readonly name: MessageFeedType; readonly descrip
 
 const toStandard = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) =>
   Schema.toStandardJSONSchemaV1(Schema.toStandardSchemaV1(schema));
+
+/** Refuses unknown arguments, or a misspelled `streamId` would subscribe to every stream. */
+const toArguments = <S extends Schema.ConstraintDecoder<unknown>>(schema: S) => {
+  const parseOptions = { onExcessProperty: "error" } as const;
+  const toJsonSchema = () => ({ ...Schema.toJsonSchemaDocument(schema, parseOptions).schema });
+
+  return {
+    "~standard": {
+      ...Schema.toStandardSchemaV1(schema, { parseOptions })["~standard"],
+      jsonSchema: { input: toJsonSchema, output: toJsonSchema },
+    },
+  };
+};
 
 const toEventsError = (error: MessageLayerDomainError): Error =>
   Match.value(error).pipe(
@@ -116,15 +132,15 @@ const toResult = <Data>(page: FeedPage<Data>): EventResult<Data> => ({
 
 const schemas = {
   message: {
-    inputSchema: toStandard(MessageArgumentsSchema),
+    inputSchema: toArguments(MessageArgumentsSchema),
     payloadSchema: toStandard(MessagePayloadSchema),
   },
   created: {
-    inputSchema: toStandard(PermissionArgumentsSchema),
+    inputSchema: toArguments(PermissionArgumentsSchema),
     payloadSchema: toStandard(PermissionRequestPayloadSchema),
   },
   resolved: {
-    inputSchema: toStandard(PermissionArgumentsSchema),
+    inputSchema: toArguments(PermissionArgumentsSchema),
     payloadSchema: toStandard(PermissionResolutionPayloadSchema),
   },
 } as const;
@@ -260,7 +276,7 @@ const registerEvents = (deps: EventsDeps, events: EventsExtension): void => {
 
   events.registerEvent("permission_request.created", {
     description:
-      "An actor asked for a permission. Sent to actors that can resolve the organization's requests.",
+      "An actor asked for a permission. Sent to actors with grant:create. Others get only their own requests, with includeOwn.",
     ...schemas.created,
     check: makeCheck(deps, {
       eventType: "permission_request.created",
@@ -270,7 +286,7 @@ const registerEvents = (deps: EventsDeps, events: EventsExtension): void => {
 
   events.registerEvent("permission_request.resolved", {
     description:
-      "A permission request was approved or denied. Sent to its requester and to actors that can resolve the organization's requests.",
+      "A permission request was approved or denied. Sent to its requester and to actors with grant:create.",
     ...schemas.resolved,
     check: makeCheck(deps, {
       eventType: "permission_request.resolved",

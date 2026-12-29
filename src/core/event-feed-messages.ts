@@ -96,13 +96,24 @@ const readableMessagesQuery = (
   };
 };
 
+/** A write records one event per mention, and a message can mention the same actor twice. */
+const oncePerMessage = (
+  events: readonly FeedEvent<Payload>[],
+): readonly FeedEvent<Payload>[] => {
+  // The last one, or a cursor between them would return the others on the next page.
+  const last = new Map(events.map(({ id, data }) => [data.messageId, id]));
+
+  return events.filter(({ id, data }) => last.get(data.messageId) === id);
+};
+
 type MessageLocation = Omit<MessageFeedData, "preview">;
 
 const selectReadable = (tx: SqlReader, input: MessageFeedInput) =>
   Effect.fn("event_feed.select_readable_messages")(function* (
     events: readonly FeedEvent<Payload>[],
   ) {
-    const candidates = events.filter((event) => isFor(event.data, input));
+    const own = events.filter((event) => isFor(event.data, input));
+    const candidates = input.eventType === "mention.recorded" ? oncePerMessage(own) : own;
 
     if (candidates.length === 0) {
       return [];
