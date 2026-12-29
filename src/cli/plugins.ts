@@ -3,7 +3,7 @@ import { Argument, Command, Flag } from "effect/cli";
 import { ActorTypeSchema } from "../core/schemas.js";
 import { SEARCH_ENTITY_VALUES } from "../plugins/search/schemas.js";
 import { anyJson, id, limit, list, optional, switchFlag, text } from "./params.js";
-import { path, requestAndPrint } from "./request.js";
+import { path, requestAndPrint, userError } from "./request.js";
 
 const query = Argument.String("query");
 
@@ -125,6 +125,9 @@ export const api = Command.make(
     ),
     body: anyJson("body", "The JSON body"),
   },
-  (request) => requestAndPrint({ ...request, needsPrincipal: false }),
+  (request) =>
+    request.method === "GET" && request.body !== undefined
+      ? Effect.fail(userError("A GET request has no body. Pass --method POST."))
+      : requestAndPrint({ ...request, needsPrincipal: false }),
 ).pipe(Command.withDescription("Call any JSON route, such as one that a plugin adds"));
 

@@ -115,10 +115,11 @@ export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequ
     Effect.mapError((cause) => unreachable(connection.baseUrl, cause)),
   );
 
-  if (status >= 300 && status < 400 && location !== undefined) {
-    return yield* userError(
-      `The server redirects to ${location}. Set the base URL to the address it redirects to.`,
-    );
+  if (status >= 300 && status < 400 && location !== undefined && URL.canParse(location, url)) {
+    // Without the rest of the address, which can repeat what was sent.
+    const { origin } = new URL(location, url);
+
+    return yield* userError(`The server redirects to ${origin}. Set the base URL to it.`);
   }
 
   if (status < 200 || status > 299) {

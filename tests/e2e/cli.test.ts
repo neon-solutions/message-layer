@@ -616,6 +616,9 @@ describe("errors", () => {
     await expect(failure(["api", "/v1/channels", "--method", "POST", "--body", "[]"])).resolves.toMatchObject({
       err: expect.stringContaining("(VALIDATION)"),
     });
+    await expect(failure(["api", "/v1/channels", "--body", "{}"])).resolves.toMatchObject({
+      err: expect.stringContaining("Pass --method POST."),
+    });
     await expect(failure(["api", "/nothing-here"])).resolves.toMatchObject({
       err: expect.stringContaining("status 404"),
     });
@@ -749,7 +752,7 @@ describe("errors", () => {
     await once(other, "listening");
 
     const redirect = createServer((request, response) => {
-      const location = `http://127.0.0.1:${portOf(other.address())}/stolen`;
+      const location = `http://127.0.0.1:${portOf(other.address())}/stolen?key=${request.headers["x-api-key"]}`;
 
       response.writeHead(307, request.url === "/nowhere" ? {} : { location }).end();
     }).listen(0);
@@ -768,7 +771,7 @@ describe("errors", () => {
     await expect(
       failure(["health", "--base-url", baseUrl]),
     ).resolves.toMatchObject({ 
-      err: expect.stringContaining(`redirects to http://127.0.0.1:${portOf(other.address())}/stolen.`),
+      err: expect.stringContaining(`redirects to http://127.0.0.1:${portOf(other.address())}. Set`),
     });
     expect(visited).toStrictEqual([]);
   });
