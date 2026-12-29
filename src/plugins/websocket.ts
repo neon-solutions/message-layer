@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import type { EventBus } from "../event-bus.js";
 import type { PluginLogger, ServerPlugin } from "../plugins.js";
 import type { MessageLayerService } from "../service.js";
@@ -9,7 +10,7 @@ export type WebSocketPluginOptions = {
   readonly path?: string;
 };
 
-export const websocketPlugin = (options: WebSocketPluginOptions = {}): ServerPlugin => {
+const makePlugin = (options: WebSocketPluginOptions = {}): ServerPlugin => {
   let handle: WebSocketServerHandle | null = null;
   let capturedService: MessageLayerService | null = null;
   let capturedBus: EventBus | null = null;
@@ -41,3 +42,5 @@ export const websocketPlugin = (options: WebSocketPluginOptions = {}): ServerPlu
     },
   };
 };
+
+export const websocketPlugin = perServer(makePlugin);

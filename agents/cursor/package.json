@@ -10,7 +10,6 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "message-layer": "file:../../",
     "ws": "8.18.3"
   },
   "devDependencies": {

@@ -76,7 +76,10 @@ type ServerPlugin = {
    */
   onEvent?: (event: DomainEvent, ctx: PluginRuntimeContext) => void | Promise<void>;
 
-  /** Called on server shutdown. Use to release resources. */
+  /**
+   * Release resources on shutdown or failed startup. This can run after
+   * setup throws, so release only the resources the plugin acquired.
+   */
   dispose?: () => void | Promise<void>;
 };
 ```

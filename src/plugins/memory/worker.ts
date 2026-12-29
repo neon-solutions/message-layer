@@ -1,5 +1,6 @@
+import { Effect, Schema, Semaphore } from "effect";
 import type { SqlDatabase } from "../../db.js";
-import type { PluginLogger } from "../../plugins.js";
+import type { PluginLogger, PluginRuntimeContext } from "../../plugins.js";
 import { abortable } from "../abortable.js";
 import { createRetry } from "../retry.js";
 import type { Retry } from "../retry.js";
@@ -27,6 +28,7 @@ type Lane = {
 
 type Reader = {
   readonly db: SqlDatabase;
+  readonly runtime: PluginRuntimeContext["service"]["runtime"];
   readonly engine: MemoryEngine;
   readonly logger: PluginLogger;
   readonly onStored: (memoryIds: readonly string[]) => void;
@@ -93,82 +95,68 @@ const readBatch = async (
   return 0;
 };
 
-/** Runs up to `count` functions at once, in the order they came. */
-const createSlots = (count: number) => {
-  const waiting: (() => void)[] = [];
-  let free = count;
-
-  return async (run: () => Promise<number | null>): Promise<number | null> => {
-    if (free === 0) {
-      const turn = Promise.withResolvers<undefined>();
-
-      waiting.push(() => {
-        turn.resolve(undefined);
-      });
-      await turn.promise;
-    } else {
-      free -= 1;
-    }
-
-    try {
-      return await run();
-    } finally {
-      const startNext = waiting.shift();
-
-      if (startNext === undefined) {
-        free += 1;
-      } else {
-        startNext();
-      }
-    }
-  };
-};
+class MemoryBatchError extends Schema.TaggedError<
+  MemoryBatchError,
+  { readonly brand: unique symbol }
+>()("MemoryBatchError", { cause: Schema.Unknown }) {}
 
 /** Makes the waiting messages into memories, one batch of a stream after the other. */
 export const createMemoryWorker = (reader: Reader): MemoryWorker => {
   const lanes = new Map<string, Lane>();
   const stopped = new AbortController();
   // Streams take turns by batch, so a long one doesn't hold up the others.
-  const inSlot = createSlots(CONCURRENT_BATCHES);
+  const slots = Semaphore.makeUnsafe(CONCURRENT_BATCHES);
 
-  const readStream = async (streamId: string, lane: Lane): Promise<void> => {
-    lane.woken = false;
+  const readStream = Effect.fn("memory.read_stream")(function* (streamId: string, lane: Lane) {
+    const nextBatch = Effect.suspend(() => {
+      lane.woken = false;
 
-    const waitMs = await inSlot(async () => readBatch(reader, streamId, lane, stopped.signal));
+      return slots.withPermit(
+        Effect.tryPromise({
+          try: async () => readBatch(reader, streamId, lane, stopped.signal),
+          catch: (cause) => MemoryBatchError.make({ cause }),
+        }),
+      );
+    });
 
-    if (waitMs === 0) {
-      await readStream(streamId, lane);
-    } else if (waitMs !== null) {
+    const waitMs = yield* nextBatch.pipe(Effect.repeat({ while: (delay) => delay === 0 }));
+
+    if (waitMs !== null && !stopped.signal.aborted) {
       lane.timer = setTimeout(() => {
         wake(streamId);
       }, waitMs).unref();
     }
-  };
 
-  const run = async (streamId: string, lane: Lane): Promise<void> => {
-    try {
-      await readStream(streamId, lane);
-      lane.retry.succeeded();
-    } catch (error) {
-      if (stopped.signal.aborted) {
-        return;
-      }
+    lane.retry.succeeded();
+  });
 
-      const seconds = lane.retry.later(() => {
-        wake(streamId);
-      });
+  const run = (streamId: string, lane: Lane) =>
+    readStream(streamId, lane).pipe(
+      Effect.catchTag("MemoryBatchError", ({ cause }) =>
+        Effect.sync(() => {
+          if (stopped.signal.aborted) {
+            return;
+          }
 
-      reader.logger(`[memory] reading stream ${streamId} failed, trying again in ${seconds} s: ${String(error)}`);
-    } finally {
-      lane.running = undefined;
+          const seconds = lane.retry.later(() => {
+            wake(streamId);
+          });
 
-      if (lane.woken) {
-        wake(streamId);
-      } else if (lane.timer === undefined && !lane.retry.waiting()) {
-        lanes.delete(streamId);
-      }
-    }
-  };
+          reader.logger(`[memory] reading stream ${streamId} failed, trying again in ${seconds} s: ${String(cause)}`);
+        }),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          lane.running = undefined;
+
+          if (lane.woken) {
+            wake(streamId);
+          } else if (lane.timer === undefined && !lane.retry.waiting()) {
+            lanes.delete(streamId);
+          }
+        }),
+      ),
+    );
 
   const wake = (streamId: string): void => {
     const lane = lanes.get(streamId) ?? {
@@ -185,7 +173,7 @@ export const createMemoryWorker = (reader: Reader): MemoryWorker => {
     lane.timer = undefined;
 
     if (!lane.retry.waiting() && !stopped.signal.aborted) {
-      lane.running ??= run(streamId, lane);
+      lane.running ??= reader.runtime.runPromise(run(streamId, lane));
     }
   };
 

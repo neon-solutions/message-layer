@@ -1,17 +1,18 @@
-import { Effect, Match } from "effect";
+import { Cause, Effect, ErrorReporter, Match } from "effect";
+import type { Tool } from "effect/ai";
 import { ChannelService } from "../core/channels.js";
-import type { ChannelApi } from "../core/channels.js";
 import type { MessageLayerDomainError } from "../core/errors.js";
 import { MessageService } from "../core/messages.js";
-import type { MessageApi } from "../core/messages.js";
 import { OrgService } from "../core/orgs.js";
-import type { OrgApi } from "../core/orgs.js";
 import { PermissionRequestService } from "../core/permission-requests.js";
-import type { PermissionRequestApi } from "../core/permission-requests.js";
-import type { JsonObject, StreamType, Visibility } from "../core/schemas.js";
+import type { JsonObject } from "../core/schemas.js";
 import { CurrentPrincipal, mapDomainErrorToMcpToolError } from "./principal.js";
 import type { McpToolError } from "./principal.js";
 import { MessageLayerMcpToolkit } from "./tools.js";
+
+type Tools = typeof MessageLayerMcpToolkit.tools;
+
+type ToolInput<Name extends keyof Tools> = Tool.Parameters<Tools[Name]>;
 
 const logInternalToolError = (error: MessageLayerDomainError): Effect.Effect<void> =>
   Match.value(error).pipe(
@@ -19,7 +20,7 @@ const logInternalToolError = (error: MessageLayerDomainError): Effect.Effect<voi
       Effect.logError("MCP tool failed", {
         operation: err.operation,
         message: err.message,
-      }),
+      }).pipe(Effect.andThen(err.pipe(Cause.fail, ErrorReporter.report))),
     ),
     Match.orElse(() => Effect.void),
   );
@@ -38,262 +39,241 @@ const mapToolFailure = <A, R>(
 const buildTextPartPayload = (text: string, metadata: JsonObject | undefined): JsonObject =>
   metadata === undefined ? { text } : { text, metadata };
 
-const makeChannelHandlers = (channelService: ChannelApi) => ({
-  list_channels: Effect.fnUntraced(
-    function* () {
-      const principal = yield* CurrentPrincipal;
-      const channels = yield* channelService.listChannels(principal);
+const channelHandlers = Effect.gen(function* () {
+  const channelService = yield* ChannelService;
 
-      return { channels };
-    },
-    mapToolFailure,
-  ),
+  return {
+    list_channels: Effect.fn("mcp.list_channels")(
+      function* () {
+        const principal = yield* CurrentPrincipal;
+        const channels = yield* channelService.listChannels(principal);
 
-  create_channel: Effect.fnUntraced(
-    function* (params: { readonly name: string; readonly visibility?: Visibility | undefined }) {
-      const principal = yield* CurrentPrincipal;
+        return { channels };
+      },
+      mapToolFailure,
+    ),
 
-      const channelId = yield* channelService.createChannel(
-        principal,
-        params.name,
-        params.visibility ?? "private",
-      );
+    create_channel: Effect.fn("mcp.create_channel")(
+      function* (params: ToolInput<"create_channel">) {
+        const principal = yield* CurrentPrincipal;
 
-      return { channelId };
-    },
-    mapToolFailure,
-  ),
+        const channelId = yield* channelService.createChannel(
+          principal,
+          params.name,
+          params.visibility ?? "private",
+        );
 
-  list_threads: Effect.fnUntraced(
-    function* (params: { readonly channelId: string }) {
-      const principal = yield* CurrentPrincipal;
-      const threads = yield* channelService.listThreads(principal, params.channelId);
+        return { channelId };
+      },
+      mapToolFailure,
+    ),
 
-      return { threads };
-    },
-    mapToolFailure,
-  ),
+    list_threads: Effect.fn("mcp.list_threads")(
+      function* (params: ToolInput<"list_threads">) {
+        const principal = yield* CurrentPrincipal;
+        const threads = yield* channelService.listThreads(principal, params.channelId);
 
-  create_thread: Effect.fnUntraced(
-    function* (params: {
-      readonly channelId: string;
-      readonly parentMessageId: string;
-      readonly visibility?: Visibility | undefined;
-    }) {
-      const principal = yield* CurrentPrincipal;
+        return { threads };
+      },
+      mapToolFailure,
+    ),
 
-      const threadId = yield* channelService.createThread(
-        principal,
-        params.channelId,
-        params.parentMessageId,
-        params.visibility ?? "private",
-      );
+    create_thread: Effect.fn("mcp.create_thread")(
+      function* (params: ToolInput<"create_thread">) {
+        const principal = yield* CurrentPrincipal;
 
-      return { threadId };
-    },
-    mapToolFailure,
-  ),
+        const threadId = yield* channelService.createThread(
+          principal,
+          params.channelId,
+          params.parentMessageId,
+          params.visibility ?? "private",
+        );
+
+        return { threadId };
+      },
+      mapToolFailure,
+    ),
+  };
 });
 
-const makeMessageHandlers = (messageService: MessageApi) => ({
-  list_messages: Effect.fnUntraced(
-    function* (params: {
-      readonly streamId: string;
-      readonly streamType?: StreamType | undefined;
-      readonly afterSeq?: number | undefined;
-      readonly limit?: number | undefined;
-    }) {
-      const principal = yield* CurrentPrincipal;
+const messageHandlers = Effect.gen(function* () {
+  const messageService = yield* MessageService;
 
-      const messages = yield* messageService.listMessages(principal, params.streamId, {
-        streamType: params.streamType,
-        afterSeq: params.afterSeq,
-        limit: params.limit,
-      });
+  return {
+    list_messages: Effect.fn("mcp.list_messages")(
+      function* (params: ToolInput<"list_messages">) {
+        const principal = yield* CurrentPrincipal;
 
-      return { messages };
-    },
-    mapToolFailure,
-  ),
+        const messages = yield* messageService.listMessages(principal, params.streamId, {
+          streamType: params.streamType,
+          afterSeq: params.afterSeq,
+          limit: params.limit,
+        });
 
-  post_message: Effect.fnUntraced(
-    function* (params: {
-      readonly streamId: string;
-      readonly streamType?: StreamType | undefined;
-      readonly text: string;
-      readonly metadata?: JsonObject | undefined;
-      readonly idempotencyKey: string;
-      readonly autoRequestOnDeny?: boolean | undefined;
-    }) {
-      const principal = yield* CurrentPrincipal;
+        return { messages };
+      },
+      mapToolFailure,
+    ),
 
-      const result = yield* messageService.appendMessage(principal, {
-        streamId: params.streamId,
-        streamType: params.streamType ?? "channel",
-        parts: [{ type: "text", payload: buildTextPartPayload(params.text, params.metadata) }],
-        idempotencyKey: params.idempotencyKey,
-        autoRequestOnDeny: params.autoRequestOnDeny,
-      });
+    post_message: Effect.fn("mcp.post_message")(
+      function* (params: ToolInput<"post_message">) {
+        const principal = yield* CurrentPrincipal;
 
-      if (result.denied === true) {
+        const result = yield* messageService.appendMessage(principal, {
+          streamId: params.streamId,
+          streamType: params.streamType ?? "channel",
+          parts: [{ type: "text", payload: buildTextPartPayload(params.text, params.metadata) }],
+          idempotencyKey: params.idempotencyKey,
+          autoRequestOnDeny: params.autoRequestOnDeny,
+        });
+
+        if (result.denied === true) {
+          return {
+            status: "pending_approval" as const,
+            requestId: result.requestId,
+            capability: result.capability,
+            resourceType: result.resourceType,
+            resourceId: result.resourceId,
+          };
+        }
+
         return {
-          status: "pending_approval" as const,
-          requestId: result.requestId,
-          capability: result.capability,
-          resourceType: result.resourceType,
-          resourceId: result.resourceId,
+          status: "appended" as const,
+          messageId: result.messageId,
+          streamSeq: result.streamSeq,
+          idempotent: result.idempotent,
         };
-      }
+      },
+      mapToolFailure,
+    ),
+
+    update_cursor: Effect.fn("mcp.update_cursor")(
+      function* (params: ToolInput<"update_cursor">) {
+        const principal = yield* CurrentPrincipal;
+
+        yield* messageService.updateCursor(
+          principal,
+          params.streamId,
+          params.lastSeenSeq,
+          params.lastAckSeq,
+        );
+
+        return { ok: true as const };
+      },
+      mapToolFailure,
+    ),
+
+    get_cursor: Effect.fn("mcp.get_cursor")(
+      function* (params: ToolInput<"get_cursor">) {
+        const principal = yield* CurrentPrincipal;
+        const cursor = yield* messageService.getCursor(principal, params.streamId);
+
+        return { cursor };
+      },
+      mapToolFailure,
+    ),
+  };
+});
+
+const messageChangeHandlers = Effect.gen(function* () {
+  const messageService = yield* MessageService;
+
+  return {
+    edit_message: Effect.fn("mcp.edit_message")(
+      function* (params: ToolInput<"edit_message">) {
+        const principal = yield* CurrentPrincipal;
+
+        yield* messageService.editMessage(principal, params.messageId, [
+          { type: "text", payload: buildTextPartPayload(params.text, params.metadata) },
+        ]);
+
+        return { ok: true as const };
+      },
+      mapToolFailure,
+    ),
+
+    redact_message: Effect.fn("mcp.redact_message")(
+      function* (params: ToolInput<"redact_message">) {
+        const principal = yield* CurrentPrincipal;
+
+        yield* messageService.redactMessage(principal, params.messageId, params.reason);
+
+        return { ok: true as const };
+      },
+      mapToolFailure,
+    ),
+  };
+});
+
+const orgAndPermissionHandlers = Effect.gen(function* () {
+  const orgService = yield* OrgService;
+  const permissionService = yield* PermissionRequestService;
+
+  return {
+    whoami: Effect.fn("mcp.whoami")(function* () {
+      const principal = yield* CurrentPrincipal;
 
       return {
-        status: "appended" as const,
-        messageId: result.messageId,
-        streamSeq: result.streamSeq,
-        idempotent: result.idempotent,
+        actorId: principal.actorId,
+        orgId: principal.orgId,
+        scopes: [...principal.scopes],
+        provider: principal.provider,
       };
-    },
-    mapToolFailure,
-  ),
+    }),
 
-  update_cursor: Effect.fnUntraced(
-    function* (params: {
-      readonly streamId: string;
-      readonly lastSeenSeq: number;
-      readonly lastAckSeq: number;
-    }) {
-      const principal = yield* CurrentPrincipal;
+    list_members: Effect.fn("mcp.list_members")(
+      function* () {
+        const principal = yield* CurrentPrincipal;
+        const members = yield* orgService.listActorSummaries(principal);
 
-      yield* messageService.updateCursor(
-        principal,
-        params.streamId,
-        params.lastSeenSeq,
-        params.lastAckSeq,
-      );
+        return { members };
+      },
+      mapToolFailure,
+    ),
 
-      return { ok: true as const };
-    },
-    mapToolFailure,
-  ),
+    list_permission_requests: Effect.fn("mcp.list_permission_requests")(
+      function* (params: ToolInput<"list_permission_requests">) {
+        const principal = yield* CurrentPrincipal;
 
-  get_cursor: Effect.fnUntraced(
-    function* (params: { readonly streamId: string }) {
-      const principal = yield* CurrentPrincipal;
-      const cursor = yield* messageService.getCursor(principal, params.streamId);
+        const requests = yield* permissionService.listOpenPermissionRequests(
+          principal,
+          params.actorId,
+        );
 
-      return { cursor };
-    },
-    mapToolFailure,
-  ),
-});
+        return { requests };
+      },
+      mapToolFailure,
+    ),
 
-const makeMessageChangeHandlers = (messageService: MessageApi) => ({
-  edit_message: Effect.fnUntraced(
-    function* (params: {
-      readonly messageId: string;
-      readonly text: string;
-      readonly metadata?: JsonObject | undefined;
-    }) {
-      const principal = yield* CurrentPrincipal;
+    resolve_permission_request: Effect.fn("mcp.resolve_permission_request")(
+      function* (params: ToolInput<"resolve_permission_request">) {
+        const principal = yield* CurrentPrincipal;
 
-      yield* messageService.editMessage(principal, params.messageId, [
-        { type: "text", payload: buildTextPartPayload(params.text, params.metadata) },
-      ]);
+        const result = yield* permissionService.resolvePermissionRequest({
+          principal,
+          requestId: params.requestId,
+          approve: params.approve,
+          options: {
+            expiresAt: params.expiresAt,
+            maxUses: params.maxUses,
+            notes: params.notes,
+          },
+        });
 
-      return { ok: true as const };
-    },
-    mapToolFailure,
-  ),
-
-  redact_message: Effect.fnUntraced(
-    function* (params: { readonly messageId: string; readonly reason?: string | undefined }) {
-      const principal = yield* CurrentPrincipal;
-
-      yield* messageService.redactMessage(principal, params.messageId, params.reason);
-
-      return { ok: true as const };
-    },
-    mapToolFailure,
-  ),
-});
-
-const makeOrgAndPermissionHandlers = (
-  orgService: OrgApi,
-  permissionService: PermissionRequestApi,
-) => ({
-  whoami: Effect.fnUntraced(function* () {
-    const principal = yield* CurrentPrincipal;
-
-    return {
-      actorId: principal.actorId,
-      orgId: principal.orgId,
-      scopes: [...principal.scopes],
-      provider: principal.provider,
-    };
-  }),
-
-  list_members: Effect.fnUntraced(
-    function* () {
-      const principal = yield* CurrentPrincipal;
-      const members = yield* orgService.listActorSummaries(principal);
-
-      return { members };
-    },
-    mapToolFailure,
-  ),
-
-  list_permission_requests: Effect.fnUntraced(
-    function* (params: { readonly actorId?: string | undefined }) {
-      const principal = yield* CurrentPrincipal;
-
-      const requests = yield* permissionService.listOpenPermissionRequests(
-        principal,
-        params.actorId,
-      );
-
-      return { requests };
-    },
-    mapToolFailure,
-  ),
-
-  resolve_permission_request: Effect.fnUntraced(
-    function* (params: {
-      readonly requestId: string;
-      readonly approve: boolean;
-      readonly expiresAt?: string | null | undefined;
-      readonly maxUses?: number | null | undefined;
-      readonly notes?: string | undefined;
-    }) {
-      const principal = yield* CurrentPrincipal;
-
-      const result = yield* permissionService.resolvePermissionRequest({
-        principal,
-        requestId: params.requestId,
-        approve: params.approve,
-        options: {
-          expiresAt: params.expiresAt,
-          maxUses: params.maxUses,
-          notes: params.notes,
-        },
-      });
-
-      return { result };
-    },
-    mapToolFailure,
-  ),
+        return { result };
+      },
+      mapToolFailure,
+    ),
+  };
 });
 
 export const MessageLayerMcpHandlersLayer = MessageLayerMcpToolkit.toLayer(
   Effect.gen(function* () {
-    const channelService = yield* ChannelService;
-    const messageService = yield* MessageService;
-    const orgService = yield* OrgService;
-    const permissionService = yield* PermissionRequestService;
-
     return {
-      ...makeOrgAndPermissionHandlers(orgService, permissionService),
-      ...makeChannelHandlers(channelService),
-      ...makeMessageHandlers(messageService),
-      ...makeMessageChangeHandlers(messageService),
+      ...(yield* orgAndPermissionHandlers),
+      ...(yield* channelHandlers),
+      ...(yield* messageHandlers),
+      ...(yield* messageChangeHandlers),
     };
   }),
 );

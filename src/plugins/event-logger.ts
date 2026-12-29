@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import type { ServerPlugin } from "../plugins.js";
 
 export type EventLoggerOptions = {
@@ -5,7 +6,7 @@ export type EventLoggerOptions = {
   readonly prefix?: string;
 };
 
-export const eventLoggerPlugin = (options: EventLoggerOptions = {}): ServerPlugin => {
+const makePlugin = (options: EventLoggerOptions = {}): ServerPlugin => {
   const prefix = options.prefix ?? "[event]";
   let unsubscribe: (() => void) | undefined = undefined;
 
@@ -23,3 +24,5 @@ export const eventLoggerPlugin = (options: EventLoggerOptions = {}): ServerPlugi
     },
   };
 };
+
+export const eventLoggerPlugin = perServer(makePlugin);

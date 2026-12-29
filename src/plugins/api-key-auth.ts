@@ -1,3 +1,4 @@
+import { perServer } from "./per-server.js";
 import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Socket } from "node:net";
@@ -50,7 +51,7 @@ const readHeaderValue = (req: IncomingMessage, lowerHeaderName: string): string 
   return Array.isArray(raw) ? raw[0] : raw;
 };
 
-export const apiKeyAuthPlugin = (options: ApiKeyAuthOptions = {}): ServerPlugin => {
+const makePlugin = (options: ApiKeyAuthOptions = {}): ServerPlugin => {
   const headerName = options.headerName ?? "x-api-key";
   const lowerHeaderName = headerName.toLowerCase();
   const envKey = options.envKey ?? "MESSAGE_LAYER_API_KEY";
@@ -121,3 +122,5 @@ export const apiKeyAuthPlugin = (options: ApiKeyAuthOptions = {}): ServerPlugin 
     },
   };
 };
+
+export const apiKeyAuthPlugin = perServer(makePlugin);

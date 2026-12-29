@@ -1,4 +1,5 @@
-import { Predicate } from "effect";
+import { perServer } from "./per-server.js";
+import { Effect, Exit, Predicate, Scope } from "effect";
 import type { PluginRuntimeContext, ServerPlugin } from "../plugins.js";
 import type { DomainEvent } from "../types.js";
 import { deletedStreams } from "./deleted-streams.js";
@@ -17,11 +18,9 @@ import { MEMORY_SCHEMA, MEMORY_UNITS, notifyProviders } from "./memory/schemas.j
 import { sentenceMemory } from "./memory/sentences.js";
 import { loadMemories } from "./memory/store.js";
 import { createMemoryWorker } from "./memory/worker.js";
-import type { MemoryWorker } from "./memory/worker.js";
 import { postgresSearch } from "./search/postgres.js";
-import type { SearchIndex, SearchIndexFactory } from "./search/search-index.js";
+import type { SearchIndexFactory } from "./search/search-index.js";
 import { createWriteQueue } from "./write-queue.js";
-import type { WriteQueue } from "./write-queue.js";
 
 export { registerMemoryIndexProvider } from "./memory/schemas.js";
 
@@ -44,26 +43,24 @@ export type MemoryPluginOptions = {
   readonly index?: SearchIndexFactory;
 };
 
-type Running = {
-  readonly index: SearchIndex;
-  readonly worker: MemoryWorker;
-  readonly writes: WriteQueue;
-  readonly unsubscribe: () => void;
-};
-
 const deleted = async (memoryIds: readonly string[]): Promise<void> => {
   if (memoryIds.length > 0) {
     await notifyProviders({ kind: "delete", memoryIds });
   }
 };
 
-const start = async (
+const start = Effect.fn("memory.start")(function* (
   ctx: PluginRuntimeContext,
   { engine = sentenceMemory(), index: createIndex = postgresSearch() }: MemoryPluginOptions,
-): Promise<Running> => {
+) {
   const { bus, db, logger } = ctx;
-  const missed = await catchUp(db, engine.id);
-  const index = await createIndex({ db, logger, table: MEMORY_UNITS });
+  const missed = yield* Effect.promise(async () => catchUp(db, engine.id));
+
+  const index = yield* Effect.acquireRelease(
+    Effect.promise(async () => createIndex({ db, logger, table: MEMORY_UNITS })),
+    (active) => Effect.promise(async () => active.dispose()),
+  );
+
   const writes = createWriteQueue("memory", logger);
 
   const changed = async (memoryIds: readonly string[]): Promise<void> => {
@@ -79,7 +76,16 @@ const start = async (
     void writes.enqueue(async () => changed(memoryIds));
   };
 
-  const worker = createMemoryWorker({ db, engine, logger, onStored: tellChanged });
+  const worker = createMemoryWorker({
+    db,
+    runtime: ctx.service.runtime,
+    engine,
+    logger,
+    onStored: tellChanged,
+  });
+
+  yield* Effect.addFinalizer(() => Effect.promise(async () => worker.stop()));
+  yield* Effect.addFinalizer(() => Effect.promise(async () => writes.stop()));
 
   const forgot = async (streamId: string, forgotten: Forgotten): Promise<void> => {
     await deleted(forgotten.deleted);
@@ -107,34 +113,49 @@ const start = async (
 
   registerMemoryRoutes(ctx, index);
   index.documentsChanged();
-  await deleted(missed.deleted);
-  await changed(missed.kept);
+  yield* Effect.promise(async () => deleted(missed.deleted));
+  yield* Effect.promise(async () => changed(missed.kept));
 
-  const unsubscribe = bus.subscribe(async (event) => writes.enqueue(async () => apply(event)));
+  yield* Effect.acquireRelease(
+    Effect.sync(() => bus.subscribe(async (event) => writes.enqueue(async () => apply(event)))),
+    (unsubscribe) => Effect.sync(unsubscribe),
+  );
 
-  for (const streamId of await listWaitingStreams(db)) {
+  const waiting = yield* Effect.promise(async () => listWaitingStreams(db));
+
+  for (const streamId of waiting) {
     worker.wake(streamId);
   }
+});
 
-  return { index, worker, writes, unsubscribe };
-};
-
-export const memoryPlugin = (options: MemoryPluginOptions = {}): ServerPlugin => {
-  let running: Running | undefined = undefined;
+const makePlugin = (options: MemoryPluginOptions = {}): ServerPlugin => {
+  let release: (() => Promise<void>) | undefined = undefined;
 
   return {
     name: "memory",
     schemaSql: { name: "memory", sql: MEMORY_SCHEMA },
 
     async setup(ctx) {
-      running = await start(ctx, options);
+      const scope = Scope.makeUnsafe();
+      const { runtime } = ctx.service;
+
+      await runtime.runPromise(
+        start(ctx, options).pipe(
+          Scope.provide(scope),
+          Effect.onError((cause) => Scope.close(scope, Exit.failCause(cause))),
+        ),
+      );
+
+      release = async () => runtime.runPromise(Scope.close(scope, Exit.void));
     },
 
     async dispose() {
-      running?.unsubscribe();
-      await running?.writes.stop();
-      await running?.worker.stop();
-      await running?.index.dispose();
+      const close = release;
+
+      release = undefined;
+      await close?.();
     },
   };
 };
+
+export const memoryPlugin = perServer(makePlugin);
