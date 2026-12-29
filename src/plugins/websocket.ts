@@ -3,6 +3,7 @@ import type { PluginLogger, ServerPlugin } from "../plugins.js";
 import type { MessageLayerService } from "../service.js";
 import { attachWebSocketServer } from "../ws.js";
 import type { WebSocketServerHandle } from "../ws.js";
+import { websocketOptions } from "./websocket-runtime.js";
 
 export type WebSocketPluginOptions = {
   /** WebSocket endpoint path. Defaults to `"/v1/ws"`. */
@@ -15,7 +16,7 @@ export const websocketPlugin = (options: WebSocketPluginOptions = {}): ServerPlu
   let capturedBus: EventBus | null = null;
   let capturedLogger: PluginLogger | undefined = undefined;
 
-  return {
+  const plugin: ServerPlugin = {
     name: "websocket",
 
     setup: (ctx) => {
@@ -40,4 +41,8 @@ export const websocketPlugin = (options: WebSocketPluginOptions = {}): ServerPlu
       handle = null;
     },
   };
+
+  websocketOptions.set(plugin, options);
+
+  return plugin;
 };

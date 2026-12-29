@@ -3,11 +3,14 @@ import { createServer } from "node:http";
 import type { Server } from "node:http";
 import { Deferred, Effect } from "effect";
 import { describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import type { ServerConfig } from "../../src/config.js";
 import { createPgliteDatabase } from "../../src/db.js";
 import type { ServerPlugin } from "../../src/plugins.js";
+import { websocketPlugin } from "../../src/plugins/websocket.js";
 import { resolveBoundPort, startServer } from "../../src/server-runtime.js";
 import type { MessageLayer } from "../../src/service.js";
+import { bootstrapOrg } from "../helpers/harness.js";
 
 const config = (...plugins: ServerPlugin[]): ServerConfig => ({
   port: 0,
@@ -17,6 +20,51 @@ const config = (...plugins: ServerPlugin[]): ServerConfig => ({
 });
 
 describe("server resource ownership", () => {
+  it("keeps a shared WebSocket plugin's first connection open after another server fails to bind", async () => {
+    const shared = config(websocketPlugin({ path: "/updates" }));
+    const first = await startServer({ config: shared });
+
+    try {
+      const { admin } = await bootstrapOrg(first.service);
+
+      const socket = new WebSocket(`ws://127.0.0.1:${first.port}/updates`, {
+        headers: { "x-principal": JSON.stringify(admin) },
+      });
+
+      try {
+        await once(socket, "message");
+
+        await expect(
+          startServer({ config: shared, db: first.db, port: first.port }),
+        ).rejects.toMatchObject({ code: "EADDRINUSE" });
+
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+
+        const second = await startServer({ config: shared, db: first.db });
+
+        await second.close();
+
+        expect(socket.readyState).toBe(WebSocket.OPEN);
+
+        const pong = once(socket, "message");
+
+        socket.send(JSON.stringify({ type: "ping" }));
+
+        await expect(pong).resolves.toStrictEqual([Buffer.from('{"type":"pong"}'), false]);
+
+        const closed = once(socket, "close");
+
+        await first.disposePlugins();
+
+        await expect(closed).resolves.toMatchObject([1000, Buffer.from("server closing")]);
+      } finally {
+        socket.terminate();
+      }
+    } finally {
+      await first.close();
+    }
+  });
+
   it("releases plugins, runtime and owned database when the port is occupied", async () => {
     await using blocker = createServer();
 

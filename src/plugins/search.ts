@@ -49,8 +49,15 @@ export const searchPlugin = (options: SearchPluginOptions = {}): ServerPlugin =>
       stopListener();
     }
 
-    await writes?.stop();
-    await index?.dispose();
+    try {
+      await writes?.stop();
+    } finally {
+      const active = index;
+
+      writes = undefined;
+      index = undefined;
+      await active?.dispose();
+    }
   };
 
   return {
