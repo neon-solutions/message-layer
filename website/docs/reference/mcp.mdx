@@ -115,5 +115,5 @@ for await (const event of replies) {
 - A pushed event arrives as soon as this process writes it, and within about six seconds when another process of the same database does. While a stream is busy, its events are sent at most once a second.
 - Access is checked each time events are read. A subscription to one stream ends with `forbidden` when the subscriber can no longer read that stream. A subscription to every stream skips the ones it can't read.
 - The principal is resolved when a stream opens. An expired or revoked token doesn't end a stream that is already open.
-- Subscribe with a saved `cursor` to receive what happened since. Events that arrive together share the cursor of the last one, so resuming can send some again: skip an `eventId` you have handled. An unknown cursor starts from now with `truncated: true`.
+- Subscribe with a saved `cursor` to receive what happened since. Of events that arrive together, only the last one moves the cursor, so resuming can send some again: skip an `eventId` you have handled. An unknown cursor starts from now with `truncated: true`.
 - Webhook delivery through `events/subscribe` is not offered. Use the [webhooks plugin](/plugins/streams-and-integrations) to receive events by HTTP.
