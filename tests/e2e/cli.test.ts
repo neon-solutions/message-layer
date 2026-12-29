@@ -752,9 +752,18 @@ describe("errors", () => {
     await once(other, "listening");
 
     const redirect = createServer((request, response) => {
-      const location = `http://127.0.0.1:${portOf(other.address())}/stolen?key=${request.headers["x-api-key"]}`;
+      const key = String(request.headers["x-api-key"]);
 
-      response.writeHead(307, request.url === "/nowhere" ? {} : { location }).end();
+      const locations: Record<string, string> = {
+        "/health": `http://127.0.0.1:${portOf(other.address())}/stolen?key=${key}`,
+        "/host": `//${key}.example.test/`,
+        "/malformed": "http://[bad",
+      };
+
+      const location = locations[request.url ?? ""];
+
+      response.writeHead(307, location === undefined ? {} : { location });
+      response.end(JSON.stringify({ error: key }));
     }).listen(0);
 
     onTestFinished(() => {
@@ -765,14 +774,13 @@ describe("errors", () => {
 
     const baseUrl = `http://127.0.0.1:${portOf(redirect.address())}`;
 
-    await expect(failure(["api", "/nowhere", "--base-url", baseUrl])).resolves.toMatchObject({
-      err: expect.stringContaining("status 307"),
-    });
-    await expect(
-      failure(["health", "--base-url", baseUrl]),
-    ).resolves.toMatchObject({ 
-      err: expect.stringContaining(`redirects to http://127.0.0.1:${portOf(other.address())}. Set`),
-    });
+    for (const path of ["/health", "/host", "/malformed", "/nowhere"]) {
+      await expect(failure(["api", path, "--base-url", baseUrl])).resolves.toMatchObject({
+        out: "",
+        err: "\nERROR\n  The server answered with a redirect (307). Set the base URL to the address it redirects to.\n",
+      });
+    }
+
     expect(visited).toStrictEqual([]);
   });
 

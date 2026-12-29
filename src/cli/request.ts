@@ -102,12 +102,11 @@ export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequ
       ? plain
       : HttpClientRequest.bodyText(plain, JSON.stringify(request.body), "application/json");
 
-  const { status, bytes, location } = yield* http.execute(prepared).pipe(
+  const { status, bytes } = yield* http.execute(prepared).pipe(
     Effect.flatMap((response) =>
       Effect.map(response.arrayBuffer, (body) => ({
         status: response.status,
         bytes: new Uint8Array(body),
-        location: response.headers.location,
       })),
     ),
     // A redirect to another host would take the API key and the principal there.
@@ -115,11 +114,11 @@ export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequ
     Effect.mapError((cause) => unreachable(connection.baseUrl, cause)),
   );
 
-  if (status >= 300 && status < 400 && location !== undefined && URL.canParse(location, url)) {
-    // Without the rest of the address, which can repeat what was sent.
-    const { origin } = new URL(location, url);
-
-    return yield* userError(`The server redirects to ${origin}. Set the base URL to it.`);
+  if (status >= 300 && status < 400) {
+    // Without the address, which can repeat what was sent.
+    return yield* userError(
+      `The server answered with a redirect (${status}). Set the base URL to the address it redirects to.`,
+    );
   }
 
   if (status < 200 || status > 299) {
