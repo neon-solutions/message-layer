@@ -64,3 +64,6 @@ export const logInternalError =
       ),
       Match.orElse(() => Effect.void),
     );
+
+export const logDefects = <A, E, R>(self: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+  Effect.tapDefect(self, (defect) => Effect.logError("Unhandled MCP events defect", defect));

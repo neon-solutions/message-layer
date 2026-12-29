@@ -14,7 +14,7 @@ import type { EventBusApi } from "../core/events.js";
 import type { MessageLayer } from "../core/facade.js";
 import { PositiveIntSchema, PrincipalSchema, StreamTypeSchema } from "../core/schemas.js";
 import type { EventType, Principal } from "../core/schemas.js";
-import { logInternalError } from "./principal.js";
+import { logDefects, logInternalError } from "./principal.js";
 
 /** How soon a stream sees an event that another process wrote, which this one's bus doesn't carry. */
 const OTHER_PROCESS_INTERVAL = "5 seconds";
@@ -214,7 +214,11 @@ const makeCheck = <Args extends FeedArguments, Data>(
         return yield* waits
           ? readOrWait({ bus, orgId: principal.orgId, eventType, read: page })
           : page;
-      }).pipe(Effect.tapError(logInternalError("MCP event read failed"))),
+      }).pipe(
+        Effect.tapError(logInternalError("MCP event read failed")),
+        logDefects,
+        Effect.withSpan("mcp.events.check", { attributes: { eventType, mode: ctx.mode } }),
+      ),
       { signal: ctx.signal },
     );
 

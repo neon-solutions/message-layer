@@ -5,7 +5,7 @@ import type {
   PollEventsResult,
   SubscribeOptions,
 } from "@modelcontextprotocol/client/ext/events";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MessageLayer, createPgliteDatabase } from "../src/index.js";
 import type { Principal } from "../src/index.js";
 import { InProcessEventBus } from "../src/event-bus.js";
@@ -35,9 +35,9 @@ afterEach(async () => {
 
 const setup = async (
   options: Pick<MessageLayerMcpOptions, "allowedOrigins" | "path"> = {},
+  bus = new InProcessEventBus(),
 ) => {
   const db = await createPgliteDatabase("memory://");
-  const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus });
   const orgId = await service.createOrg("Acme");
   const tokens = new Map<string, Principal>();
@@ -623,6 +623,26 @@ describe("MCP events", () => {
     const { body } = await eventsRequest(mcp, "events/poll", { name: "message.appended" });
 
     expect(body.error).toMatchObject({ code: -32_603, message: "unexpected error" });
+  });
+
+  it("logs what breaks a read of an open stream", async () => {
+    class BrokenBus extends InProcessEventBus {
+      override subscribe(): () => void {
+        throw new Error("the bus is broken");
+      }
+    }
+
+    const log = vi.spyOn(console, "log");
+
+    cleanups.push(async () => log.mockRestore());
+
+    const { mcp } = await setup({}, new BrokenBus());
+    const messages = await subscribe(mcp, "agent", { name: "message.appended" });
+
+    await expect
+      .poll(() => log.mock.calls.flat().map(String).join("\n"), { timeout: 4000 })
+      .toContain("the bus is broken");
+    await messages.cancel();
   });
 
   it("stops listening for events once the client leaves", async () => {

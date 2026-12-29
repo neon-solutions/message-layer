@@ -7,7 +7,7 @@ import type { Principal } from "../core/schemas.js";
 import { createMcpEventsHandler } from "./events.js";
 import type { McpEventsHandler } from "./events.js";
 import { MessageLayerMcpHandlersLayer } from "./handlers.js";
-import { CurrentPrincipal } from "./principal.js";
+import { CurrentPrincipal, logDefects } from "./principal.js";
 import { MessageLayerMcpToolkit } from "./tools.js";
 
 const DEFAULT_MCP_PROTOCOLS = [
@@ -70,7 +70,7 @@ const buildEventsRoute = (
       const response = yield* Effect.promise(async () => events.fetch(webRequest, principal));
 
       return HttpServerResponse.raw(response);
-    }),
+    }).pipe(logDefects),
   );
 
 type ServerInfo = {
