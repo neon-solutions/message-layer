@@ -23,14 +23,20 @@ export const text = (name: string, description: string): Flag.Flag<string | unde
 export const integer = (name: string, description: string): Flag.Flag<number | undefined> =>
   optional(Flag.Int(name).pipe(Flag.withDescription(description)));
 
-export const json = (name: string, description: string) =>
+const jsonOf = <A>(schema: Schema.Codec<A, unknown>, name: string, description: string) =>
   optional(
     Flag.String(name).pipe(
       Flag.withDescription(description),
       Flag.withMetavar("json"),
-      Flag.withSchema(Schema.fromJsonString(JsonRecordSchema)),
+      Flag.withSchema(Schema.fromJsonString(schema)),
     ),
   );
+
+export const json = (name: string, description: string) =>
+  jsonOf(JsonRecordSchema, name, description);
+
+export const anyJson = (name: string, description: string) =>
+  jsonOf(Schema.Json, name, description);
 
 export const switchFlag = (name: string, description: string): Flag.Flag<boolean> =>
   Flag.Boolean(name).pipe(
@@ -65,12 +71,10 @@ export const streamType = Flag.Literals("stream-type", StreamTypeSchema.literals
 
 export const actorTypes = ActorTypeSchema.literals;
 
-export const parts = optional(
-  Flag.String("parts").pipe(
-    Flag.withDescription('Structured parts in place of the text: [{"type":"text","payload":{"text":"Hi"}}]'),
-    Flag.withMetavar("json"),
-    Flag.withSchema(Schema.fromJsonString(JsonArraySchema)),
-  ),
+export const parts = jsonOf(
+  JsonArraySchema,
+  "parts",
+  'Structured parts in place of the text: [{"type":"text","payload":{"text":"Hi"}}]',
 );
 
 export const messageText = Argument.String("text").pipe(

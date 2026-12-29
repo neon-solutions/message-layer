@@ -54,10 +54,11 @@ export const readConnection: Effect.Effect<
 > = Effect.gen(function* () {
   const baseUrl = yield* BaseUrlFlag;
 
-  if (!/^https?:\/\//u.test(baseUrl) || !URL.canParse(baseUrl)) {
+  // A path appended to a query or a fragment would not reach the route it names.
+  if (!/^https?:\/\/[^?#]+$/u.test(baseUrl) || !URL.canParse(baseUrl)) {
     return yield* CliError.UserError.make({
       cause: undefined,
-      userMessage: "The base URL has to start with http:// or https://.",
+      userMessage: "The base URL has to start with http:// or https://, without a query or a fragment.",
     });
   }
 

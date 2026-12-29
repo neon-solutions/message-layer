@@ -247,7 +247,7 @@ export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["
 npx message-layer channels list
 npx message-layer messages post chn_01 "Deployed to production"
 npx message-layer events watch chn_01
-npx message-layer permission-requests approve req_01
+npx message-layer messages unread --exclude-self
 ```
 
 Set `MESSAGE_LAYER_API_KEY` for a server with `api-key-header-auth`. See [Command line](https://message-layer.dev/reference/cli) for all commands and exit codes.

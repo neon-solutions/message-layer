@@ -2,7 +2,7 @@ import { Config, Effect, Option, Redacted } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { ActorTypeSchema } from "../core/schemas.js";
 import { SEARCH_ENTITY_VALUES } from "../plugins/search/schemas.js";
-import { id, json, limit, list, optional, switchFlag, text } from "./params.js";
+import { anyJson, id, limit, list, optional, switchFlag, text } from "./params.js";
 import { path, requestAndPrint } from "./request.js";
 
 const query = Argument.String("query");
@@ -112,8 +112,6 @@ export const webhooks = Command.make("webhooks").pipe(
   ]),
 );
 
-
-
 export const api = Command.make(
   "api",
   {
@@ -122,7 +120,7 @@ export const api = Command.make(
       Argument.withDescription("With its query, such as /health/meta"),
       Argument.filter((value) => value.startsWith("/"), () => "The path has to start with /"),
     ),
-    body: json("body", "The JSON body"),
+    body: anyJson("body", "The JSON body"),
   },
   (request) => requestAndPrint({ ...request, needsPrincipal: false }),
 ).pipe(Command.withDescription("Call any JSON route, such as one that a plugin adds"));

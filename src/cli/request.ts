@@ -12,7 +12,7 @@ export type ApiRequest = {
   readonly path: string;
   readonly query?: Readonly<Record<string, QueryValue>>;
   /** Fields that are undefined are left out, so the server's defaults apply. */
-  readonly body?: Readonly<Record<string, Schema.Json | undefined>> | undefined;
+  readonly body?: Schema.Json | Readonly<Record<string, Schema.Json | undefined>> | undefined;
   readonly needsPrincipal?: boolean;
 };
 

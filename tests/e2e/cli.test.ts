@@ -607,6 +607,9 @@ describe("errors", () => {
       out: "",
       err: "\nERROR\n  channel not found: missing (NOT_FOUND)\n",
     });
+    await expect(failure(["api", "POST", "/v1/channels", "--body", "[]"])).resolves.toMatchObject({
+      err: expect.stringContaining("(VALIDATION)"),
+    });
     await expect(failure(["api", "GET", "/nothing-here"])).resolves.toMatchObject({
       err: expect.stringContaining("status 404"),
     });
@@ -625,11 +628,13 @@ describe("errors", () => {
   });
 
   test("a base URL that is none", async () => {
-    for (const command of [["channels", "list"], ["events", "watch", "chn"]]) {
-      await expect(failure([...command, "--base-url", "badurl"])).resolves.toStrictEqual({
-        out: "",
-        err: "\nERROR\n  The base URL has to start with http:// or https://.\n",
-      });
+    for (const url of ["badurl", `${server.address}/v1/channels/chn?`, `${server.address}#`]) {
+      for (const command of [["channels", "list"], ["events", "watch", "chn"]]) {
+        await expect(failure([...command, "--base-url", url])).resolves.toStrictEqual({
+          out: "",
+          err: "\nERROR\n  The base URL has to start with http:// or https://, without a query or a fragment.\n",
+        });
+      }
     }
   });
 
