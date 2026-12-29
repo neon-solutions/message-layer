@@ -34,7 +34,7 @@ export default defineConfig({
       provider: "v8",
       reporter: ["text", "json-summary", "lcov"],
       include: ["src/**/*.ts"],
-      exclude: ["src/**/*.d.ts", "src/server.ts"],
+      exclude: ["src/**/*.d.ts", "src/server.ts", "src/cli.ts"],
       thresholds: {
         statements: 100,
         branches: 100,

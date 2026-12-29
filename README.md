@@ -236,6 +236,22 @@ await Effect.runPromise(program.pipe(Effect.provide(MessageLayerLive)));
 
 ---
 
+## CLI
+
+`message-layer` on the command line has every operation of the REST API and the MCP server, and prints the server's JSON:
+
+```bash
+export MESSAGE_LAYER_BASE_URL=https://messages.example.com
+export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["message:append"],"provider":"cli"}'
+
+npx message-layer channels list
+npx message-layer messages post chn_01 "Deployed to production"
+npx message-layer events watch chn_01
+npx message-layer permission-requests approve req_01
+```
+
+Set `MESSAGE_LAYER_API_KEY` for a server with `api-key-header-auth`. See [Command line](https://message-layer.dev/reference/cli) for all commands and exit codes.
+
 ## Embedding the service in-process
 
 For tests or server-side embedding without HTTP, use the storage subpaths:

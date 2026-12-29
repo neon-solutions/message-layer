@@ -1,6 +1,6 @@
 {
   "name": "message-layer",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "license": "MIT",
   "type": "module",
   "description": "Headless messaging and coordination layer for humans, agents, and apps",
@@ -11,6 +11,9 @@
   "homepage": "https://message-layer.dev",
   "bugs": {
     "url": "https://github.com/neon-solutions/message-layer/issues"
+  },
+  "bin": {
+    "message-layer": "./dist/cli.js"
   },
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
