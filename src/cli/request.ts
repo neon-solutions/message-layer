@@ -51,7 +51,6 @@ const refusedMessage = (status: number, text: string): string => {
   return `${error} (${code ?? status})`;
 };
 
-/** The body of the answer. Anything but a 2xx fails with the server's message. */
 export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequest) {
   const connection = yield* readConnection;
   const http = yield* HttpClient.HttpClient;

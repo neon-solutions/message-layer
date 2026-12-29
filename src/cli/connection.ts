@@ -53,6 +53,14 @@ export const readConnection: Effect.Effect<
   typeof BaseUrlFlag.Identifier | typeof PrincipalFlag.Identifier
 > = Effect.gen(function* () {
   const baseUrl = yield* BaseUrlFlag;
+
+  if (!/^https?:\/\//u.test(baseUrl) || !URL.canParse(baseUrl)) {
+    return yield* CliError.UserError.make({
+      cause: undefined,
+      userMessage: "The base URL has to start with http:// or https://.",
+    });
+  }
+
   const principal = yield* readPrincipal;
 
   // No flags for these: other users of the machine can read the arguments of a process.

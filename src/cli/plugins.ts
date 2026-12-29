@@ -1,6 +1,7 @@
 import { Config, Effect, Option, Redacted } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { ActorTypeSchema } from "../core/schemas.js";
+import { SEARCH_ENTITY_VALUES } from "../plugins/search/schemas.js";
 import { id, json, limit, list, optional, switchFlag, text } from "./params.js";
 import { path, requestAndPrint } from "./request.js";
 
@@ -34,8 +35,6 @@ export const memory = Command.make("memory").pipe(
   ]),
 );
 
-const entityTypes = ["actor", "channel", "thread", "message", "memory"] as const;
-
 export const search = Command.make("search").pipe(
   Command.withDescription("Search everything you can read. Needs the server's search plugin"),
   Command.withSubcommands([
@@ -44,7 +43,7 @@ export const search = Command.make("search").pipe(
       {
         q: query,
         entityTypes: list(
-          Flag.Literals("entity-type", entityTypes).pipe(
+          Flag.Literals("entity-type", SEARCH_ENTITY_VALUES).pipe(
             Flag.withDescription("Repeat for several"),
           ),
         ),

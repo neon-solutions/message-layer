@@ -54,7 +54,7 @@ let directory: string;
 let alice: Principal;
 let bot: Principal;
 
-/** `METHOD /route/:pattern` of every route, and of those that a command called. */
+/** `METHOD /route/:pattern` of every route, and of those that a request reached. */
 let routes: () => string[];
 const called = new Set<string>();
 
@@ -142,7 +142,6 @@ const run = async (args: readonly string[], options: RunOptions = {}): Promise<R
   };
 };
 
-/** Runs a command that has to work, and returns the JSON it prints. */
 const cli = async (...args: string[]) => {
   const result = await run(args);
 
@@ -320,13 +319,21 @@ describe("commands", () => {
       run(["permission-requests", "wait", requestId, "--timeout", "0"], { as: bot }),
     ).resolves.toMatchObject({
       ok: false,
-      json: { request: { status: "open" } },
-      err: expect.stringContaining("Nobody answered within 0 seconds."),
+      err: expect.stringContaining("did not answer within 0 seconds."),
     });
+
+    const late = run(["permission-requests", "wait", requestId, "--timeout", "1"], { as: bot });
+
+    await new Promise((done) => setTimeout(done, 1500));
 
     const waiting = run(["permission-requests", "wait", requestId], { as: bot });
 
     await cli("permission-requests", "approve", requestId, "--max-uses", "1", "--notes", "once");
+    await expect(late).resolves.toMatchObject({
+      ok: false,
+      json: { request: { status: "open" } },
+      err: expect.stringContaining("Nobody answered within 1 seconds."),
+    });
     await expect(waiting).resolves.toMatchObject({
       ok: true,
       json: { request: { status: "approved" } },
@@ -350,6 +357,13 @@ describe("commands", () => {
     await expect(
       run(["permission-requests", "wait", second.json.requestId], { as: bot }),
     ).resolves.toMatchObject({ ok: false, err: expect.stringContaining("denied") });
+
+    await expect(
+      cli("permission-requests", "create", "deploy", "--resource-type", "project"),
+    ).resolves.toMatchObject({ requestId: expect.any(String) });
+    await expect(
+      cli("grants", "create", bot.actorId, "deploy", "--resource-type", "project"),
+    ).resolves.toMatchObject({ grantId: expect.any(String) });
 
     const { grantId } = await cli(
       ...["grants", "create", bot.actorId, "message:append", "--resource-type", "channel"],
@@ -510,10 +524,71 @@ describe("commands", () => {
     });
   });
 
-  test("they cover every route of the REST API", () => {
-    const missing = routes().filter((route) => !called.has(route));
+  test("they cover every route of the REST API", async () => {
+    called.clear();
 
-    expect(missing).toStrictEqual([]);
+    // Most of these are refused, because nothing has the id "x". They still reach their route.
+    for (const command of [
+      ["health"],
+      ["orgs", "create", "Routes"],
+      ["orgs", "delete", "x"],
+      ["actors", "list"],
+      ["actors", "create", "Zoe", "--org-id", "x", "--actor-type", "human"],
+      ["actors", "grants", "x"],
+      ["actors", "revoke-grants", "x"],
+      ["members", "list"],
+      ["channels", "list"],
+      ["channels", "create", "routes"],
+      ["channels", "delete", "x"],
+      ["channels", "members", "x"],
+      ["channels", "add-member", "x", "x"],
+      ["channels", "remove-member", "x", "x"],
+      ["threads", "list", "x"],
+      ["threads", "create", "x", "x"],
+      ["messages", "post", "x", "Hi"],
+      ["messages", "list", "x"],
+      ["messages", "query"],
+      ["messages", "unread"],
+      ["messages", "edit", "x", "Hi"],
+      ["messages", "redact", "x"],
+      ["messages", "versions", "x"],
+      ["events", "list", "x"],
+      ["cursors", "get", "x"],
+      ["cursors", "update", "x", "1"],
+      ["permission-requests", "list"],
+      ["permission-requests", "get", "x"],
+      ["permission-requests", "create", "x", "--resource-type", "org"],
+      ["permission-requests", "approve", "x"],
+      ["grants", "create", "x", "x", "--resource-type", "org"],
+      ["grants", "revoke", "x"],
+      ["grants", "check", "x", "x"],
+      ["commands", "list"],
+      ["commands", "register", "x"],
+      ["commands", "delete", "x"],
+      ["artifacts", "upload", "x", BIN],
+      ["artifacts", "list", "x"],
+      ["artifacts", "get", "x"],
+      ["artifacts", "download", "x"],
+      ["artifacts", "delete", "x"],
+      ["search", "query", "x"],
+      ["search", "suggest", "x"],
+      ["memory", "list", "--promoted"],
+      ["memory", "search", "x"],
+      ["memory", "get", "x"],
+      ["memory", "promote", "x"],
+      ["webhooks", "create", "https://example.com/hook", "--event-type", "message.edited"],
+      ["webhooks", "list"],
+      ["webhooks", "enable", "x"],
+      ["webhooks", "disable", "x"],
+      ["clients", "register", "https://example.com"],
+      ["audit", "rows"],
+      ["audit", "verify"],
+      ["api", "GET", "/health/meta"],
+    ]) {
+      await run(command);
+    }
+
+    expect(routes().filter((route) => !called.has(route))).toStrictEqual([]);
   });
 });
 
@@ -546,6 +621,30 @@ describe("errors", () => {
     });
     await expect(failure(["whoami", "--principal", "{"])).resolves.toMatchObject({
       err: expect.stringContaining("The principal has to be JSON"),
+    });
+  });
+
+  test("a base URL that is none", async () => {
+    for (const command of [["channels", "list"], ["events", "watch", "chn"]]) {
+      await expect(failure([...command, "--base-url", "badurl"])).resolves.toStrictEqual({
+        out: "",
+        err: "\nERROR\n  The base URL has to start with http:// or https://.\n",
+      });
+    }
+  });
+
+  test("a flag that does not exist, with the help on standard error", async () => {
+    await expect(failure(["channels", "list", "--bogus"])).resolves.toStrictEqual({
+      out: "",
+      err: expect.stringMatching(/USAGE[^]+--bogus/u),
+    });
+  });
+
+  test("asking for the help is no error", async () => {
+    await expect(run(["channels", "--help"])).resolves.toMatchObject({
+      ok: true,
+      out: expect.stringContaining("add-member"),
+      err: "",
     });
   });
 
@@ -658,11 +757,10 @@ describe("the executable", () => {
     const { messageId } = await cli("messages", "post", channelId, "First");
     const line = await lines.next();
 
-    expect(JSON.parse(line.value)).toMatchObject({
-      type: "message.appended",
-      streamSeq: 1,
-      payload: { messageId },
-    });
+    const { events } = await cli("events", "list", channelId);
+
+    expect(JSON.parse(line.value)).toStrictEqual(events[0]);
+    expect(events[0]).toMatchObject({ type: "message.appended", payload: { messageId } });
 
     const live = await cli("messages", "post", channelId, "Second");
     const second = await lines.next();
@@ -676,6 +774,28 @@ describe("the executable", () => {
     const [code] = await exited;
 
     expect(code).toBe(130);
+  });
+
+  test("a slow reader gets the whole answer of a command that fails", async () => {
+    const context = { log: "x".repeat(700_000) };
+    const { requestId } = await cli(
+      ...["api", "POST", "/v1/permission-requests", "--body"],
+      JSON.stringify({ action: "deploy", resourceType: "org", context }),
+    );
+
+    await cli("permission-requests", "deny", requestId);
+
+    const wait = start("permission-requests", "wait", requestId);
+    const closed = once(wait, "close");
+    const chunks: string[] = [];
+
+    await new Promise((done) => setTimeout(done, 3000));
+    wait.stdout.on("data", (chunk) => chunks.push(String(chunk)));
+
+    const [code] = await closed;
+
+    expect(code).toBe(1);
+    expect(JSON.parse(chunks.join(""))).toMatchObject({ request: { context } });
   });
 
   test("ends quietly when its reader leaves", async () => {
@@ -747,6 +867,6 @@ describe("a watched stream", () => {
       { type: "message.appended", streamSeq: 1 },
       { type: "cursor.updated", streamSeq: null },
     ]);
-    expect(err).toContain("Continue with: --from-seq 1");
+    expect(err).toContain("Continue with: --from-seq 0");
   });
 });

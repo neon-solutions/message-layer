@@ -1,11 +1,16 @@
-import { Clock, Effect, Schedule, Schema } from "effect";
+import { Duration, Effect, Option, Ref, Schedule, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
+import { PermissionRequestStatusSchema } from "../core/schemas.js";
 import { id, integer, json, optional, text } from "./params.js";
 import { path, printJson, requestAndPrint, requestJson, userError } from "./request.js";
 
 const expiresAt = text("expires-at", "ISO 8601 time. Default: never");
 
 const maxUses = integer("max-uses", "Default: no limit");
+
+const resourceType = Flag.String("resource-type").pipe(
+  Flag.withDescription("org, channel, thread or a type of your own"),
+);
 
 const resourceId = text("resource-id", "The channel or thread. Leave it out for org");
 
@@ -19,7 +24,7 @@ export const grants = Command.make("grants").pipe(
       {
         actorId: Argument.String("actor-id"),
         capability: Argument.String("capability"),
-        resourceType: Flag.Literals("resource-type", ["org", "channel", "thread"]),
+        resourceType,
         resourceId,
         expiresAt,
         maxUses,
@@ -40,7 +45,7 @@ export const grants = Command.make("grants").pipe(
 
 const RequestSchema = Schema.Struct({
   request: Schema.StructWithRest(
-    Schema.Struct({ status: Schema.Literals(["open", "approved", "denied"]) }),
+    Schema.Struct({ status: PermissionRequestStatusSchema }),
     [Schema.Record(Schema.String, Schema.Json)],
   ),
 });
@@ -52,21 +57,19 @@ const wait = Command.make(
     timeout: Flag.Int("timeout").pipe(Flag.withDescription("Seconds"), Flag.withDefault(300)),
   },
   Effect.fnUntraced(function* ({ requestId, timeout }) {
-    const start = yield* Clock.currentTimeMillis;
-    const deadline = start + timeout * 1000;
+    const latest = yield* Ref.make(Option.none<typeof RequestSchema.Type>());
 
-    const result = yield* requestJson(
-      { path: path`/v1/permission-requests/${requestId}` },
-      RequestSchema,
-    ).pipe(
+    yield* requestJson({ path: path`/v1/permission-requests/${requestId}` }, RequestSchema).pipe(
+      Effect.tap((answer) => Ref.set(latest, Option.some(answer))),
       Effect.repeat({
-        while: ({ request }) =>
-          Effect.map(
-            Clock.currentTimeMillis,
-            (now) => request.status === "open" && now < deadline,
-          ),
+        while: ({ request }) => request.status === "open",
         schedule: Schedule.spaced("2 seconds"),
       }),
+      Effect.timeoutOption(Duration.seconds(timeout)),
+    );
+
+    const result = yield* Effect.flatMap(Ref.get(latest), Effect.fromOption).pipe(
+      Effect.mapError(() => userError(`The server did not answer within ${timeout} seconds.`)),
     );
 
     yield* printJson(result);
@@ -96,7 +99,7 @@ export const permissionRequests = Command.make("permission-requests").pipe(
         action: Argument.String("action").pipe(
           Argument.withDescription("The capability, such as message:append"),
         ),
-        resourceType: Flag.Literals("resource-type", ["org", "channel", "thread"]),
+        resourceType,
         resourceId,
         context: json("context", "For whoever answers"),
       },

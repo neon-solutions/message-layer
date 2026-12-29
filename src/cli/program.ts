@@ -1,5 +1,5 @@
-import { Effect, FileSystem, Path, Schema } from "effect";
-import { Command } from "effect/cli";
+import { Console, Effect, FileSystem, Path, Predicate, Schema } from "effect";
+import { CliOutput, Command } from "effect/cli";
 import { BaseUrlFlag, PrincipalFlag } from "./connection.js";
 import { events } from "./events.js";
 import { cursors, messages } from "./messages.js";
@@ -37,9 +37,20 @@ const messageLayer = Command.make("message-layer").pipe(
   Command.withGlobalFlags([BaseUrlFlag, PrincipalFlag]),
 );
 
+/** The default prints the help for a wrong invocation to standard output, where a pipe expects JSON. */
+const presenter: CliOutput.Presenter = {
+  present: (event) =>
+    Predicate.isTagged(event, "InvalidInvocation")
+      ? Effect.flatMap(CliOutput.Formatter, (formatter) =>
+          Console.error(
+            `${formatter.formatHelpDoc(event.helpDoc)}\n${formatter.formatErrors(event.errors)}`,
+          ),
+        )
+      : CliOutput.defaultPresenter.present(event),
+};
+
 const PackageSchema = Schema.fromJsonString(Schema.Struct({ version: Schema.String }));
 
-/** The CLI on the arguments, streams and environment of the process. */
 export const runCli = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const { fromFileUrl } = yield* Path.Path;
@@ -50,5 +61,7 @@ export const runCli = Effect.gen(function* () {
     Effect.orDie,
   );
 
-  yield* Command.run(messageLayer, { version });
+  yield* Command.run(messageLayer, { version }).pipe(
+    Effect.provideService(CliOutput.Presenter, presenter),
+  );
 });

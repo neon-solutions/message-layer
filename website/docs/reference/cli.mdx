@@ -59,11 +59,14 @@ npx message-layer events watch chn_01
 # {"type":"message.appended","streamSeq":2,"payload":{"messageId":"msg_02",...},...}
 ```
 
-`events watch` prints one JSON object per line until you interrupt it. It uses the [WebSocket protocol](/reference/websocket), so the server needs the `websocket` plugin. It starts with up to about 200 past events after `--from-seq`, which is 0 by default. When the connection closes, the command fails and says which `--from-seq` continues where it stopped.
+`events watch` prints one JSON object per line until you interrupt it. It uses the [WebSocket protocol](/reference/websocket), so the server needs the `websocket` plugin. It starts with up to about 200 past events after `--from-seq`, which is 0 by default. When the connection closes, the command fails and says which `--from-seq` continues. That prints the events of the last message again, because some of them may not have arrived.
 
 ## Ask for a permission
 
 ```bash
+# An actor that may not post
+export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_02","orgId":"org_01","scopes":[],"provider":"cli"}'
+
 npx message-layer messages post chn_01 "Ship it" --auto-request-on-deny
 # { "denied": true, "requestId": "req_01", ... }   exit code 1
 
