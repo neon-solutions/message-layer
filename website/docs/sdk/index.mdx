@@ -5,7 +5,9 @@ sidebar:
   label: Overview
 ---
 
-`message-layer/sdk` exports a typed HTTP and WebSocket client for talking to a `message-layer` server. It targets Node.js 22+ (or any runtime with Node built-ins `node:crypto` and `node:timers/promises`).
+`message-layer/sdk` exports a typed HTTP and WebSocket client for talking to a `message-layer` server. It targets Node.js 22+ (or any runtime with the Node built-in `node:crypto`).
+
+Programs written with Effect v4 can use [`message-layer/sdk/effect`](/sdk/effect), which has the same methods as Effects with typed errors.
 
 ```bash
 npm install message-layer
@@ -110,6 +112,7 @@ When you call `appendMessage` with `autoRequestOnDeny: true` and lack the requir
 | --- | --- |
 | `message-layer` | `startServer`, `MessageLayer`, `buildMessageLayerLive`, Effect v4 services, `createApp`, `attachWebSocketServer`, core types and schemas |
 | `message-layer/sdk` | `MessageLayerClient`, `MessageLayerHttpError`, `verifyWebhookSignature`, `parseWebhookDeliveryEnvelope` and all SDK types |
+| `message-layer/sdk/effect` | `MessageLayerClient` as an Effect v4 service, with its layers and error classes |
 | `message-layer/agent-kernel` | `AgentKernel` and `MessageLayerApiClient` for Pi coding-agent permission gating |
 | `message-layer/storage/pglite` | `pglite()` config descriptor, `createPgliteDatabase()` and `vector`, the pgvector extension |
 | `message-layer/storage/postgres` | `postgres()` config descriptor and `createPostgresDatabase()` |
@@ -122,6 +125,7 @@ When you call `appendMessage` with `autoRequestOnDeny: true` and lack the requir
 - [Orgs, streams and messages](/sdk/orgs-and-streams): create orgs, actors, channels, threads, messages, cursors and HTTP stream replays.
 - [Permissions, commands, artifacts and audit](/sdk/permissions-and-governance): manage grants, permission requests, slash commands, file uploads and audit rows.
 - [Realtime and plugin methods](/sdk/realtime-and-plugins): subscribe over WebSocket and call memory, search and webhook endpoints.
+- [Effect client](/sdk/effect): use the same methods in Effect v4 programs, with typed errors, layers and a `Stream` of events.
 - [Embedding core in-process](/sdk/embedding-core): run `MessageLayer` or `buildMessageLayerLive` directly with PGlite or Postgres.
 
 ## Type exports

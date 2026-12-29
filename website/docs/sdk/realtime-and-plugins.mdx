@@ -28,7 +28,7 @@ const handle = client.subscribe(channelId, {
 handle.close();
 ```
 
-`client.subscribe` passes `principal` and `apiKey` as query parameters on `/v1/ws`. Because `api-key-header-auth` checks only the HTTP upgrade header (`x-api-key`), `client.subscribe` is rejected by servers gated with `api-key-header-auth` alone. For gated WebSocket upgrades, connect directly with `ws` and send the `x-api-key` header, or enable `principal-token-auth` on the server and connect to `/v1/ws?token=<jwt>` (as `SubscribeOptions` has no `token` field).
+`client.subscribe` passes `principal` and `apiKey` as query parameters on `/v1/ws`. Because `api-key-header-auth` checks only the HTTP upgrade header (`x-api-key`), `client.subscribe` is rejected by servers gated with `api-key-header-auth` alone. For gated WebSocket upgrades, use [`subscribe` of the Effect client](/sdk/effect#realtime-events), connect directly with `ws` and send the `x-api-key` header, or enable `principal-token-auth` on the server and connect to `/v1/ws?token=<jwt>` (as `SubscribeOptions` has no `token` field).
 
 ## Memory (`memory` plugin)
 

@@ -1,4 +1,5 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
+import { pageQuery } from "./client-query.js";
 import {
   ActorSchema,
   AppendMessageWireResponseSchema,
@@ -40,250 +41,221 @@ const MessagesResponseSchema = Schema.Struct({ messages: Schema.Array(MessageRec
 const StreamEventsResponseSchema = Schema.Struct({ events: Schema.Array(StreamEventSchema) });
 const CursorResponseSchema = Schema.Struct({ cursor: Schema.NullOr(CursorSchema) });
 
-export const createOrgOp = async (
-  transport: SdkTransport,
-  name: string,
-): Promise<{ orgId: string }> =>
-  transport.requestJson("/v1/orgs", OrgIdResponseSchema, {
-    method: "POST",
-    body: { name },
-    noAuth: true,
-  });
+type Cursor = {
+  readonly lastSeenSeq: number;
+  readonly lastAckSeq: number;
+  readonly updatedAt: string;
+};
 
-export const deleteOrgOp = async (transport: SdkTransport, orgId: string): Promise<void> =>
-  transport.requestVoid(`/v1/orgs/${orgId}`, { method: "DELETE" });
+export const buildOrgOperations = <E>(transport: SdkTransport<E>) => ({
+  /** Needs no principal. */
+  createOrg: (name: string) =>
+    transport
+      .requestJson("/v1/orgs", OrgIdResponseSchema, {
+        method: "POST",
+        body: { name },
+        noAuth: true,
+      })
+      .pipe(Effect.withSpan("message_layer.create_org")),
 
-export const createActorOp = async (
-  transport: SdkTransport,
-  input: {
+  /** Requires `org:admin`. */
+  deleteOrg: (orgId: string) =>
+    transport
+      .requestVoid(`/v1/orgs/${orgId}`, { method: "DELETE" })
+      .pipe(Effect.withSpan("message_layer.delete_org", { attributes: { orgId } })),
+
+  /** Needs no principal. */
+  createActor: (input: {
     readonly orgId: string;
     readonly displayName: string;
     readonly actorType: "human" | "agent" | "app";
-  },
-): Promise<{ actorId: string }> =>
-  transport.requestJson("/v1/actors", ActorIdResponseSchema, {
-    method: "POST",
-    body: input,
-    noAuth: true,
-  });
+  }) =>
+    transport
+      .requestJson("/v1/actors", ActorIdResponseSchema, {
+        method: "POST",
+        body: input,
+        noAuth: true,
+      })
+      .pipe(
+        Effect.withSpan("message_layer.create_actor", { attributes: { orgId: input.orgId } }),
+      ),
 
-export const listActorsOp = async (transport: SdkTransport): Promise<Actor[]> => {
-  const result = await transport.requestJson("/v1/actors", ActorsResponseSchema);
+  listActors: () =>
+    transport.requestJson("/v1/actors", ActorsResponseSchema).pipe(
+      Effect.map((result): Actor[] => [...result.actors]),
+      Effect.withSpan("message_layer.list_actors"),
+    ),
 
-  return [...result.actors];
-};
+  revokeAllGrantsForActor: (actorId: string, reason?: string) =>
+    transport
+      .requestJson(`/v1/actors/${actorId}/revoke-grants`, RevokeAllResponseSchema, {
+        method: "POST",
+        body: { reason: reason ?? "" },
+      })
+      .pipe(
+        Effect.map((result) => ({ revokedGrantIds: [...result.revokedGrantIds] })),
+        Effect.withSpan("message_layer.revoke_all_grants_for_actor", { attributes: { actorId } }),
+      ),
 
-export const revokeAllGrantsForActorOp = async (
-  transport: SdkTransport,
-  actorId: string,
-  reason?: string,
-): Promise<{ revokedGrantIds: string[] }> => {
-  const result = await transport.requestJson(
-    `/v1/actors/${actorId}/revoke-grants`,
-    RevokeAllResponseSchema,
-    { method: "POST", body: { reason: reason ?? "" } },
-  );
+  listActorGrants: (actorId: string) =>
+    transport.requestJson(`/v1/actors/${actorId}/grants`, GrantsResponseSchema).pipe(
+      Effect.map((result): GrantRecord[] => [...result.grants]),
+      Effect.withSpan("message_layer.list_actor_grants", { attributes: { actorId } }),
+    ),
 
-  return { revokedGrantIds: [...result.revokedGrantIds] };
-};
+  listMembers: () =>
+    transport.requestJson("/v1/members", MembersResponseSchema).pipe(
+      Effect.map((result): OrgMember[] => [...result.members]),
+      Effect.withSpan("message_layer.list_members"),
+    ),
+});
 
-export const listActorGrantsOp = async (
-  transport: SdkTransport,
-  actorId: string,
-): Promise<GrantRecord[]> => {
-  const result = await transport.requestJson(
-    `/v1/actors/${actorId}/grants`,
-    GrantsResponseSchema,
-  );
+export const buildChannelOperations = <E>(transport: SdkTransport<E>) => ({
+  listChannels: () =>
+    transport.requestJson("/v1/channels", ChannelsResponseSchema).pipe(
+      Effect.map((result): Channel[] => [...result.channels]),
+      Effect.withSpan("message_layer.list_channels"),
+    ),
 
-  return [...result.grants];
-};
+  createChannel: (name: string, visibility: "public" | "private" = "public") =>
+    transport
+      .requestJson("/v1/channels", ChannelIdResponseSchema, {
+        method: "POST",
+        body: { name, visibility },
+      })
+      .pipe(Effect.withSpan("message_layer.create_channel", { attributes: { visibility } })),
 
-export const listMembersOp = async (transport: SdkTransport): Promise<OrgMember[]> => {
-  const result = await transport.requestJson("/v1/members", MembersResponseSchema);
+  deleteChannel: (channelId: string) =>
+    transport
+      .requestVoid(`/v1/channels/${channelId}`, { method: "DELETE" })
+      .pipe(Effect.withSpan("message_layer.delete_channel", { attributes: { channelId } })),
 
-  return [...result.members];
-};
+  addChannelMember: (channelId: string, actorId: string, role = "member") =>
+    transport
+      .requestVoid(`/v1/channels/${channelId}/members`, {
+        method: "POST",
+        body: { actorId, role },
+      })
+      .pipe(
+        Effect.withSpan("message_layer.add_channel_member", { attributes: { channelId, actorId } }),
+      ),
 
-export const listChannelsOp = async (transport: SdkTransport): Promise<Channel[]> => {
-  const result = await transport.requestJson("/v1/channels", ChannelsResponseSchema);
+  removeChannelMember: (channelId: string, actorId: string) =>
+    transport
+      .requestVoid(`/v1/channels/${channelId}/members/${actorId}`, { method: "DELETE" })
+      .pipe(
+        Effect.withSpan("message_layer.remove_channel_member", {
+          attributes: { channelId, actorId },
+        }),
+      ),
 
-  return [...result.channels];
-};
+  listChannelMembers: (channelId: string) =>
+    transport.requestJson(`/v1/channels/${channelId}/members`, ChannelMembersResponseSchema).pipe(
+      Effect.map((result): ChannelMember[] => [...result.members]),
+      Effect.withSpan("message_layer.list_channel_members", { attributes: { channelId } }),
+    ),
 
-export const createChannelOp = async (
-  transport: SdkTransport,
-  name: string,
-  visibility: "public" | "private",
-): Promise<{ channelId: string }> =>
-  transport.requestJson("/v1/channels", ChannelIdResponseSchema, {
-    method: "POST",
-    body: { name, visibility },
-  });
+  listThreads: (channelId: string) =>
+    transport.requestJson(`/v1/channels/${channelId}/threads`, ThreadsResponseSchema).pipe(
+      Effect.map((result): Thread[] => [...result.threads]),
+      Effect.withSpan("message_layer.list_threads", { attributes: { channelId } }),
+    ),
 
-export const deleteChannelOp = async (transport: SdkTransport, channelId: string): Promise<void> =>
-  transport.requestVoid(`/v1/channels/${channelId}`, { method: "DELETE" });
+  createThread: (
+    channelId: string,
+    parentMessageId: string,
+    visibility: "public" | "private" = "public",
+  ) =>
+    transport
+      .requestJson("/v1/threads", ThreadIdResponseSchema, {
+        method: "POST",
+        body: { channelId, parentMessageId, visibility },
+      })
+      .pipe(
+        Effect.withSpan("message_layer.create_thread", {
+          attributes: { channelId, parentMessageId },
+        }),
+      ),
+});
 
-export const addChannelMemberOp = async (
-  transport: SdkTransport,
-  channelId: string,
-  actorId: string,
-  role: string,
-): Promise<void> =>
-  transport.requestVoid(`/v1/channels/${channelId}/members`, {
-    method: "POST",
-    body: { actorId, role },
-  });
+const toAppendResult = (
+  result: typeof AppendMessageWireResponseSchema.Type,
+): AppendMessageResult =>
+  result.denied === true
+    ? {
+        ok: false,
+        denied: true,
+        permissionRequestId: result.requestId ?? result.permissionRequestId ?? "",
+        capability: result.capability ?? "message:append",
+      }
+    : { ok: true, messageId: result.messageId ?? "", denied: false };
 
-export const removeChannelMemberOp = async (
-  transport: SdkTransport,
-  channelId: string,
-  actorId: string,
-): Promise<void> =>
-  transport.requestVoid(`/v1/channels/${channelId}/members/${actorId}`, { method: "DELETE" });
+export const buildMessageOperations = <E>(transport: SdkTransport<E>) => ({
+  appendMessage: (input: AppendMessageInput) =>
+    transport
+      .requestJson("/v1/messages", AppendMessageWireResponseSchema, {
+        method: "POST",
+        body: {
+          streamId: input.streamId,
+          streamType: input.streamType,
+          parts: input.parts,
+          idempotencyKey: input.idempotencyKey,
+          autoRequestOnDeny: input.autoRequestOnDeny,
+        },
+      })
+      .pipe(
+        Effect.map(toAppendResult),
+        Effect.withSpan("message_layer.append_message", {
+          attributes: { streamId: input.streamId, streamType: input.streamType },
+        }),
+      ),
 
-export const listChannelMembersOp = async (
-  transport: SdkTransport,
-  channelId: string,
-): Promise<ChannelMember[]> => {
-  const result = await transport.requestJson(
-    `/v1/channels/${channelId}/members`,
-    ChannelMembersResponseSchema,
-  );
+  listMessages: (
+    streamId: string,
+    options: { readonly afterSeq?: number; readonly limit?: number } = {},
+  ) =>
+    transport
+      .requestJson(`/v1/streams/${streamId}/messages${pageQuery(options)}`, MessagesResponseSchema)
+      .pipe(
+        Effect.map((result): MessageRecord[] => [...result.messages]),
+        Effect.withSpan("message_layer.list_messages", { attributes: { streamId } }),
+      ),
 
-  return [...result.members];
-};
+  listStreamEvents: (streamId: string, options: { readonly fromSeq?: number } = {}) =>
+    transport
+      .requestJson(
+        `/v1/streams/${streamId}/subscribe?fromSeq=${options.fromSeq ?? 0}`,
+        StreamEventsResponseSchema,
+      )
+      .pipe(
+        Effect.map((result): StreamEvent[] => [...result.events]),
+        Effect.withSpan("message_layer.list_stream_events", { attributes: { streamId } }),
+      ),
 
-export const listThreadsOp = async (
-  transport: SdkTransport,
-  channelId: string,
-): Promise<Thread[]> => {
-  const result = await transport.requestJson(
-    `/v1/channels/${channelId}/threads`,
-    ThreadsResponseSchema,
-  );
+  editMessage: (messageId: string, parts: AppendMessageInput["parts"]) =>
+    transport
+      .requestVoid(`/v1/messages/${messageId}/edit`, { method: "POST", body: { parts } })
+      .pipe(Effect.withSpan("message_layer.edit_message", { attributes: { messageId } })),
 
-  return [...result.threads];
-};
+  redactMessage: (messageId: string, reason?: string) =>
+    transport
+      .requestVoid(`/v1/messages/${messageId}/redact`, {
+        method: "POST",
+        body: { reason: reason ?? "" },
+      })
+      .pipe(Effect.withSpan("message_layer.redact_message", { attributes: { messageId } })),
 
-export const createThreadOp = async (
-  transport: SdkTransport,
-  channelId: string,
-  parentMessageId: string,
-  visibility: "public" | "private",
-): Promise<{ threadId: string }> =>
-  transport.requestJson("/v1/threads", ThreadIdResponseSchema, {
-    method: "POST",
-    body: { channelId, parentMessageId, visibility },
-  });
+  updateCursor: (streamId: string, lastSeenSeq: number, lastAckSeq = lastSeenSeq) =>
+    transport
+      .requestVoid("/v1/cursors", {
+        method: "POST",
+        body: { streamId, lastSeenSeq, lastAckSeq },
+      })
+      .pipe(Effect.withSpan("message_layer.update_cursor", { attributes: { streamId } })),
 
-export const appendMessageOp = async (
-  transport: SdkTransport,
-  input: AppendMessageInput,
-): Promise<AppendMessageResult> => {
-  const result = await transport.requestJson("/v1/messages", AppendMessageWireResponseSchema, {
-    method: "POST",
-    body: {
-      streamId: input.streamId,
-      streamType: input.streamType,
-      parts: input.parts,
-      idempotencyKey: input.idempotencyKey,
-      autoRequestOnDeny: input.autoRequestOnDeny,
-    },
-  });
-
-  if (result.denied === true) {
-    return {
-      ok: false,
-      denied: true,
-      permissionRequestId: result.requestId ?? result.permissionRequestId ?? "",
-      capability: result.capability ?? "message:append",
-    };
-  }
-
-  return {
-    ok: true,
-    messageId: result.messageId ?? "",
-    denied: false,
-  };
-};
-
-export const listMessagesOp = async (
-  transport: SdkTransport,
-  streamId: string,
-  options?: { readonly afterSeq?: number; readonly limit?: number },
-): Promise<MessageRecord[]> => {
-  const params = new URLSearchParams();
-
-  if (options?.afterSeq !== undefined) {
-    params.set("afterSeq", String(options.afterSeq));
-  }
-
-  if (options?.limit !== undefined) {
-    params.set("limit", String(options.limit));
-  }
-
-  const qs = params.toString();
-
-  const result = await transport.requestJson(
-    `/v1/streams/${streamId}/messages${qs.length > 0 ? `?${qs}` : ""}`,
-    MessagesResponseSchema,
-  );
-
-  return [...result.messages];
-};
-
-export const listStreamEventsOp = async (
-  transport: SdkTransport,
-  streamId: string,
-  options?: { readonly fromSeq?: number },
-): Promise<StreamEvent[]> => {
-  const fromSeq = options?.fromSeq ?? 0;
-
-  const result = await transport.requestJson(
-    `/v1/streams/${streamId}/subscribe?fromSeq=${fromSeq}`,
-    StreamEventsResponseSchema,
-  );
-
-  return [...result.events];
-};
-
-export const editMessageOp = async (
-  transport: SdkTransport,
-  messageId: string,
-  parts: AppendMessageInput["parts"],
-): Promise<void> =>
-  transport.requestVoid(`/v1/messages/${messageId}/edit`, { method: "POST", body: { parts } });
-
-export const redactMessageOp = async (
-  transport: SdkTransport,
-  messageId: string,
-  reason?: string,
-): Promise<void> =>
-  transport.requestVoid(`/v1/messages/${messageId}/redact`, {
-    method: "POST",
-    body: { reason: reason ?? "" },
-  });
-
-export const updateCursorOp = async (
-  transport: SdkTransport,
-  streamId: string,
-  lastSeenSeq: number,
-  lastAckSeq: number,
-): Promise<void> =>
-  transport.requestVoid("/v1/cursors", {
-    method: "POST",
-    body: { streamId, lastSeenSeq, lastAckSeq },
-  });
-
-export const getCursorOp = async (
-  transport: SdkTransport,
-  streamId: string,
-): Promise<{ lastSeenSeq: number; lastAckSeq: number; updatedAt: string } | null> => {
-  const res = await transport.requestJson(
-    `/v1/streams/${streamId}/cursor`,
-    CursorResponseSchema,
-  );
-
-  return res.cursor;
-};
+  getCursor: (streamId: string) =>
+    transport.requestJson(`/v1/streams/${streamId}/cursor`, CursorResponseSchema).pipe(
+      Effect.map((result): Cursor | null => result.cursor),
+      Effect.withSpan("message_layer.get_cursor", { attributes: { streamId } }),
+    ),
+});

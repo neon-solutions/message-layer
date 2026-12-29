@@ -1,3 +1,4 @@
+import { Effect } from "effect";
 import { QueryMessagesResponseSchema, UnreadSummaryResponseSchema } from "./schemas.js";
 import type { SdkTransport } from "./transport.js";
 import type {
@@ -50,70 +51,93 @@ const buildFilterPairs = (filter: MessageQueryFilter): [string, string][] => [
   ]),
 ];
 
-export const queryMessagesOp = async (
-  transport: SdkTransport,
-  options: QueryMessagesOptions = {},
-): Promise<QueryMessagesResult> => {
-  if (isEmptyArrayFilter(options)) {
-    return { messages: [], nextCursor: null, hasMore: false };
+export const pageQuery = (options: {
+  readonly afterSeq?: number | undefined;
+  readonly limit?: number | undefined;
+}): string => {
+  const params = new URLSearchParams();
+
+  if (options.afterSeq !== undefined) {
+    params.set("afterSeq", String(options.afterSeq));
   }
 
-  const pairs = [
-    ...buildFilterPairs(options),
-    ...optionalPairs([
-      ["unread", options.unread],
-      ["order", options.order],
-      ["cursor", options.cursor],
-      ["limit", options.limit === undefined ? undefined : String(options.limit)],
-    ]),
-  ];
-
-  const qs = new URLSearchParams(pairs).toString();
-
-  const result = await transport.requestJson(
-    `/v1/messages${qs.length > 0 ? `?${qs}` : ""}`,
-    QueryMessagesResponseSchema,
-  );
-
-  return {
-    messages: [...result.messages],
-    nextCursor: result.nextCursor,
-    hasMore: result.hasMore,
-  };
-};
-
-export const getUnreadSummaryOp = async (
-  transport: SdkTransport,
-  options: UnreadSummaryOptions = {},
-): Promise<UnreadSummaryResult> => {
-  if (isEmptyArrayFilter(options)) {
-    return {
-      unread: options.unread ?? "seen",
-      totalUnread: 0,
-      totalStreams: 0,
-      streams: [],
-    };
+  if (options.limit !== undefined) {
+    params.set("limit", String(options.limit));
   }
 
-  const pairs = [
-    ...buildFilterPairs(options),
-    ...optionalPairs([
-      ["unread", options.unread],
-      ["limit", options.limit === undefined ? undefined : String(options.limit)],
-    ]),
-  ];
+  const qs = params.toString();
 
-  const qs = new URLSearchParams(pairs).toString();
-
-  const result = await transport.requestJson(
-    `/v1/unread${qs.length > 0 ? `?${qs}` : ""}`,
-    UnreadSummaryResponseSchema,
-  );
-
-  return {
-    unread: result.unread,
-    totalUnread: result.totalUnread,
-    totalStreams: result.totalStreams,
-    streams: [...result.streams],
-  };
+  return qs.length > 0 ? `?${qs}` : "";
 };
+
+export const buildQueryOperations = <E>(transport: SdkTransport<E>) => ({
+  queryMessages: (options: QueryMessagesOptions = {}) => {
+    if (isEmptyArrayFilter(options)) {
+      return Effect.succeed<QueryMessagesResult>({
+        messages: [],
+        nextCursor: null,
+        hasMore: false,
+      }).pipe(Effect.withSpan("message_layer.query_messages"));
+    }
+
+    const pairs = [
+      ...buildFilterPairs(options),
+      ...optionalPairs([
+        ["unread", options.unread],
+        ["order", options.order],
+        ["cursor", options.cursor],
+        ["limit", options.limit === undefined ? undefined : String(options.limit)],
+      ]),
+    ];
+
+    const qs = new URLSearchParams(pairs).toString();
+
+    return transport
+      .requestJson(`/v1/messages${qs.length > 0 ? `?${qs}` : ""}`, QueryMessagesResponseSchema)
+      .pipe(
+        Effect.map(
+          (result): QueryMessagesResult => ({
+            messages: [...result.messages],
+            nextCursor: result.nextCursor,
+            hasMore: result.hasMore,
+          }),
+        ),
+        Effect.withSpan("message_layer.query_messages"),
+      );
+  },
+
+  getUnreadSummary: (options: UnreadSummaryOptions = {}) => {
+    if (isEmptyArrayFilter(options)) {
+      return Effect.succeed<UnreadSummaryResult>({
+        unread: options.unread ?? "seen",
+        totalUnread: 0,
+        totalStreams: 0,
+        streams: [],
+      }).pipe(Effect.withSpan("message_layer.get_unread_summary"));
+    }
+
+    const pairs = [
+      ...buildFilterPairs(options),
+      ...optionalPairs([
+        ["unread", options.unread],
+        ["limit", options.limit === undefined ? undefined : String(options.limit)],
+      ]),
+    ];
+
+    const qs = new URLSearchParams(pairs).toString();
+
+    return transport
+      .requestJson(`/v1/unread${qs.length > 0 ? `?${qs}` : ""}`, UnreadSummaryResponseSchema)
+      .pipe(
+        Effect.map(
+          (result): UnreadSummaryResult => ({
+            unread: result.unread,
+            totalUnread: result.totalUnread,
+            totalStreams: result.totalStreams,
+            streams: [...result.streams],
+          }),
+        ),
+        Effect.withSpan("message_layer.get_unread_summary"),
+      );
+  },
+});

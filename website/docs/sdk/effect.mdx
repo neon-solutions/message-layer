@@ -1,0 +1,163 @@
+---
+title: Effect client
+description: Use message-layer/sdk/effect in Effect v4 programs, with typed errors, layers, spans and a Stream of realtime events.
+---
+
+`message-layer/sdk/effect` has the methods of [`message-layer/sdk`](/sdk) as Effects. Use it when your program is written with Effect v4. It needs `effect` 4.2.2 or newer in the 4.x line, and your app and `message-layer` must share one copy of it.
+
+```bash
+npm install message-layer effect @effect/platform-node
+```
+
+## Creating a client
+
+`MessageLayerClient` is a service. Its layer needs an `HttpClient`:
+
+```typescript
+import { NodeRuntime } from "@effect/platform-node";
+import { Config, Console, Effect, Layer } from "effect";
+import { FetchHttpClient } from "effect/http";
+import { MessageLayerClient } from "message-layer/sdk/effect";
+
+const program = Effect.gen(function* () {
+  const client = yield* MessageLayerClient;
+  const { channelId } = yield* client.createChannel("general");
+
+  yield* client.appendMessage({
+    streamId: channelId,
+    streamType: "channel",
+    parts: [{ type: "text", payload: { text: "Hello!" } }],
+    idempotencyKey: "hello-1",
+  });
+
+  yield* Console.log(yield* client.listMessages(channelId));
+});
+
+const MessageLayerLive = MessageLayerClient.layerConfig({
+  baseUrl: Config.String("MESSAGE_LAYER_URL"),
+  apiKey: Config.Redacted("MESSAGE_LAYER_API_KEY"),
+  principal: Config.succeed({
+    actorId: "actor_123",
+    orgId: "org_456",
+    scopes: ["channel:create", "message:append"],
+    provider: "myapp",
+  }),
+}).pipe(Layer.provide(FetchHttpClient.layer));
+
+program.pipe(Effect.provide(MessageLayerLive), NodeRuntime.runMain);
+```
+
+| Constructor | Use |
+| --- | --- |
+| `MessageLayerClient.layer(options)` | One principal, with options you already have |
+| `MessageLayerClient.layerConfig(options)` | One principal, with options from `Config`. A missing one fails with a `ConfigError`. |
+| `MessageLayerClient.make(options)` | An Effect with a client, for programs that act as several principals |
+
+The options are `baseUrl`, `principal`, `apiKey` and `apiKeyHeader`, as in the [Promise client](/sdk#messagelayerclientoptions), except that `apiKey` is a `Redacted`. To change how requests are sent, provide another `HttpClient` layer.
+
+These inputs differ from the Promise client:
+
+- `createWebhookSubscription` takes `secret` as a `Redacted`.
+- `waitForPermissionResolution(requestId, { timeout, pollInterval })` takes durations such as `"5 minutes"`.
+- `subscribe` returns a `Stream`, described [below](#realtime-events).
+
+## Errors
+
+| Error | When |
+| --- | --- |
+| `PermissionDeniedError` | The principal lacks a permission. `capability`, `resourceType` and `resourceId` say which one, when the server knows. |
+| `ResourceNotFoundError` | The stream, message or other resource doesn't exist, or the principal can't see it |
+| `ValidationFailedError` | The server refused the input |
+| `UnauthorizedError` | The server doesn't accept the principal or the API key |
+| `HttpClientError` | The connection failed, or the server sent another status or an unreadable answer |
+
+```typescript
+import { Effect, Schedule } from "effect";
+import { HttpClient } from "effect/http";
+
+const channels = client.listChannels().pipe(
+  Effect.retry({
+    while: HttpClient.isTransientError,
+    schedule: Schedule.exponential("200 millis"),
+    times: 3,
+  }),
+  Effect.catchTag("PermissionDeniedError", (error) =>
+    Effect.logWarning(`Missing ${error.capability}`).pipe(Effect.as([])),
+  ),
+);
+```
+
+The client doesn't retry by itself. `appendMessage` is safe to retry, because the server stores one message per `idempotencyKey`. With `autoRequestOnDeny`, a retry can open a second permission request.
+
+## Realtime events
+
+`subscribe(streamId, { streamType, fromSeq })` returns a `Stream` of the events after `fromSeq`, followed by the new ones. It requires the `websocket` plugin on the server and a `Socket.WebSocketConstructor`:
+
+```typescript
+import { NodeWS } from "@effect/platform-node";
+import { Console, Effect, Stream } from "effect";
+import { MessageLayerClient } from "message-layer/sdk/effect";
+
+const follow = Effect.gen(function* () {
+  const client = yield* MessageLayerClient;
+
+  yield* client.subscribe("ch_123", { fromSeq: 0 }).pipe(
+    Stream.runForEach((event) => Console.log(event.type, event.streamSeq)),
+  );
+}).pipe(Effect.provide(NodeWS.layerWebSocketConstructor));
+```
+
+The connection closes when the stream ends, for example with `Stream.take`, or when its fiber is interrupted.
+
+`apiKey` is sent as a header of the WebSocket handshake, so subscriptions work with `api-key-header-auth`. Browsers can't set headers on a WebSocket. There, use `Socket.layerWebSocketConstructorGlobal` and a client without `apiKey`.
+
+### Reconnecting
+
+The stream never ends by itself. When the connection closes, it fails with a `SocketError`. To continue where it stopped, keep the position of the last event and subscribe again:
+
+```typescript
+import { Effect, Ref, Schedule, Stream } from "effect";
+import type { SubscribeError } from "message-layer/sdk/effect";
+
+const isFinal = (error: SubscribeError) =>
+  error._tag === "PermissionDeniedError" ||
+  error._tag === "ResourceNotFoundError" ||
+  (error._tag === "SocketError" &&
+    error.reason._tag === "SocketOpenError" &&
+    error.reason.status === 401);
+
+const events = Stream.unwrap(
+  Effect.gen(function* () {
+    const position = yield* Ref.make(0);
+
+    return Stream.unwrap(
+      Effect.map(Ref.get(position), (last) =>
+        client.subscribe(channelId, { fromSeq: Math.max(0, last - 1) }),
+      ),
+    ).pipe(
+      Stream.tap((event) => Ref.update(position, (last) => event.streamSeq ?? last)),
+      Stream.retry(
+        Schedule.spaced("1 second").pipe(
+          Schedule.setInputType<SubscribeError>(),
+          Schedule.while(({ input }) => Effect.succeed(!isFinal(input))),
+        ),
+      ),
+    );
+  }),
+);
+```
+
+One message can cause several events with the same `streamSeq`. Starting one position earlier makes sure that none is missed, so an event can arrive twice. The server replays up to 200 events. When you are further behind, read the rest with `listStreamEvents` first.
+
+The schedule stops for errors that a new connection can't fix, and retries the others:
+
+| Error | When | Retried |
+| --- | --- | --- |
+| `SocketError` | The connection failed or closed | yes, except for the status 401 |
+| `SubscriptionError` | The server failed, or sent something unreadable | yes |
+| `PermissionDeniedError` | The principal has no access to the stream, or lost it | no |
+| `ResourceNotFoundError` | The stream doesn't exist | no |
+
+## Traces
+
+Every method has a span named after it, such as `message_layer.append_message`, with the HTTP request below it. The principal, the API key and search text are redacted in those spans.

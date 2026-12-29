@@ -293,6 +293,25 @@ export const WebSocketFrameSchema = Schema.Struct({
   error: Schema.optional(Schema.String),
 });
 
+/** What the server says about a refused request, as an HTTP body or in a WebSocket frame. */
+export const RefusalSchema = Schema.Struct({
+  error: Schema.String,
+  code: Schema.optional(Schema.String),
+  capability: Schema.optional(NullableString),
+  resourceType: Schema.optional(NullableString),
+  resourceId: Schema.optional(NullableString),
+});
+
+export const EventFrameSchema = Schema.Struct({
+  type: Schema.Literal("event"),
+  event: WebSocketEventSchema,
+});
+
+export const ErrorFrameSchema = Schema.Struct({
+  type: Schema.Literal("error"),
+  ...RefusalSchema.fields,
+});
+
 export const DomainEventWireSchema = Schema.Struct({
   orgId: Schema.String,
   streamId: NullableString,
