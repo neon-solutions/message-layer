@@ -76,7 +76,7 @@ const permissionRequestFields = {
 const PermissionRequestPayloadSchema = Schema.Struct({
   requestId: Schema.String.annotate({
     description:
-      "Read the request's context with list_permission_requests. Decide with resolve_permission_request.",
+      "Read the request's context with list_permission_requests, actorId: requesterActorId. Decide with resolve_permission_request.",
   }),
   ...permissionRequestFields,
 });

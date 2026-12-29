@@ -64,7 +64,7 @@ for await (const event of replies) {
 | `message.appended` | A message was posted in a channel or a thread |
 | `message.edited` | A message's content was replaced |
 | `message.redacted` | A message's content was deleted |
-| `mention.recorded` | A message mentions the subscriber. Several mentions in one message are one event when they are read together |
+| `mention.recorded` | A message mentions the subscriber. Several mentions in one message are one event when they are read together, so answer once per `messageId` |
 | `permission_request.created` | An actor asked for a permission. Sent to actors with the org capability `grant:create`. Others get only their own requests, with `includeOwn` |
 | `permission_request.resolved` | A request was approved or denied. Sent to its requester and to actors with `grant:create` |
 
