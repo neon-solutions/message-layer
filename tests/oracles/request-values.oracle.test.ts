@@ -19,6 +19,7 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
+import { Schema } from "effect";
 import type { Arbitrary } from "fast-check";
 import { array, constantFrom, oneof, record } from "fast-check";
 import { afterAll } from "vitest";
@@ -504,11 +505,17 @@ afterAll(async () => {
   await (await running)?.close();
 });
 
+const isFailure = Schema.is(Schema.Struct({ code: Schema.String }));
+
 const statusOf = async (response: Response): Promise<string> => {
   try {
-    const answer = await response.json();
+    const answer: unknown = await response.json();
 
-    return response.ok ? "accepted" : `${response.status} ${answer.code}`;
+    if (response.ok) {
+      return "accepted";
+    }
+
+    return `${response.status} ${isFailure(answer) ? answer.code : "missing error code"}`;
   } catch (error) {
     if (error instanceof SyntaxError) {
       return `${response.status} invalid JSON`;
