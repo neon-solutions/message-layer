@@ -21,6 +21,28 @@ const withStub = async (
 
 const nobody = "http://127.0.0.1:1";
 
+describe("requests of the promises of the SDK", () => {
+  test("a fetch option gets the address as it was given, and no request after an abort", async () => {
+    const seen: unknown[] = [];
+
+    const client = new MessageLayerClient({
+      baseUrl: "",
+      principal: { actorId: "a", orgId: "o", scopes: [], provider: "test" },
+      fetch: async (input, init) => {
+        seen.push([input, init?.method, typeof init?.body, init?.headers instanceof Headers]);
+
+        return Response.json({ channelId: "ch" });
+      },
+    });
+
+    await expect(client.createChannel("general")).resolves.toEqual({ channelId: "ch" });
+    await expect(
+      client.waitForPermissionResolution("pr", { signal: AbortSignal.abort() }),
+    ).rejects.toThrow("waitForPermissionResolution aborted");
+    expect(seen).toEqual([["/v1/channels", "POST", "string", true]]);
+  });
+});
+
 describe("what the promises of the SDK reject with", () => {
   test("the error of fetch, when there is no response", async () => {
     const client = new MessageLayerClient({ baseUrl: nobody });
@@ -28,11 +50,15 @@ describe("what the promises of the SDK reject with", () => {
     await expect(client.listChannels()).rejects.toThrow(new TypeError("fetch failed"));
     await expect(client.waitForPermissionResolution("pr")).rejects.toThrow("fetch failed");
 
-    const custom = new MessageLayerClient({
-      baseUrl: nobody,
-      fetch: () => Promise.reject("offline"),
-    });
-    await expect(custom.listChannels()).rejects.toMatchObject({ cause: "offline" });
+    // `fetch` rejects with the reason of an aborted signal, which can be any value.
+    const reason = { type: "navigation" };
+
+    await expect(
+      new MessageLayerClient({
+        baseUrl: nobody,
+        fetch: (input, init) => fetch(input, { ...init, signal: AbortSignal.abort(reason) }),
+      }).listChannels(),
+    ).rejects.toBe(reason);
   });
 
   test("the error of JSON.stringify, for a body that is no JSON", async () => {

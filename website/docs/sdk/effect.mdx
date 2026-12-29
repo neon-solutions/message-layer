@@ -39,7 +39,7 @@ const MessageLayerLive = MessageLayerClient.layerConfig({
   principal: Config.succeed({
     actorId: "actor_123",
     orgId: "org_456",
-    scopes: [],
+    scopes: ["channel:create", "message:append"],
     provider: "myapp",
   }),
 }).pipe(Layer.provide(FetchHttpClient.layer));
@@ -119,6 +119,10 @@ The stream never ends by itself. When the connection closes, it fails with a `So
 import { Effect, Ref, Schedule, Stream } from "effect";
 import type { SubscribeError } from "message-layer/sdk/effect";
 
+const canReconnect = (error: SubscribeError) =>
+  error._tag === "SocketError" &&
+  !(error.reason._tag === "SocketOpenError" && error.reason.status === 401);
+
 const events = Stream.unwrap(
   Effect.gen(function* () {
     const position = yield* Ref.make(0);
@@ -132,7 +136,7 @@ const events = Stream.unwrap(
       Stream.retry(
         Schedule.spaced("1 second").pipe(
           Schedule.setInputType<SubscribeError>(),
-          Schedule.while(({ input }) => Effect.succeed(input._tag === "SocketError")),
+          Schedule.while(({ input }) => Effect.succeed(canReconnect(input))),
         ),
       ),
     );
@@ -142,8 +146,9 @@ const events = Stream.unwrap(
 
 One message can cause several events with the same `streamSeq`. Starting one position earlier makes sure that none is missed, so an event can arrive twice. The server replays up to 200 events. When you are further behind, read the rest with `listStreamEvents` first.
 
-`subscribe` fails with other errors when a new connection can't help, so the schedule above only retries a `SocketError`:
+A new connection doesn't help after these errors, so the schedule above stops for them:
 
+- `SocketError` with the status 401: the server doesn't accept the principal or the API key.
 - `PermissionDeniedError`: the principal has no access to the stream, or lost it.
 - `ResourceNotFoundError`: the stream doesn't exist.
 - `SubscriptionError`: the server ended the subscription for another reason.

@@ -10,8 +10,8 @@ import {
   Schema,
   Stream,
 } from "effect";
-import { HttpClientError } from "effect/http";
-import type { HttpClient } from "effect/http";
+import { Headers, HttpClient, HttpClientError, HttpClientRequest, UrlParams } from "effect/http";
+import type { HttpClientResponse } from "effect/http";
 import { Socket } from "effect/socket";
 import {
   PermissionDeniedError,
@@ -22,8 +22,8 @@ import type { Principal } from "../types.js";
 import { buildOperations } from "./operations.js";
 import type { Operations } from "./operations.js";
 import { ErrorFrameSchema, EventFrameSchema, RefusalSchema } from "./schemas.js";
-import { buildConnection, buildTransport } from "./transport.js";
-import type { Refuse, SdkConnection } from "./transport.js";
+import { buildConnection, buildTransport, requestHeaders } from "./transport.js";
+import type { Reply, RequestOptions, SdkConnection } from "./transport.js";
 import type { WebSocketEvent } from "./types.js";
 import { subscribeFrame, webSocketUrl } from "./websocket.js";
 
@@ -78,7 +78,7 @@ export type MessageLayerClientOptions = {
   readonly apiKeyHeader?: string | undefined;
 };
 
-export type MessageLayerClientOperations = Operations<RefusedError> & {
+export type MessageLayerClientOperations = Operations<MessageLayerClientError> & {
   /**
    * The events of a stream after `fromSeq`, and then the new ones. It never ends by itself: when the
    * connection closes, it fails with a `SocketError`. The server replays about 200 events.
@@ -107,7 +107,10 @@ const accessError = (
     Match.option,
   );
 
-const refuse: Refuse<RefusedError | HttpClientError.HttpClientError> = (response, text) => {
+const refused = ({
+  response,
+  text,
+}: Reply<HttpClientResponse.HttpClientResponse>): MessageLayerClientError => {
   const refusal = Option.getOrUndefined(
     Schema.decodeOption(Schema.fromJsonString(RefusalSchema))(text),
   );
@@ -128,10 +131,48 @@ const refuse: Refuse<RefusedError | HttpClientError.HttpClientError> = (response
     }),
   });
 
-  return Effect.fail(
-    refusal === undefined ? unexpected : Option.getOrElse(accessError(refusal), () => unexpected),
+  return refusal === undefined
+    ? unexpected
+    : Option.getOrElse(accessError(refusal), () => unexpected);
+};
+
+const buildRequest = (
+  connection: SdkConnection,
+  path: string,
+  options: RequestOptions,
+): Effect.Effect<HttpClientRequest.HttpClientRequest, HttpClientError.HttpClientError> => {
+  const request = HttpClientRequest.make(options.method ?? "GET")(`${connection.baseUrl}${path}`, {
+    headers: requestHeaders(connection, options),
+  });
+
+  if (options.body === undefined) {
+    return Effect.succeed(request);
+  }
+
+  return HttpClientRequest.bodyJson(request, options.body).pipe(
+    Effect.mapError(
+      ({ cause }) =>
+        new HttpClientError.HttpClientError({
+          reason: new HttpClientError.EncodeError({ request, cause }),
+        }),
+    ),
   );
 };
+
+const sendWith =
+  (http: HttpClient.HttpClient, connection: SdkConnection) =>
+  (path: string, options: RequestOptions) =>
+    buildRequest(connection, path, options).pipe(
+      Effect.flatMap(http.execute),
+      Effect.flatMap((response) => Effect.map(response.text, (text) => ({ response, text }))),
+      // Spans and logs show headers and queries, except for these names. `q` is what somebody searches.
+      Effect.updateService(UrlParams.CurrentRedactedNames, (names) => [...names, "q"]),
+      Effect.updateService(Headers.CurrentRedactedNames, (names) => [
+        ...names,
+        "x-principal",
+        connection.apiKeyHeader,
+      ]),
+    );
 
 const FrameTextSchema = Schema.fromJsonString(
   Schema.Union([
@@ -216,7 +257,21 @@ const makeClient = Effect.fn("message_layer.make_client")(function* (
   options: MessageLayerClientOptions,
 ) {
   const connection = buildConnection(options);
-  const transport = yield* buildTransport(connection, refuse);
+  const http = yield* HttpClient.HttpClient;
+
+  const transport = buildTransport<HttpClientResponse.HttpClientResponse, MessageLayerClientError>({
+    send: sendWith(http, connection),
+    refused,
+    unreadable: ({ response }, description, cause) =>
+      new HttpClientError.HttpClientError({
+        reason: new HttpClientError.DecodeError({
+          request: response.request,
+          response,
+          cause,
+          description,
+        }),
+      }),
+  });
 
   return { ...buildOperations(transport), subscribe: subscribeWith(connection) };
 });

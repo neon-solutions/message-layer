@@ -293,6 +293,42 @@ describe("requests of the Effect client", () => {
     expect(requests).toBe(5);
   });
 
+  test("a body that is no JSON and an answer that does not fit are errors", async () => {
+    const payload: Record<string, unknown> = {};
+    payload.self = payload;
+
+    await withStub(
+      (_request, response) => response.end('{"channels":[{"id":"ch_1"}]}'),
+      async (baseUrl) => {
+        const reasons = await Effect.runPromise(
+          Effect.gen(function* () {
+            const client = yield* MessageLayerClient;
+
+            const errors = yield* Effect.all([
+              Effect.flip(
+                client.editMessage("msg", [
+                  { type: "text", payload: payload as { text: string } },
+                ]),
+              ),
+              Effect.flip(client.listChannels()),
+            ]);
+
+            return errors.map((error) =>
+              error._tag === "HttpClientError"
+                ? [error.reason._tag, "description" in error.reason && error.reason.description]
+                : error._tag,
+            );
+          }).pipe(Effect.provide(clientLayer({ baseUrl }))),
+        );
+
+        expect(reasons).toEqual([
+          ["EncodeError", false],
+          ["DecodeError", expect.stringContaining("unexpected response shape from /v1/channels")],
+        ]);
+      },
+    );
+  });
+
   test("interruption aborts the request", async () => {
     let arrived: () => void = () => undefined;
     let aborted: () => void = () => undefined;
@@ -373,6 +409,7 @@ describe("requests of the Effect client", () => {
         );
       }).pipe(
         Effect.provide(clientLayer()),
+        // By default, spans have only a few headers.
         Effect.provideService(HttpClient.TracerHeaderFilter, () => true),
         Effect.withTracer(
           Tracer.make({
@@ -403,7 +440,7 @@ describe("requests of the Effect client", () => {
     expect(seen).toContain("x-api-key");
     expect(logged).toHaveLength(1);
 
-    for (const secret of [API_KEY, "private", "webhook-secret"]) {
+    for (const secret of [API_KEY, "private", "webhook-secret", alice.actorId]) {
       expect(seen).not.toContain(secret);
     }
   });

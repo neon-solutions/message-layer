@@ -1,10 +1,8 @@
-import { Context, Effect, Layer, Match, Schema } from "effect";
-import { FetchHttpClient } from "effect/http";
-import type { HttpClientError } from "effect/http";
+import { Effect, Schema } from "effect";
 import { buildOperations } from "./operations.js";
 import type { Operations } from "./operations.js";
-import { buildTransport } from "./transport.js";
-import type { SdkConnection } from "./transport.js";
+import { buildTransport, requestHeaders } from "./transport.js";
+import type { RequestOptions, SdkConnection } from "./transport.js";
 
 export class MessageLayerHttpError extends Error {
   readonly status: number;
@@ -18,16 +16,11 @@ export class MessageLayerHttpError extends Error {
   }
 }
 
-/** A response that is not 2xx. */
-export class RefusedRequest extends Schema.TaggedError<
-  RefusedRequest,
-  { readonly brand: unique symbol }
->()("RefusedRequest", {
-  status: Schema.Finite,
-  text: Schema.String,
-}) {}
-
-export type PromiseClientFailure = RefusedRequest | HttpClientError.HttpClientError;
+/** What a promise rejects with. That can be any value, because `fetch` can reject with any. */
+export class Rejection extends Schema.TaggedError<Rejection, { readonly brand: unique symbol }>()(
+  "Rejection",
+  { value: Schema.Unknown },
+) {}
 
 const normalizeBody = (text: string): string => {
   try {
@@ -37,60 +30,29 @@ const normalizeBody = (text: string): string => {
   }
 };
 
-const causeOf = (cause: unknown, message: string): Error =>
-  cause instanceof Error ? cause : new Error(message, { cause });
+/** The operations of the Promise client, on `fetch`. */
+export const buildPromiseOperations = (
+  connection: SdkConnection,
+  fetch: typeof globalThis.fetch,
+): Operations<Rejection> =>
+  buildOperations(
+    buildTransport({
+      send: (path: string, options: RequestOptions) =>
+        Effect.tryPromise({
+          try: async () => {
+            const response = await fetch(`${connection.baseUrl}${path}`, {
+              method: options.method ?? "GET",
+              headers: requestHeaders(connection, options),
+              body: options.body === undefined ? undefined : JSON.stringify(options.body),
+            });
 
-/** What the promise rejects with. Without a response, that is what `fetch` rejected with. */
-export const toPromiseError = (failure: PromiseClientFailure): Error =>
-  Match.value(failure).pipe(
-    Match.tag("RefusedRequest", ({ status, text }) =>
-      new MessageLayerHttpError(status, normalizeBody(text)),
-    ),
-    Match.tag("HttpClientError", ({ reason }) =>
-      Match.value(reason).pipe(
-        Match.tag("DecodeError", ({ cause, description, message }) =>
-          description === undefined
-            ? causeOf(cause, message)
-            : new Error(description, { cause }),
-        ),
-        Match.orElse(({ cause, message }) => causeOf(cause, message)),
-      ),
-    ),
-    Match.exhaustive,
+            return { response, text: await response.text() };
+          },
+          catch: (value) => Rejection.make({ value }),
+        }),
+      refused: ({ response, text }) =>
+        Rejection.make({ value: new MessageLayerHttpError(response.status, normalizeBody(text)) }),
+      unreadable: (_reply, description, cause) =>
+        Rejection.make({ value: new Error(description, { cause }) }),
+    }),
   );
-
-/** Calls the `fetch` option with the types it always got: a string, `Headers` and a string body. */
-const customFetch =
-  (fetch: typeof globalThis.fetch): typeof globalThis.fetch =>
-  async (input, init) => {
-    const { body, headers, ...rest } = { ...init };
-
-    // oxlint-disable-next-line typescript/no-base-to-string -- Effect passes a URL.
-    return fetch(String(input), {
-      ...rest,
-      headers: new Headers(headers),
-      body: body instanceof Uint8Array ? new TextDecoder().decode(body) : body,
-    });
-  };
-
-/** The operations of the Promise client. */
-// oxlint-disable-next-line effecttsgo/lazy-effect -- each operation is one method of the client
-export class PromiseOperations extends Context.Service<
-  PromiseOperations,
-  Operations<RefusedRequest>
->()("message-layer/sdk/promise/PromiseOperations") {
-  static readonly make = (connection: SdkConnection) =>
-    buildTransport(connection, (response, text) =>
-      Effect.fail(RefusedRequest.make({ status: response.status, text })),
-    ).pipe(Effect.map(buildOperations));
-
-  static readonly layer = (connection: SdkConnection, fetch: typeof globalThis.fetch | undefined) =>
-    Layer.effect(this, this.make(connection)).pipe(
-      Layer.provide(FetchHttpClient.layer),
-      Layer.provide(
-        fetch === undefined
-          ? Layer.empty
-          : Layer.succeed(FetchHttpClient.Fetch, customFetch(fetch)),
-      ),
-    );
-}

@@ -1,7 +1,7 @@
-import { Effect, ManagedRuntime, Redacted, Result } from "effect";
+import { Effect, Redacted, Result } from "effect";
 import type { Operations } from "./operations.js";
-import { PromiseOperations, toPromiseError } from "./promise.js";
-import type { PromiseClientFailure, RefusedRequest } from "./promise.js";
+import { buildPromiseOperations } from "./promise.js";
+import type { Rejection } from "./promise.js";
 import { buildConnection } from "./transport.js";
 import { openSubscription, webSocketUrl } from "./websocket.js";
 import type { SubscribeOptions } from "./websocket.js";
@@ -101,8 +101,7 @@ export { MessageLayerHttpError } from "./promise.js";
 export { parseWebhookDeliveryEnvelope, verifyWebhookSignature } from "./webhooks.js";
 
 export class MessageLayerClient {
-  /** Nothing in it has to be closed. */
-  private readonly runtime: ManagedRuntime.ManagedRuntime<PromiseOperations, never>;
+  private readonly operations: Operations<Rejection>;
   private readonly socket: {
     readonly baseUrl: string;
     readonly principal: Principal | undefined;
@@ -111,11 +110,13 @@ export class MessageLayerClient {
 
   constructor(options: MessageLayerClientOptions) {
     const connection = buildConnection({
-      ...options,
+      baseUrl: options.baseUrl,
+      principal: options.principal,
+      apiKeyHeader: options.apiKeyHeader,
       apiKey: options.apiKey === undefined ? undefined : Redacted.make(options.apiKey),
     });
 
-    this.runtime = ManagedRuntime.make(PromiseOperations.layer(connection, options.fetch));
+    this.operations = buildPromiseOperations(connection, options.fetch ?? globalThis.fetch);
 
     this.socket = {
       baseUrl: connection.baseUrl,
@@ -128,21 +129,14 @@ export class MessageLayerClient {
   }
 
   private async run<A>(
-    use: (operations: Operations<RefusedRequest>) => Effect.Effect<A, PromiseClientFailure>,
+    use: (operations: Operations<Rejection>) => Effect.Effect<A, Rejection>,
     signal?: AbortSignal,
   ): Promise<A> {
-    const result = await this.runtime.runPromise(
-      PromiseOperations.pipe(
-        Effect.flatMap(use),
-        Effect.result,
-        // Nobody reads these spans, and a browser may refuse to send their headers.
-        Effect.withTracerEnabled(false),
-      ),
-      { signal },
-    );
+    // oxlint-disable-next-line no-restricted-properties -- The methods of this class are the entry points.
+    const result = await Effect.runPromise(Effect.result(use(this.operations)), { signal });
 
     if (Result.isFailure(result)) {
-      throw toPromiseError(result.failure);
+      throw result.failure.value;
     }
 
     return result.success;
@@ -313,16 +307,17 @@ export class MessageLayerClient {
   ): Promise<"open" | "approved" | "denied"> {
     const { signal, timeoutMs, pollIntervalMs } = options ?? {};
 
-    const resolution = this.run(
-      (sdk) => sdk.waitForPermissionResolution(requestId, {
-        timeout: timeoutMs,
-        pollInterval: pollIntervalMs,
-      }),
-      signal,
-    );
-
     try {
-      return await resolution;
+      signal?.throwIfAborted();
+
+      return await this.run(
+        (sdk) =>
+          sdk.waitForPermissionResolution(requestId, {
+            timeout: timeoutMs,
+            pollInterval: pollIntervalMs,
+          }),
+        signal,
+      );
     } catch (error) {
       throw signal?.aborted === true
         ? new Error("waitForPermissionResolution aborted", { cause: error })
