@@ -175,19 +175,7 @@ const handleUpgradeAuth = (
   }
 };
 
-const makePlugin = (
-  options: PrincipalTokenAuthOptions = {},
-): ServerPlugin => {
-  const cfg: ResolvedTokenAuthConfig = {
-    envKey: options.envKey ?? "MESSAGE_LAYER_TOKEN_SECRET",
-    queryName: options.queryName ?? "token",
-    apiKeyHeader: options.apiKeyHeader ?? "x-api-key",
-    apiKeyEnvKey: options.apiKeyEnvKey ?? "MESSAGE_LAYER_API_KEY",
-    protectedPrefixes: options.protectedPrefixes ?? ["/v1/"],
-    injectApiKey: options.injectApiKey !== false,
-    replay: new ReplayWindow(options.replayWindowSeconds ?? 0),
-  };
-
+const withConfig = perServer((cfg: ResolvedTokenAuthConfig): ServerPlugin => {
   let capturedEnv: NodeJS.ProcessEnv | null = null;
 
   return {
@@ -218,6 +206,21 @@ const makePlugin = (
       });
     },
   };
-};
+});
 
-export const principalTokenAuthPlugin = perServer(makePlugin);
+// The replay window belongs to the configured plugin. Each server captures its own environment.
+export const principalTokenAuthPlugin = (
+  options: PrincipalTokenAuthOptions = {},
+): ServerPlugin => {
+  const cfg: ResolvedTokenAuthConfig = {
+    envKey: options.envKey ?? "MESSAGE_LAYER_TOKEN_SECRET",
+    queryName: options.queryName ?? "token",
+    apiKeyHeader: options.apiKeyHeader ?? "x-api-key",
+    apiKeyEnvKey: options.apiKeyEnvKey ?? "MESSAGE_LAYER_API_KEY",
+    protectedPrefixes: options.protectedPrefixes ?? ["/v1/"],
+    injectApiKey: options.injectApiKey !== false,
+    replay: new ReplayWindow(options.replayWindowSeconds ?? 0),
+  };
+
+  return withConfig(cfg);
+};
