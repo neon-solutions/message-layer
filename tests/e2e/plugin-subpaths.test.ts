@@ -199,6 +199,18 @@ describe("startServer() with options that it does not know", () => {
     await expect(startServer({ port: 0, config })).rejects.toThrow(/regoin/u);
   });
 
+  test("a config without storage starts with a db", async () => {
+    const config = Object.assign(defaultServerConfig({}), {
+      artifacts: { kind: "memory" },
+      storage: undefined,
+    });
+
+    const running = await startServer({ port: 0, db: await createPgliteDatabase(), config, logger: () => {} });
+    const response = await fetch(`${running.address}/health`);
+    await running.close();
+    expect(response.status).toBe(200);
+  });
+
   test("a wrong plugin is reported before the server connects to its database", async () => {
     const config = {
       ...defaultServerConfig({}),

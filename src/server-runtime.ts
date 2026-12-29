@@ -63,8 +63,8 @@ const optionKeys = Object.keys(OPTION_KEYS);
 const PLUGINS_HINT =
   '"plugins" belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } }).';
 
-const unknownKeys = (value: object | undefined, known: readonly string[]): string[] =>
-  Object.keys(value ?? {}).filter((key) => !known.includes(key));
+const unknownKeys = (keys: readonly string[], known: readonly string[]): string[] =>
+  keys.filter((key) => !known.includes(key));
 
 const unknownOptionsError = (keys: readonly string[], hint: string): Error =>
   new Error(
@@ -74,7 +74,7 @@ const unknownOptionsError = (keys: readonly string[], hint: string): Error =>
 // TypeScript catches these, and JavaScript callers would get a server without the plugins that they
 // passed, auth included.
 const rejectUnknownOptions = (options: StartServerOptions): void => {
-  const unknown = unknownKeys(options, optionKeys);
+  const unknown = unknownKeys(Object.keys(options), optionKeys);
 
   if (unknown.length > 0) {
     const hint = unknown.includes("plugins") ? `${PLUGINS_HINT} ` : "";
@@ -82,18 +82,29 @@ const rejectUnknownOptions = (options: StartServerOptions): void => {
     throw unknownOptionsError(unknown, `${hint}It takes ${optionKeys.join(", ")}.`);
   }
 
+  if (options.config === undefined) {
+    return;
+  }
+
+  const { config } = options;
+
+  // JavaScript callers that pass db leave out config.storage, and the spreads allow that.
   const parts = [
-    { path: "config", value: options.config, known: Object.keys(CONFIG_KEYS) },
-    { path: "config.storage", value: options.config?.storage, known: Object.keys(STORAGE_KEYS) },
+    { path: "config", keys: Object.keys(config), known: Object.keys(CONFIG_KEYS) },
+    {
+      path: "config.storage",
+      keys: Object.keys({ ...config.storage }),
+      known: Object.keys(STORAGE_KEYS),
+    },
     {
       path: "config.artifacts",
-      value: options.config?.artifacts,
+      keys: Object.keys({ ...config.artifacts }),
       known: Object.keys(ARTIFACT_KEYS),
     },
   ];
 
-  for (const { path, value, known } of parts) {
-    const unknownInPart = unknownKeys(value, known);
+  for (const { path, keys, known } of parts) {
+    const unknownInPart = unknownKeys(keys, known);
 
     if (unknownInPart.length > 0) {
       throw unknownOptionsError(
@@ -140,6 +151,7 @@ const S3OptionsSchema = Schema.Struct({
 const resolveStorageAdapter = async (config: StorageConfig): Promise<StorageAdapter> => {
   if (config.kind === "s3") {
     const { S3StorageAdapter } = await import("./storage/s3.js");
+
     const s3Opts = await Schema.decodeUnknownPromise(S3OptionsSchema, {
       onExcessProperty: "error",
     })(config.s3Options);
