@@ -18,11 +18,13 @@ import {
   parts,
   readParts,
   reason,
+  anyStreamId,
   streamType,
   switchFlag,
   text,
+  typedStreamId,
 } from "./params.js";
-import { path, printJson, requestAndPrint, requestJson, userError } from "./request.js";
+import { path, printJson, requestAndPrint, requestJson, unsuccessful } from "./request.js";
 
 const filters = {
   scope: optional(
@@ -67,7 +69,7 @@ const isDenied = Schema.is(
 const post = Command.make(
   "post",
   {
-    streamId: Argument.String("stream-id"),
+    streamId: typedStreamId,
     text: messageText,
     parts,
     streamType,
@@ -96,7 +98,7 @@ const post = Command.make(
     yield* printJson(result);
 
     if (isDenied(result)) {
-      return yield* userError(
+      return yield* unsuccessful(
         `Not posted: it needs a permission, which was requested. Wait for the answer with: message-layer permission-requests wait ${result.requestId}`,
       );
     }
@@ -109,7 +111,7 @@ export const messages = Command.make("messages").pipe(
     post,
     Command.make(
       "list",
-      { streamId: id("stream-id"), afterSeq, limit },
+      { streamId: anyStreamId, afterSeq, limit },
       ({ streamId, ...query }) =>
         requestAndPrint({ path: path`/v1/streams/${streamId}/messages`, query }),
     ).pipe(Command.withDescription("List the messages of a channel or a thread")),
@@ -151,13 +153,13 @@ export const messages = Command.make("messages").pipe(
 export const cursors = Command.make("cursors").pipe(
   Command.withDescription("How far you have read a stream"),
   Command.withSubcommands([
-    Command.make("get", { streamId: id("stream-id") }, ({ streamId }) =>
+    Command.make("get", { streamId: anyStreamId }, ({ streamId }) =>
       requestAndPrint({ path: path`/v1/streams/${streamId}/cursor` }),
     ).pipe(Command.withDescription("Show your cursor")),
     Command.make(
       "update",
       {
-        streamId: Argument.String("stream-id"),
+        streamId: typedStreamId,
         lastSeenSeq: Argument.Int("last-seen-seq"),
         lastAckSeq: optional(
           Flag.Int("last-ack-seq").pipe(Flag.withDescription("Default: last-seen-seq")),

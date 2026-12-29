@@ -2,7 +2,14 @@ import { Duration, Effect, Option, Ref, Schedule, Schema } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { PermissionRequestStatusSchema } from "../core/schemas.js";
 import { id, integer, json, optional, text } from "./params.js";
-import { path, printJson, requestAndPrint, requestJson, userError } from "./request.js";
+import {
+  path,
+  printJson,
+  requestAndPrint,
+  requestJson,
+  unsuccessful,
+  userError,
+} from "./request.js";
 
 const expiresAt = text("expires-at", "ISO 8601 time. Default: never");
 
@@ -75,7 +82,7 @@ const wait = Command.make(
     yield* printJson(result);
 
     if (result.request.status !== "approved") {
-      return yield* userError(
+      return yield* unsuccessful(
         result.request.status === "open"
           ? `Nobody answered within ${timeout} seconds.`
           : "The request was denied.",

@@ -37,13 +37,13 @@ const messageLayer = Command.make("message-layer").pipe(
   Command.withGlobalFlags([BaseUrlFlag, PrincipalFlag]),
 );
 
-/** The default prints the help for a wrong invocation to standard output, where a pipe expects JSON. */
+/** The default prints the whole help to standard output, where a pipe expects JSON. */
 const presenter: CliOutput.Presenter = {
   present: (event) =>
     Predicate.isTagged(event, "InvalidInvocation")
       ? Effect.flatMap(CliOutput.Formatter, (formatter) =>
           Console.error(
-            `${formatter.formatHelpDoc(event.helpDoc)}\n${formatter.formatErrors(event.errors)}`,
+            `${formatter.formatErrors(event.errors)}\n\nUSAGE\n  ${event.helpDoc.usage}\n\nRun ${event.commandPath.join(" ")} --help for all flags.`,
           ),
         )
       : CliOutput.defaultPresenter.present(event),

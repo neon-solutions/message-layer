@@ -17,6 +17,15 @@ export const id = (name: string): Argument.Argument<string> =>
     Argument.filter((value) => isPathSegment(value), () => "an id"),
   );
 
+export const anyStreamId = id("stream-id").pipe(
+  Argument.withDescription("A channel id or a thread id"),
+);
+
+/** For the commands that also have `--stream-type`. */
+export const typedStreamId = Argument.String("stream-id").pipe(
+  Argument.withDescription("A channel id, or a thread id with --stream-type thread"),
+);
+
 export const text = (name: string, description: string): Flag.Flag<string | undefined> =>
   optional(Flag.String(name).pipe(Flag.withDescription(description)));
 

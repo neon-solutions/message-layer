@@ -5,7 +5,7 @@ sidebar:
   label: Command line
 ---
 
-The `message-layer` package ships a command with every operation of the REST API and the MCP server. It prints the JSON that the REST API answers.
+The `message-layer` package ships a command with every operation of the REST API and the MCP server. It prints the JSON that the REST API answers, indented.
 
 ```bash
 npx message-layer --help
@@ -68,7 +68,7 @@ npx message-layer events watch chn_01
 export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_02","orgId":"org_01","scopes":[],"provider":"cli"}'
 
 npx message-layer messages post chn_01 "Ship it" --auto-request-on-deny
-# { "denied": true, "requestId": "req_01", ... }   exit code 1
+# { "denied": true, "requestId": "req_01", ... }   exit code 3
 
 npx message-layer permission-requests wait req_01 --timeout 600 &&
   npx message-layer messages post chn_01 "Ship it"
@@ -112,15 +112,15 @@ An actor with `grant:create` answers with `permission-requests approve req_01` o
 | `/v1/memory*` | | `memory list`, `search`, `get`, `promote` |
 | `/v1/webhooks/subscriptions*` | | `webhooks create`, `list`, `enable`, `disable` |
 | `GET /health` | | `health` |
-| any JSON route | | `api <method> <path>` |
+| any JSON route | | `api <path>` |
 
 Flags are the REST names in kebab case, such as `--after-seq` for `afterSeq`. Without a flag, the server's default applies: a new channel is private.
 
 `artifacts download <artifact-id>` writes the file to `--output`, or to standard output unless that is a terminal. `webhooks create` signs deliveries with `MESSAGE_LAYER_WEBHOOK_SECRET` when it is set. `api` reaches the routes of other plugins:
 
 ```bash
-npx message-layer api GET /health/meta
-npx message-layer api POST /v1/channels --body '{"name":"general"}'
+npx message-layer api /health/meta
+npx message-layer api /v1/channels --method POST --body '{"name":"general"}'
 ```
 
 ## Exit codes
@@ -128,6 +128,6 @@ npx message-layer api POST /v1/channels --body '{"name":"general"}'
 | Code | When |
 | --- | --- |
 | 0 | It worked |
-| 1 | The server refused, redirected, could not be reached, or the arguments are wrong. The reason is on standard error: `channel not found: chn_09 (NOT_FOUND)` |
-| 1 | It printed an answer that isn't a success: a post that became a permission request, a wait that ended without an approval, or an audit log that was changed |
+| 1 | The server refused, redirected, could not be reached, or the arguments are wrong. The reason is on standard error, such as `channel not found: chn_09 (NOT_FOUND)` |
+| 3 | It printed an answer that isn't a success: a post that became a permission request, a wait that ended without an approval, or an audit log that was changed |
 | 130 | You interrupted it |

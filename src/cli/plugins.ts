@@ -115,10 +115,13 @@ export const webhooks = Command.make("webhooks").pipe(
 export const api = Command.make(
   "api",
   {
-    method: Argument.Literals("method", ["GET", "POST", "PUT", "PATCH", "DELETE"]),
     path: Argument.String("path").pipe(
       Argument.withDescription("With its query, such as /health/meta"),
       Argument.filter((value) => value.startsWith("/"), () => "The path has to start with /"),
+    ),
+    method: Flag.Literals("method", ["GET", "POST", "PUT", "PATCH", "DELETE"]).pipe(
+      Flag.withAlias("X"),
+      Flag.withDefault("GET"),
     ),
     body: anyJson("body", "The JSON body"),
   },

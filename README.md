@@ -238,7 +238,7 @@ await Effect.runPromise(program.pipe(Effect.provide(MessageLayerLive)));
 
 ## CLI
 
-`message-layer` on the command line has every operation of the REST API and the MCP server, and prints the server's JSON:
+`message-layer` on the command line has every operation of the REST API and the MCP server, and prints the server's JSON, indented:
 
 ```bash
 export MESSAGE_LAYER_BASE_URL=https://messages.example.com

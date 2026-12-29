@@ -1,6 +1,7 @@
-import { Console, Effect, Option, Predicate, Schema } from "effect";
+import { Console, Effect, Option, Predicate, Runtime, Schema } from "effect";
 import { CliError } from "effect/cli";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import type { HttpClientError } from "effect/http";
 import { RefusalSchema } from "../sdk/schemas.js";
 import { requestHeaders } from "../sdk/transport.js";
 import { readConnection, requirePrincipal } from "./connection.js";
@@ -39,6 +40,36 @@ export const path = (strings: TemplateStringsArray, ...ids: readonly string[]): 
 export const userError = (userMessage: string, cause?: unknown): CliError.UserError =>
   CliError.UserError.make({ cause, userMessage });
 
+/** For an answer that was printed but isn't a success, with an exit code of its own for scripts. */
+export const unsuccessful = (userMessage: string): CliError.UserError =>
+  Object.assign(userError(userMessage), { [Runtime.errorExitCode]: 3 });
+
+const CodeSchema = Schema.Struct({ code: Schema.String });
+
+/** Such as ECONNREFUSED. Bun has it on the cause of the client's error, Node on that one's cause. */
+const networkCode = ({ cause }: HttpClientError.HttpClientError): Option.Option<string> =>
+  Schema.decodeUnknownOption(CodeSchema)(cause).pipe(
+    Option.orElse(() =>
+      Option.map(
+        Schema.decodeUnknownOption(Schema.Struct({ cause: CodeSchema }))(cause),
+        (nested) => nested.cause,
+      ),
+    ),
+    Option.map(({ code }) => code),
+  );
+
+const unreachable = (
+  baseUrl: string,
+  error: HttpClientError.HttpClientError,
+): CliError.UserError => {
+  const code = Option.match(networkCode(error), {
+    onNone: () => "",
+    onSome: (value) => ` (${value})`,
+  });
+
+  return userError(`Could not reach ${baseUrl}${code}.`, error);
+};
+
 const refusedMessage = (status: number, text: string): string => {
   const refusal = Schema.decodeOption(Schema.fromJsonString(RefusalSchema))(text);
 
@@ -71,17 +102,24 @@ export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequ
       ? plain
       : HttpClientRequest.bodyText(plain, JSON.stringify(request.body), "application/json");
 
-  const { status, bytes } = yield* http.execute(prepared).pipe(
+  const { status, bytes, location } = yield* http.execute(prepared).pipe(
     Effect.flatMap((response) =>
       Effect.map(response.arrayBuffer, (body) => ({
         status: response.status,
         bytes: new Uint8Array(body),
+        location: response.headers.location,
       })),
     ),
     // A redirect to another host would take the API key and the principal there.
     Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
-    Effect.mapError((cause) => userError(`Could not reach ${connection.baseUrl}.`, cause)),
+    Effect.mapError((cause) => unreachable(connection.baseUrl, cause)),
   );
+
+  if (status >= 300 && status < 400 && location !== undefined) {
+    return yield* userError(
+      `The server redirects to ${location}. Set the base URL to the address it redirects to.`,
+    );
+  }
 
   if (status < 200 || status > 299) {
     return yield* userError(refusedMessage(status, new TextDecoder().decode(bytes)));

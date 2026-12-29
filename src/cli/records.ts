@@ -1,13 +1,31 @@
 import { Effect, FileSystem, Option, Path, Schema, Stdio, Stream } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { Base64 } from "effect/encoding";
-import { id, integer, json, reason, streamType, switchFlag, text } from "./params.js";
-import { path, printJson, requestAndPrint, requestBytes, requestJson, userError } from "./request.js";
+import {
+  id,
+  integer,
+  json,
+  reason,
+  anyStreamId,
+  streamType,
+  switchFlag,
+  text,
+  typedStreamId,
+} from "./params.js";
+import {
+  path,
+  printJson,
+  requestAndPrint,
+  requestBytes,
+  requestJson,
+  unsuccessful,
+  userError,
+} from "./request.js";
 
 const upload = Command.make(
   "upload",
   {
-    streamId: Argument.String("stream-id"),
+    streamId: typedStreamId,
     file: Argument.String("file"),
     streamType,
     filename: text("filename", "Default: the name of the file"),
@@ -71,7 +89,7 @@ export const artifacts = Command.make("artifacts").pipe(
     Command.make(
       "list",
       {
-        streamId: id("stream-id"),
+        streamId: anyStreamId,
         includeDeleted: switchFlag("include-deleted", "Also deleted files"),
       },
       ({ streamId, ...query }) =>
@@ -108,7 +126,7 @@ const verify = Command.make(
     yield* printJson(result);
 
     if (isInvalid(result)) {
-      return yield* userError("The audit log was changed.");
+      return yield* unsuccessful("The audit log was changed.");
     }
   }),
 ).pipe(Command.withDescription("Check that nobody changed the log. Fails if somebody did"));

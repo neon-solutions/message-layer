@@ -500,9 +500,9 @@ describe("commands", () => {
       subscriptions: [{ enabled: true }],
     });
 
-    await expect(cli("api", "GET", "/health/meta")).resolves.toMatchObject({ ok: true });
+    await expect(cli("api", "/health/meta")).resolves.toMatchObject({ ok: true });
     await expect(
-      cli("api", "POST", "/v1/channels", "--body", '{"name":"by route"}'),
+      cli("api", "/v1/channels", "-X", "POST", "--body", '{"name":"by route"}'),
     ).resolves.toEqual({ channelId: expect.any(String) });
   });
 
@@ -589,7 +589,7 @@ describe("commands", () => {
       ["clients", "register", "https://example.com"],
       ["audit", "rows"],
       ["audit", "verify"],
-      ["api", "GET", "/health/meta"],
+      ["api", "/health/meta"],
     ]) {
       await run(command);
     }
@@ -613,10 +613,10 @@ describe("errors", () => {
       out: "",
       err: "\nERROR\n  channel not found: missing (NOT_FOUND)\n",
     });
-    await expect(failure(["api", "POST", "/v1/channels", "--body", "[]"])).resolves.toMatchObject({
+    await expect(failure(["api", "/v1/channels", "--method", "POST", "--body", "[]"])).resolves.toMatchObject({
       err: expect.stringContaining("(VALIDATION)"),
     });
-    await expect(failure(["api", "GET", "/nothing-here"])).resolves.toMatchObject({
+    await expect(failure(["api", "/nothing-here"])).resolves.toMatchObject({
       err: expect.stringContaining("status 404"),
     });
     await expect(
@@ -631,6 +631,9 @@ describe("errors", () => {
     await expect(failure(["whoami", "--principal", "{"])).resolves.toMatchObject({
       err: expect.stringContaining("The principal has to be JSON"),
     });
+    await expect(
+      failure(["whoami", "--principal", '{"actorId":"a","orgId":"o"}']),
+    ).resolves.toMatchObject({ err: expect.stringContaining("scopes") });
   });
 
   test("a base URL that is none", async () => {
@@ -647,7 +650,7 @@ describe("errors", () => {
   test("a flag that does not exist, with the help on standard error", async () => {
     await expect(failure(["channels", "list", "--bogus"])).resolves.toStrictEqual({
       out: "",
-      err: expect.stringMatching(/USAGE[^]+--bogus/u),
+      err: expect.stringMatching(/--bogus[^]+USAGE\n {2}message-layer channels list/u),
     });
   });
 
@@ -666,7 +669,7 @@ describe("errors", () => {
     await expect(failure(["channels", "delete", "a/members/b"])).resolves.toMatchObject({
       err: expect.stringContaining("channel not found: a/members/b"),
     });
-    await expect(failure(["api", "GET", "health"])).resolves.toMatchObject({
+    await expect(failure(["api", "health"])).resolves.toMatchObject({
       err: expect.stringContaining("/"),
     });
   });
@@ -706,7 +709,13 @@ describe("errors", () => {
     await once(page, "close");
 
     await expect(failure(["health"], { env })).resolves.toMatchObject({
-      err: expect.stringContaining(`Could not reach http://127.0.0.1:${port}.`),
+      err: expect.stringContaining(`Could not reach http://127.0.0.1:${port} (ECONNREFUSED).`),
+    });
+  });
+
+  test("an address that is refused before a connection", async () => {
+    await expect(failure(["health", "--base-url", "http://127.0.0.1:1"])).resolves.toMatchObject({
+      err: expect.stringContaining("Could not reach http://127.0.0.1:1."),
     });
   });
 
@@ -739,10 +748,10 @@ describe("errors", () => {
 
     await once(other, "listening");
 
-    const redirect = createServer((_request, response) => {
-      response
-        .writeHead(307, { location: `http://127.0.0.1:${portOf(other.address())}/stolen` })
-        .end();
+    const redirect = createServer((request, response) => {
+      const location = `http://127.0.0.1:${portOf(other.address())}/stolen`;
+
+      response.writeHead(307, request.url === "/nowhere" ? {} : { location }).end();
     }).listen(0);
 
     onTestFinished(() => {
@@ -750,9 +759,17 @@ describe("errors", () => {
     });
 
     await once(redirect, "listening");
+
+    const baseUrl = `http://127.0.0.1:${portOf(redirect.address())}`;
+
+    await expect(failure(["api", "/nowhere", "--base-url", baseUrl])).resolves.toMatchObject({
+      err: expect.stringContaining("status 307"),
+    });
     await expect(
-      failure(["health", "--base-url", `http://127.0.0.1:${portOf(redirect.address())}`]),
-    ).resolves.toMatchObject({ err: expect.stringContaining("status 307") });
+      failure(["health", "--base-url", baseUrl]),
+    ).resolves.toMatchObject({ 
+      err: expect.stringContaining(`redirects to http://127.0.0.1:${portOf(other.address())}/stolen.`),
+    });
     expect(visited).toStrictEqual([]);
   });
 
@@ -829,7 +846,7 @@ describe("the executable", () => {
   test("a slow reader gets the whole answer of a command that fails", async () => {
     const context = { log: "x".repeat(700_000) };
     const { requestId } = await cli(
-      ...["api", "POST", "/v1/permission-requests", "--body"],
+      ...["api", "/v1/permission-requests", "--method", "POST", "--body"],
       JSON.stringify({ action: "deploy", resourceType: "org", context }),
     );
 
@@ -844,7 +861,7 @@ describe("the executable", () => {
 
     const [code] = await closed;
 
-    expect(code).toBe(1);
+    expect(code).toBe(3);
     expect(JSON.parse(chunks.join(""))).toMatchObject({ request: { context } });
   });
 

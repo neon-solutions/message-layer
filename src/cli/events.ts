@@ -1,9 +1,9 @@
 import { Console, Effect, Match, Ref, Stream } from "effect";
-import { Argument, Command, Flag } from "effect/cli";
+import { Command, Flag } from "effect/cli";
 import { MessageLayerClient } from "../sdk/effect.js";
 import type { SubscribeError } from "../sdk/effect.js";
 import { readConnection, requirePrincipal } from "./connection.js";
-import { id, streamType } from "./params.js";
+import { anyStreamId, streamType, typedStreamId } from "./params.js";
 import { path, requestAndPrint, userError } from "./request.js";
 
 const fromSeq = Flag.Int("from-seq").pipe(
@@ -24,7 +24,7 @@ const watchFailure = (error: SubscribeError, resumeSeq: number) =>
 
 const watch = Command.make(
   "watch",
-  { streamId: Argument.String("stream-id"), streamType, fromSeq },
+  { streamId: typedStreamId, streamType, fromSeq },
   Effect.fnUntraced(function* (input) {
     const connection = yield* readConnection;
     const principal = yield* requirePrincipal(connection);
@@ -57,7 +57,7 @@ export const events = Command.make("events").pipe(
   Command.withDescription("What happened in a stream"),
   Command.withSubcommands([
     watch,
-    Command.make("list", { streamId: id("stream-id"), fromSeq }, ({ streamId, ...query }) =>
+    Command.make("list", { streamId: anyStreamId, fromSeq }, ({ streamId, ...query }) =>
       requestAndPrint({ path: path`/v1/streams/${streamId}/subscribe`, query }),
     ).pipe(Command.withDescription("List the events of a stream")),
   ]),

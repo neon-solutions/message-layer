@@ -1,6 +1,6 @@
 import { Config, Effect, Option, Schema } from "effect";
 import { CliError, Flag, GlobalFlag } from "effect/cli";
-import { PrincipalSchema } from "../core/schemas.js";
+import { formatSchemaError, PrincipalSchema } from "../core/schemas.js";
 import type { Principal } from "../core/schemas.js";
 import { buildConnection, requestHeaders } from "../sdk/transport.js";
 import type { SdkConnection } from "../sdk/transport.js";
@@ -41,7 +41,7 @@ const readPrincipal = Effect.gen(function* () {
       onFailure: (cause) =>
         CliError.UserError.make({
           cause,
-          userMessage: `The principal has to be JSON like ${EXAMPLE}.`,
+          userMessage: `The principal has to be JSON like ${EXAMPLE}. ${formatSchemaError(cause)}`,
         }),
     }),
   );
