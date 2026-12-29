@@ -13,8 +13,13 @@
  *   4. Storage factories return the correct descriptors and createXxx functions work
  */
 
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { WebSocket as NodeWebSocket } from "ws";
+
+import packageJson from "../../package.json" with { type: "json" };
 
 // ── Plugin subpath imports ─────────────────────────────────────────────────
 import { apiKeyAuthPlugin } from "../../src/plugins/api-key-auth.js";
@@ -63,6 +68,20 @@ describe("plugin factory names", () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+describe("package exports", () => {
+  test("every message-layer import in the docs is exported", () => {
+    const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+    const documented = ["README.md", "docs/sdk.md", "docs/spec/plugins.md"].flatMap((path) =>
+      [...read(path).matchAll(/from "message-layer(\/[^"]+)?"/gu)].map((match) => `.${match[1] ?? ""}`),
+    );
+
+    expect(documented).toContain("./plugins/telegram-bridge");
+    expect(Object.keys(packageJson.exports)).toEqual(expect.arrayContaining(documented));
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+
 describe("storage factories", () => {
   test("pglite() returns correct storage descriptor", () => {
     expect(pglite()).toEqual({ adapter: "pglite", path: "memory://default" });
@@ -85,6 +104,25 @@ describe("storage factories", () => {
     const result = await db.query("SELECT 1 AS n");
     expect(result.rows[0]).toMatchObject({ n: 1 });
     await db.close?.();
+  });
+
+  test.each(["", "file://"])("createPgliteDatabase(%j + path) keeps data in a new nested folder", async (scheme) => {
+    const root = mkdtempSync(join(tmpdir(), "ml-pglite-"));
+    const path = `${scheme}${join(root, ".data", "db")}`;
+
+    try {
+      const first = await createPgliteDatabase(path);
+      const orgId = await new MessageLayer(first).createOrg("Kept Org");
+      await first.close?.();
+
+      const second = await createPgliteDatabase(path);
+      const { rows } = await second.query("SELECT id FROM organizations");
+      await second.close?.();
+
+      expect(rows).toEqual([{ id: orgId }]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("pglite descriptor can be passed to MessageLayer via createPgliteDatabase", async () => {

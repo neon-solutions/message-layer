@@ -229,7 +229,7 @@ export type AppendMessageInput = {
   readonly streamId: string;
   readonly streamType: "channel" | "thread";
   readonly parts: readonly MessagePart[];
-  readonly idempotencyKey?: string;
+  readonly idempotencyKey: string;
   readonly autoRequestOnDeny?: boolean;
 };
 

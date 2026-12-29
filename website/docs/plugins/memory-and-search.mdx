@@ -15,13 +15,15 @@ Source `streamId`, `streamType` and `visibility` are snapshotted on insert so de
 Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotion` (requiring `memory:promote`), which writes `memory.promoted` into the per-org audit log before the plugin flips `promoted: true`. A promoted unit takes no more messages: when someone writes the same text again, that is a unit of its own, for readers of the stream.
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { memoryPlugin } from "message-layer/plugins/memory";
 import { lakebaseSearch } from "message-layer/plugins/search";
+import { postgres } from "message-layer/storage/postgres";
 
 await startServer({
   config: {
-    // ...
+    ...defaultServerConfig(),
+    storage: postgres(process.env.DATABASE_URL!), // a Neon database
     plugins: [
       memoryPlugin({ index: lakebaseSearch({ embedder }) }), // embedder: see `search` below
     ],
@@ -112,7 +114,9 @@ Maintains a `search_documents` table from domain events (`membership.updated`, `
 Without an `embedder`, search is by keyword. With one, it is hybrid: both rankings are combined with reciprocal rank fusion, so a search for "car" also finds "the automobile is parked outside".
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { lakebaseSearch, openAiEmbedder, searchPlugin } from "message-layer/plugins/search";
+import { postgres } from "message-layer/storage/postgres";
 
 const { NEON_AI_GATEWAY_BASE_URL, NEON_AI_GATEWAY_TOKEN } = process.env;
 
@@ -130,7 +134,8 @@ const embedder = openAiEmbedder({
 
 await startServer({
   config: {
-    // ...
+    ...defaultServerConfig(),
+    storage: postgres(process.env.DATABASE_URL!), // a Neon database
     plugins: [searchPlugin({ index: lakebaseSearch({ embedder }) })],
   },
 });
@@ -145,11 +150,13 @@ Every index ranks only what the principal may read. `lakebaseSearch()` weighs a 
 To run hybrid search on PGlite, pass a database with pgvector:
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
+import { postgresSearch, searchPlugin } from "message-layer/plugins/search";
 import { createPgliteDatabase, vector } from "message-layer/storage/pglite";
 
 const db = await createPgliteDatabase("./.data/db", { extensions: { vector } });
 
-await startServer({ db, config: { /* ... */ plugins: [searchPlugin({ index: postgresSearch({ embedder }) })] } });
+await startServer({ db, config: { ...defaultServerConfig(), plugins: [searchPlugin({ index: postgresSearch({ embedder }) })] } });
 ```
 
 ### Bring your own

@@ -245,7 +245,7 @@ type AppendMessageInput = {
   streamId: string;
   streamType: "channel" | "thread";
   parts: MessagePart[];
-  idempotencyKey?: string;   // client-chosen dedupe key
+  idempotencyKey: string;    // client-chosen dedupe key
   autoRequestOnDeny?: boolean; // open a permission request instead of throwing on 403
 };
 
@@ -769,7 +769,7 @@ Replays missed events from `fromSeq` first, then pushes live events.
   onEvent: (event: WebSocketEvent) => void;
   onError?: (error: Error) => void;
   onClose?: () => void;
-  WebSocket?: typeof globalThis.WebSocket; // override for Node.js (use the `ws` package)
+  WebSocket?: typeof globalThis.WebSocket; // another constructor than the global one
 }
 
 type WebSocketEvent = {
@@ -801,22 +801,14 @@ const handle = client.subscribe(channelId, {
 handle.close();
 ```
 
-**Node.js example** (using the `ws` package):
+The same code runs in Node.js 22 and later, which have `WebSocket` built in.
 
-```typescript
-import { WebSocket } from "ws";
-
-const handle = client.subscribe(channelId, {
-  WebSocket,
-  fromSeq: 0,
-  onEvent: (event) => console.log(event),
-});
-```
-
-The `apiKey` (if set) is included as a query param on the WebSocket URL so the
-`api-key-header-auth` plugin can authenticate the upgrade request. The
-`principal` is also passed as a query param (`?principal=<json>`) on the WebSocket
-URL since headers are not available on browser WebSocket upgrades.
+`subscribe` passes the `principal` as a query param (`?principal=<json>`) on the
+WebSocket URL, since browsers can't set headers on an upgrade. It adds the
+`apiKey` the same way, but `api-key-header-auth` reads the key only from the
+header, so it rejects `subscribe`. On such a server, connect to `/v1/ws` with the
+`ws` package and send the `x-api-key` header, or enable `principal-token-auth`
+and connect to `/v1/ws?token=<jwt>`.
 
 ---
 

@@ -1,6 +1,6 @@
 {
   "name": "message-layer",
-  "version": "0.5.0",
+  "version": "1.0.0",
   "license": "MIT",
   "type": "module",
   "description": "Headless messaging and coordination layer for humans, agents, and apps",
@@ -74,6 +74,10 @@
     "./plugins/search": {
       "import": "./dist/plugins/search.js",
       "types": "./dist/plugins/search.d.ts"
+    },
+    "./plugins/telegram-bridge": {
+      "import": "./dist/plugins/telegram-bridge.js",
+      "types": "./dist/plugins/telegram-bridge.d.ts"
     },
     "./plugins/webhooks": {
       "import": "./dist/plugins/webhooks.js",

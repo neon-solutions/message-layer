@@ -81,10 +81,13 @@ MESSAGE_LAYER_API_KEY=your-secret PLUGINS=api-key-header-auth node dist/server.j
 Or programmatically:
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
+
 await startServer({
-  plugins: [
-    { name: "api-key-header-auth", options: { strict: true } },
-  ],
+  config: {
+    ...defaultServerConfig(),
+    plugins: [{ name: "api-key-header-auth", options: { strict: true } }],
+  },
 });
 ```
 
@@ -106,6 +109,6 @@ const client = new MessageLayerClient({
 });
 ```
 
-The SDK sends the key on every HTTP request and includes it as a query
-parameter on WebSocket upgrade URLs. See [plugins.md](./plugins.md) for the
+The SDK sends the key on every HTTP request. `subscribe` can't send it in a
+header, so the plugin rejects it; [../sdk.md](../sdk.md) has the alternatives. See [plugins.md](./plugins.md) for the
 full plugin option reference and [../sdk.md](../sdk.md) for the SDK option.

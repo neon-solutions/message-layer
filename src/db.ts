@@ -1,3 +1,5 @@
+import { mkdir } from "node:fs/promises";
+import { dirname } from "node:path";
 import type { Extensions, PGlite } from "@electric-sql/pglite";
 import { Result, Schema } from "effect";
 import { Pool } from "pg";
@@ -285,6 +287,13 @@ export const createPgliteDatabase = async (
   options: PgliteDatabaseOptions = {},
 ): Promise<SqlDatabase> => {
   const { PGlite } = await import("@electric-sql/pglite");
+  const filePath = path.replace(/^file:\/\//u, "");
+
+  // PGlite creates the directory of the database, but not the ones above it.
+  if (!filePath.includes("://")) {
+    await mkdir(dirname(filePath), { recursive: true });
+  }
+
   const pglite = new PGlite(path, { extensions: options.extensions });
   const db = new PgliteClient(pglite);
 

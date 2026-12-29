@@ -12,33 +12,31 @@ artifacts, cursors, clients, and audit. Everything else is a plugin.
 Plugins are passed to `startServer` as an array. Each plugin is a standalone subpath import:
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
 import { healthMetaPlugin }     from "message-layer/plugins/health-meta";
 import { apiKeyAuthPlugin }     from "message-layer/plugins/api-key-auth";
 import { eventLoggerPlugin }    from "message-layer/plugins/event-logger";
 import { webhookPlugin }        from "message-layer/plugins/webhooks";
-import { telegramBridgePlugin } from "message-layer/plugins/telegram-bridge";
 import { websocketPlugin }      from "message-layer/plugins/websocket";
 import { memoryPlugin }         from "message-layer/plugins/memory";
 import { searchPlugin }         from "message-layer/plugins/search";
 import { durableStreamsPlugin }  from "message-layer/plugins/durable-streams";
 
 await startServer({
-  plugins: [
-    requestLoggingPlugin({ prefix: "[app]" }),
-    healthMetaPlugin({ version: "2.0.0" }),
-    apiKeyAuthPlugin({ strict: true }),
-    telegramBridgePlugin({
-      publicBaseUrl: "https://ml.example.com",
-      webhookSecretSigningKey: process.env.TELEGRAM_WEBHOOK_SECRET_KEY!,
-    }),
-    websocketPlugin(),
-  ],
+  config: {
+    ...defaultServerConfig(),
+    plugins: [
+      requestLoggingPlugin({ prefix: "[app]" }),
+      healthMetaPlugin({ version: "2.0.0" }),
+      apiKeyAuthPlugin({ strict: true }),
+      websocketPlugin(),
+    ],
+  },
 });
 ```
 
-Plugins can also be specified by string name via `PLUGINS` env var:
+Plugins can also be specified by string name via `PLUGINS` env var. A `config` in code is used instead of `MESSAGE_LAYER_CONFIG`, and its `plugins` list instead of `PLUGINS`, so put every plugin that the server needs in it, auth included:
 
 ```bash
 PLUGINS=request-logging,websocket,webhooks node dist/server.js
@@ -239,6 +237,25 @@ human + channel binding:
 - outbound agent/app channel replies project to the same Telegram chat
 - message-layer remains canonical for permissions, privacy, and audit
 
+```typescript
+import { defaultServerConfig, startServer } from "message-layer";
+import { telegramBridgePlugin } from "message-layer/plugins/telegram-bridge";
+
+await startServer({
+  config: {
+    ...defaultServerConfig(),
+    plugins: [
+      telegramBridgePlugin({
+        publicBaseUrl: "https://ml.example.com",
+        webhookSecretSigningKey: process.env.TELEGRAM_WEBHOOK_SECRET_KEY!,
+      }),
+    ],
+  },
+});
+```
+
+Telegram sends no API key, so `apiKeyAuthPlugin` answers its webhook requests with 401. With both plugins, let a proxy add the key to requests for `{mountPath}/webhook/`, which the bridge checks against the secret that it gave Telegram.
+
 **Routes added:**
 
 | Method | Path | Purpose |
@@ -398,11 +415,10 @@ Attaches a WebSocket server to the HTTP server after it is bound to a port.
 | `path` | `string` | `"/v1/ws"` | WebSocket endpoint path. |
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { websocketPlugin } from "message-layer/plugins/websocket";
 
-await startServer({
-  plugins: [websocketPlugin()],
-});
+await startServer({ config: { ...defaultServerConfig(), plugins: [websocketPlugin()] } });
 ```
 
 Via env: `PLUGINS=websocket`.
@@ -446,7 +462,7 @@ postgres("postgresql://user:pass@/db")  // { adapter: "postgres",  path: "<url>"
 
 // Direct database creation (for in-process embedding)
 const db = await createPgliteDatabase("memory://test");
-const db = await createPostgresDatabase(process.env.DATABASE_URL!);
+const pg = await createPostgresDatabase(process.env.DATABASE_URL!);
 ```
 
 ---
