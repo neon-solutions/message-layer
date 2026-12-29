@@ -201,7 +201,12 @@ describe("startServer() with options that it does not know", () => {
   test("a misspelled key of artifacts.s3Options is refused", async () => {
     const s3Options = Object.assign({ bucket: "files" }, { regoin: "us-east-1" });
 
-    const config = { ...defaultServerConfig({}), artifacts: { kind: "s3" as const, s3Options } };
+    // Nothing listens at this address, so a start that connects first fails with another error.
+    const config = {
+      ...defaultServerConfig({}),
+      storage: { adapter: "postgres" as const, path: "postgres://127.0.0.1:1/none" },
+      artifacts: { kind: "s3" as const, s3Options },
+    };
 
     await expect(startServer({ port: 0, config })).rejects.toThrow(/regoin/u);
   });
@@ -212,9 +217,11 @@ describe("startServer() with options that it does not know", () => {
       storage: undefined,
     });
 
-    const running = await startServer({ port: 0, db: await createPgliteDatabase(), config, logger: () => {} });
+    const db = await createPgliteDatabase();
+    const running = await startServer({ port: 0, db, config, logger: () => {} });
     const response = await fetch(`${running.address}/health`);
     await running.close();
+    await db.close?.();
     expect(response.status).toBe(200);
   });
 

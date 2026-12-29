@@ -289,13 +289,13 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
       console.log(msg);
     });
 
+  // Before the database, which a start that fails on its options would leave open.
+  const storage = options.storage ?? (await resolveStorageAdapter(config.artifacts));
   const db = options.db ?? (await connect(config.storage.path, config.storage.adapter));
 
   const bus = new InProcessEventBus((m) => {
     logger(`[event-bus] ${m}`);
   });
-
-  const storage = options.storage ?? (await resolveStorageAdapter(config.artifacts));
 
   const service = new MessageLayer(db, {
     bus,
