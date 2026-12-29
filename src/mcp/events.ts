@@ -66,19 +66,24 @@ const MessagePayloadSchema = Schema.Struct({
   }),
 });
 
+const permissionRequestFields = {
+  requesterActorId: Schema.String,
+  action: Schema.String,
+  resourceType: Schema.String,
+  resourceId: Schema.NullOr(Schema.String),
+};
+
 const PermissionRequestPayloadSchema = Schema.Struct({
   requestId: Schema.String.annotate({
     description:
       "Read the request's context with list_permission_requests. Decide with resolve_permission_request.",
   }),
-  requesterActorId: Schema.String,
-  action: Schema.String,
-  resourceType: Schema.String,
-  resourceId: Schema.NullOr(Schema.String),
+  ...permissionRequestFields,
 });
 
 const PermissionResolutionPayloadSchema = Schema.Struct({
-  ...PermissionRequestPayloadSchema.fields,
+  requestId: Schema.String,
+  ...permissionRequestFields,
   status: Schema.Literals(["approved", "denied"]),
   resolverActorId: Schema.String,
   grantId: Schema.NullOr(Schema.String),

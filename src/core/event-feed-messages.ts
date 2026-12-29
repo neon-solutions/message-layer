@@ -96,7 +96,10 @@ const readableMessagesQuery = (
   };
 };
 
-/** A write records one event per mention, and a message can mention the same actor twice. */
+/**
+ * A message can mention an actor twice, and an edit can bring a mention back. Their events would be
+ * equal, because each describes the message as it is now.
+ */
 const oncePerMessage = (
   events: readonly FeedEvent<Payload>[],
 ): readonly FeedEvent<Payload>[] => {
