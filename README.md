@@ -659,7 +659,11 @@ const client = new Client(
   { name: "my-agent", version: "1.0.0" },
   { versionNegotiation: { mode: "auto" }, extensions: [events] },
 );
-await client.connect(new StreamableHTTPClientTransport(new URL("https://example.com/mcp")));
+await client.connect(
+  new StreamableHTTPClientTransport(new URL("https://example.com/mcp"), {
+    authProvider: { token: async () => process.env.MESSAGES_TOKEN },
+  }),
+);
 
 const replies = await events.subscribe({
   name: "message.appended",
