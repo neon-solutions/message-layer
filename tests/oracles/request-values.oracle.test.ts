@@ -12,7 +12,8 @@
  * A `500` for them tells a client to try again, and it will get the same answer for ever.
  *
  * The law: a refused request returns `400 VALIDATION` and leaves the database unchanged.
- * Message payloads stored as JSON round-trip exactly. Each request varies one field.
+ * Message payloads stored as JSON round-trip exactly. Cursor updates share one stream so
+ * each attempt checks both sequence numbers left by the last accepted update.
  * The histories cover core routes with existing resource ids.
  */
 import { isDeepStrictEqual } from "node:util";
@@ -32,7 +33,7 @@ const LAW = "ml-request-values";
 type World = {
   readonly orgId: string;
   readonly actorId: string;
-  /** A new one every time, so that no request depends on the one before it. */
+  readonly cursorStream: string;
   readonly channel: () => Promise<string>;
   readonly message: (streamId: string) => Promise<string>;
   readonly grant: () => Promise<string>;
@@ -228,7 +229,7 @@ const REQUESTS: Readonly<Record<string, Request>> = {
       method: "POST",
       path: "/v1/cursors",
       body: {
-        streamId: fill("streamId", await world.channel()),
+        streamId: fill("streamId", world.cursorStream),
         lastSeenSeq: fill("lastSeenSeq", 1),
         lastAckSeq: fill("lastAckSeq", 1),
       },
@@ -431,17 +432,39 @@ const historyArb: Arbitrary<History> = record({
   ),
 });
 
-type Answer = { readonly status: string; readonly hasChanged: boolean };
+type Cursor = { readonly lastSeenSeq: number; readonly lastAckSeq: number };
 
-const answersTo = ({ attempts }: History): Answer[] =>
-  attempts.map(({ request, field, value }) => {
+type Answer = {
+  readonly status: string;
+  readonly hasChanged: boolean;
+  readonly cursor?: Cursor | null;
+};
+
+const answersTo = ({ attempts }: History): Answer[] => {
+  let cursor: Cursor | null = null;
+
+  return attempts.map(({ request, field, value }) => {
     const { fields, isRead } = requestOf(request);
     const isStorable = fields[field] === "json" || value === "ordinary" || value === "largest";
 
-    return isStorable
+    const answer = isStorable
       ? { status: "accepted", hasChanged: isRead !== true }
       : { status: "400 VALIDATION", hasChanged: false };
+
+    if (request !== "move a cursor") {
+      return answer;
+    }
+
+    if (isStorable) {
+      cursor = {
+        lastSeenSeq: field === "lastSeenSeq" && value === "largest" ? 2_147_483_647 : 1,
+        lastAckSeq: field === "lastAckSeq" && value === "largest" ? 2_147_483_647 : 1,
+      };
+    }
+
+    return { ...answer, cursor };
   });
+};
 
 const reached = ({ attempts }: History): Set<string> =>
   new Set(attempts.map(({ request, field, value }) => `${request}: ${field} is ${value}`));
@@ -522,6 +545,7 @@ const drive = async (
   const world: World = {
     orgId,
     actorId: caller.actorId,
+    cursorStream: await service.createChannel(caller, "cursor", "public"),
     channel: async () => service.createChannel(caller, "general", "public"),
     message: async (streamId) => {
       const appended = await service.appendMessage(caller, {
@@ -576,10 +600,19 @@ const drive = async (
       }
     }
 
-    answers.push({
-      status,
-      hasChanged: (await fingerprint(db)) !== before,
-    });
+    const answer = { status, hasChanged: (await fingerprint(db)) !== before };
+
+    if (request === "move a cursor") {
+      const stored = await service.getCursor(caller, world.cursorStream);
+
+      const cursor = stored === null
+        ? null
+        : { lastSeenSeq: stored.lastSeenSeq, lastAckSeq: stored.lastAckSeq };
+
+      answers.push({ ...answer, cursor });
+    } else {
+      answers.push(answer);
+    }
   }
 
   observe("answers", answers);
@@ -599,9 +632,20 @@ const check = (_: History, trace: readonly Observation[], model: readonly Answer
 
 const namesOf = (attempts: readonly Attempt[]): string[] => [...reached({ attempts })];
 
-const cursorAttempts = everyAttempt.filter(({ request, field }) =>
-  request === "move a cursor" && (field === "lastSeenSeq" || field === "lastAckSeq"),
-);
+const CURSOR = "an out-of-range cursor is followed by a valid update";
+
+const cursorAttempts: Attempt[] = [
+  { request: "move a cursor", field: "lastSeenSeq", value: "ordinary" },
+  { request: "move a cursor", field: "lastSeenSeq", value: "too large" },
+  { request: "move a cursor", field: "lastSeenSeq", value: "largest" },
+  { request: "move a cursor", field: "lastSeenSeq", value: "negative" },
+  { request: "move a cursor", field: "lastSeenSeq", value: "fraction" },
+  { request: "move a cursor", field: "lastAckSeq", value: "too large" },
+  { request: "move a cursor", field: "lastAckSeq", value: "largest" },
+  { request: "move a cursor", field: "lastAckSeq", value: "negative" },
+  { request: "move a cursor", field: "lastAckSeq", value: "fraction" },
+  { request: "move a cursor", field: "lastAckSeq", value: "ordinary" },
+];
 
 const everyField = VALUES.map((value) => {
   const attempts = attemptsWith((_, tried) => tried === value);
@@ -613,13 +657,13 @@ const everyField = VALUES.map((value) => {
   };
 });
 
-const replaceFirst =
-  (answer: Partial<Answer>) =>
+const replaceAnswer =
+  (answer: Partial<Answer>, index = 0) =>
   (trace: readonly Observation[]): Observation[] =>
     trace.map((observation) => ({
       ...observation,
       value: Array.isArray(observation.value)
-        ? observation.value.map((old, at) => (at === 0 ? { ...old, ...answer } : old))
+        ? observation.value.with(index, { ...observation.value[index], ...answer })
         : observation.value,
     }));
 
@@ -640,9 +684,9 @@ oracleProperty({
     constructed: [
       ...everyField,
       {
-        name: "an out-of-range cursor is followed by a valid update",
+        name: CURSOR,
         enters: namesOf(cursorAttempts),
-        build: (): History => ({ attempts: cursorAttempts.toReversed() }),
+        build: (): History => ({ attempts: cursorAttempts }),
       },
     ],
     bases: 1,
@@ -653,22 +697,34 @@ oracleProperty({
   check,
   calibrations: [
     {
+      name: "rejects a refused update that lost the previous cursor",
+      law: LAW,
+      history: { constructed: CURSOR },
+      corrupt: replaceAnswer({ cursor: null }, 1),
+    },
+    {
+      name: "rejects an accepted update that kept the old sequence numbers",
+      law: LAW,
+      history: { constructed: CURSOR },
+      corrupt: replaceAnswer({ cursor: { lastSeenSeq: 1, lastAckSeq: 1 } }, 2),
+    },
+    {
       name: "rejects a successful write that changed the payload",
       law: LAW,
       history: { constructed: "every field with a value that is unpaired surrogate" },
-      corrupt: replaceFirst({ status: "stored different parts" }),
+      corrupt: replaceAnswer({ status: "stored different parts" }),
     },
     {
       name: "rejects a 500 for a text with U+0000",
       law: LAW,
       history: { constructed: "every field with a value that is U+0000" },
-      corrupt: replaceFirst({ status: "500 ERROR" }),
+      corrupt: replaceAnswer({ status: "500 ERROR" }),
     },
     {
       name: "rejects a refused request that left something behind",
       law: LAW,
       history: { constructed: "every field with a value that is U+0000" },
-      corrupt: replaceFirst({ hasChanged: true }),
+      corrupt: replaceAnswer({ hasChanged: true }),
     },
   ],
 });

@@ -357,15 +357,23 @@ const modelOf = ({ ops, hangsUp }: History): Model => modelAfter(ops, hangsUp);
 
 const isFrames = (value: unknown): value is readonly string[] => Array.isArray(value);
 
-/** The events of one message commit together, and a replay may have them in either order. */
-const inSeqOrder = (frames: readonly string[]): string[] => {
+/** Replay can break ties either way. After subscribed, live events follow publication order. */
+const normalizeReplay = (frames: readonly string[]): string[] => {
   const ordered: string[] = [];
+  let live = false;
 
   for (const frame of frames) {
+    if (frame.startsWith("subscribed ")) {
+      live = true;
+    } else if (frame === "unsubscribed") {
+      live = false;
+    }
+
     const previous = ordered.at(-1);
     const [seq] = frame.split(" ");
 
     if (
+      !live &&
       previous === `${seq} mention.recorded` &&
       (frame === `${seq} message.appended` || frame === `${seq} message.edited`)
     ) {
@@ -402,7 +410,7 @@ const check = (_: History, trace: readonly Observation[], model: Model): Verdict
 
   const frames = at("frames");
   const received = isFrames(frames) ? frames : [];
-  const inOrder = inSeqOrder(received.filter((frame) => frame !== "refused"));
+  const inOrder = normalizeReplay(received.filter((frame) => frame !== "refused"));
 
   return (
     differs("frames", LAW, inOrder, resolve(model.frames, inOrder)) ??
@@ -994,6 +1002,18 @@ oracleProperty({
   check,
   calibrations: [
     {
+      name: "rejects a mention delivered before the live edit that added it during replay",
+      law: LAW,
+      history: { constructed: "edits add, keep, remove and restore a mention across replay and live delivery" },
+      corrupt: changeFrames((frames) => frames.map((frame) => {
+        if (frame === "2 message.edited") {
+          return "2 mention.recorded";
+        }
+
+        return frame === "2 mention.recorded" ? "2 message.edited" : frame;
+      })),
+    },
+    {
       name: "rejects a missing live edit after resubscription",
       law: LAW,
       history: { constructed: "an edit before replay and another while the next replay waits" },
@@ -1159,7 +1179,7 @@ const checkSdkCatchup = async () => {
       await expect.poll(() => received.at(-1)).toBe("6 message.appended");
       expect(errors).toStrictEqual([]);
 
-      return inSeqOrder(received);
+      return received;
     } finally {
       socket.close();
       await gate.release("oldest", setImmediate);

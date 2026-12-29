@@ -988,6 +988,7 @@ oracleProperty({
             { kind: "addMember", channelIdx: 0, target: "aOutsider" },
             { kind: "updateCursor", caller: "aOutsider", target: "channel", idx: 0, seq: 1 },
             { kind: "removeMember", caller: "aAdmin", channelIdx: 0, target: "aOutsider" },
+            { kind: "appendMessage", caller: "aAdmin", target: "channel", idx: 0, text: "secret note" },
             { kind: "subscribe", caller: "aOutsider", target: "channel", idx: 0 },
             { kind: "updateCursor", caller: "aOutsider", target: "channel", idx: 0, seq: 2 },
             { kind: "getCursor", caller: "aOutsider", target: "channel", idx: 0 },
