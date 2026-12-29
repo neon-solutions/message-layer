@@ -2,7 +2,7 @@ import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import type { ServerContext } from "@modelcontextprotocol/server";
 import { EventsError, EventsExtension } from "@modelcontextprotocol/server/ext/events";
 import type { CheckContext, EventResult } from "@modelcontextprotocol/server/ext/events";
-import { Cause, Effect, Exit, Latch, Match, Option, Schema } from "effect";
+import { Cause, Effect, Exit, Latch, Match, Option, Schema, Semaphore } from "effect";
 import type { MessageLayerDomainError } from "../core/errors.js";
 import { FEED_PREVIEW_LENGTH } from "../core/event-feed-messages.js";
 import type { MessageFeedType } from "../core/event-feed-messages.js";
@@ -21,6 +21,12 @@ const OTHER_PROCESS_INTERVAL = "5 seconds";
 
 /** The pause between two reads of a stream, so a busy org costs each at most one read a second. */
 const READ_INTERVAL_MS = 1000;
+
+/**
+ * How many reads run at once. One write wakes every stream of an org, and their reads would
+ * otherwise take all connections of the pool, ten by default, from other requests.
+ */
+const CONCURRENT_READS = 4;
 
 const CheckContextSchema = Schema.Struct({
   principal: Schema.fromJsonString(PrincipalSchema),
@@ -172,8 +178,13 @@ type FeedReader<Args, Data> = {
   ) => Effect.Effect<FeedPage<Data>, MessageLayerDomainError>;
 };
 
+type EventsDeps = {
+  readonly service: MessageLayer;
+  readonly reads: Semaphore.Semaphore;
+};
+
 const makeCheck = <Args extends FeedArguments, Data>(
-  service: MessageLayer,
+  { service, reads }: EventsDeps,
   { eventType, read }: FeedReader<Args, Data>,
 ) => {
   // A stream keeps one signal for its whole life. Its first read must not wait, or the client
@@ -200,15 +211,17 @@ const makeCheck = <Args extends FeedArguments, Data>(
           Schema.decodeUnknownEffect(CheckContextSchema)(ctx),
         );
 
-        const page = read(
-          feed,
-          {
-            principal: { ...principal, scopes: [...principal.scopes] },
-            after: cursor,
-            limit: maxEvents,
-            includeOwn: args.includeOwn === true,
-          },
-          args,
+        const page = reads.withPermit(
+          read(
+            feed,
+            {
+              principal: { ...principal, scopes: [...principal.scopes] },
+              after: cursor,
+              limit: maxEvents,
+              includeOwn: args.includeOwn === true,
+            },
+            args,
+          ),
         );
 
         return yield* waits
@@ -232,12 +245,12 @@ const makeCheck = <Args extends FeedArguments, Data>(
   };
 };
 
-const registerEvents = (service: MessageLayer, events: EventsExtension): void => {
+const registerEvents = (deps: EventsDeps, events: EventsExtension): void => {
   for (const { name, description } of messageEvents) {
     events.registerEvent(name, {
       description,
       ...schemas.message,
-      check: makeCheck(service, {
+      check: makeCheck(deps, {
         eventType: name,
         read: (feed, position, { streamId }: typeof MessageArgumentsSchema.Type) =>
           feed.readMessages({ ...position, eventType: name, streamId }),
@@ -249,7 +262,7 @@ const registerEvents = (service: MessageLayer, events: EventsExtension): void =>
     description:
       "An actor asked for a permission. Sent to actors that can resolve the organization's requests.",
     ...schemas.created,
-    check: makeCheck(service, {
+    check: makeCheck(deps, {
       eventType: "permission_request.created",
       read: (feed, position) => feed.readCreatedRequests(position),
     }),
@@ -259,7 +272,7 @@ const registerEvents = (service: MessageLayer, events: EventsExtension): void =>
     description:
       "A permission request was approved or denied. Sent to its requester and to actors that can resolve the organization's requests.",
     ...schemas.resolved,
-    check: makeCheck(service, {
+    check: makeCheck(deps, {
       eventType: "permission_request.resolved",
       read: (feed, position) => feed.readResolvedRequests(position),
     }),
@@ -281,7 +294,7 @@ export const createMcpEventsHandler = (
     checkIntervalMs: READ_INTERVAL_MS,
   });
 
-  registerEvents(service, events);
+  registerEvents({ service, reads: Semaphore.makeUnsafe(CONCURRENT_READS) }, events);
 
   const handler = createMcpHandler(() => new McpServer(info, { extensions: [events] }), {
     legacy: "reject",

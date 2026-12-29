@@ -37,14 +37,23 @@ export type FeedPage<Data> = {
   readonly truncated: boolean;
 };
 
+/*
+ * Both queries sort by org and match it with ANY to make Postgres read them from `idx_audit_org`.
+ * With `org_id=?` it may walk the primary key instead, past every newer row of the other orgs.
+ */
+export const FEED_HEAD_SQL = `SELECT id FROM audit_events
+   WHERE org_id = ANY(ARRAY[?]) ORDER BY org_id DESC, audit_seq DESC LIMIT 1`;
+
+export const FEED_ROWS_SQL = `SELECT id,created_at,CASE WHEN event_type=? THEN payload_json END AS payload
+   FROM audit_events
+   WHERE org_id = ANY(ARRAY[?])
+     AND audit_seq > (SELECT audit_seq FROM audit_events WHERE org_id=? AND id=?)
+   ORDER BY org_id, audit_seq LIMIT ?`;
+
 const HeadRowSchema = Schema.Struct({ id: Schema.String });
 
 const readHead = Effect.fn("event_feed.read_head")(function* (tx: SqlReader, orgId: string) {
-  const head = yield* tx.queryRowOne(
-    "SELECT id FROM audit_events WHERE org_id=? ORDER BY audit_seq DESC LIMIT 1",
-    [orgId],
-    HeadRowSchema,
-  );
+  const head = yield* tx.queryRowOne(FEED_HEAD_SQL, [orgId], HeadRowSchema);
 
   if (head === null) {
     return yield* DatabaseError.make({
@@ -89,10 +98,7 @@ export const readPage = Effect.fn("event_feed.read_page")(function* <Payload, En
   }
 
   const rows = yield* tx.queryRows(
-    `SELECT id,created_at,CASE WHEN event_type=? THEN payload_json END AS payload
-     FROM audit_events
-     WHERE org_id=? AND audit_seq > (SELECT audit_seq FROM audit_events WHERE org_id=? AND id=?)
-     ORDER BY audit_seq LIMIT ?`,
+    FEED_ROWS_SQL,
     [input.eventType, orgId, orgId, after, FEED_SCAN_LIMIT],
     Schema.Struct({
       id: Schema.String,
