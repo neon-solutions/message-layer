@@ -155,7 +155,8 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
   };
 
   const forward = async (event: DomainEvent, checked: Promise<string | null>): Promise<void> => {
-    const denial = await checked;
+    // An unsubscribe that waited for the replay goes first, and ends the subscription.
+    const [denial] = await Promise.all([checked, ctx.turns.get(streamId)]);
 
     if (!live.active) {
       return;
