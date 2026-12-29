@@ -72,7 +72,7 @@ When running `node --enable-source-maps dist/server.js` (`node_modules/message-l
 | `PLUGINS` | none | Comma-separated built-in plugin names with default options (for example `request-logging,websocket,webhooks`); use `MESSAGE_LAYER_CONFIG` to pass plugin options such as `strict: true` on `api-key-header-auth` |
 | `MESSAGE_LAYER_API_KEY` | none | Shared secret checked by `api-key-header-auth` |
 | `MESSAGE_LAYER_TOKEN_SECRET` | none | HS256 signing secret checked by `principal-token-auth` |
-| `MESSAGE_LAYER_CONFIG` | none | Full JSON config string (overrides individual env vars and supports per-plugin options) |
+| `MESSAGE_LAYER_CONFIG` | none | Full JSON config string (overrides individual env vars and supports per-plugin options). An unknown key stops the start |
 
 ```bash
 STORAGE_ADAPTER=postgres \

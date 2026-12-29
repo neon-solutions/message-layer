@@ -30,6 +30,97 @@ export type StartServerOptions = {
   port?: number;
 };
 
+const OPTION_KEYS = {
+  config: true,
+  db: true,
+  storage: true,
+  logger: true,
+  env: true,
+  port: true,
+} satisfies Record<keyof StartServerOptions, true>;
+
+const CONFIG_KEYS = {
+  port: true,
+  storage: true,
+  artifacts: true,
+  plugins: true,
+} satisfies Record<keyof ServerConfig, true>;
+
+const STORAGE_KEYS = { adapter: true, path: true } satisfies Record<
+  keyof ServerConfig["storage"],
+  true
+>;
+
+const ARTIFACT_KEYS = {
+  kind: true,
+  basePath: true,
+  s3Options: true,
+  maxBytes: true,
+} satisfies Record<keyof StorageConfig, true>;
+
+const optionKeys = Object.keys(OPTION_KEYS);
+
+const PLUGINS_HINT =
+  '"plugins" belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } }).';
+
+const unknownKeys = (keys: readonly string[], known: readonly string[]): string[] =>
+  keys.filter((key) => !known.includes(key));
+
+const unknownOptionsError = (keys: readonly string[], hint: string): Error =>
+  new Error(
+    `startServer got the unknown option${keys.length === 1 ? "" : "s"} ${keys.map((key) => `"${key}"`).join(", ")}. ${hint}`,
+  );
+
+// TypeScript catches these, and JavaScript callers would get a server without the plugins that they
+// passed, auth included.
+const rejectUnknownOptions = (options: StartServerOptions): void => {
+  const unknown = unknownKeys(Object.keys(options), optionKeys);
+
+  if (unknown.length > 0) {
+    const hint = unknown.includes("plugins") ? `${PLUGINS_HINT} ` : "";
+
+    throw unknownOptionsError(unknown, `${hint}It takes ${optionKeys.join(", ")}.`);
+  }
+
+  if (options.config === undefined) {
+    return;
+  }
+
+  const { config } = options;
+
+  // JavaScript callers that pass db leave out config.storage, and the spreads allow that.
+  const parts = [
+    { path: "config", keys: Object.keys(config), known: Object.keys(CONFIG_KEYS) },
+    {
+      path: "config.storage",
+      keys: Object.keys({ ...config.storage }),
+      known: Object.keys(STORAGE_KEYS),
+    },
+    {
+      path: "config.artifacts",
+      keys: Object.keys({ ...config.artifacts }),
+      known: Object.keys(ARTIFACT_KEYS),
+    },
+  ];
+
+  for (const { path, keys, known } of parts) {
+    const unknownInPart = unknownKeys(keys, known);
+
+    if (unknownInPart.length > 0) {
+      throw unknownOptionsError(
+        unknownInPart.map((key) => `${path}.${key}`),
+        `${path} takes ${known.join(", ")}.`,
+      );
+    }
+  }
+};
+
+const resolveConfig = (options: StartServerOptions, env: NodeJS.ProcessEnv): ServerConfig => {
+  rejectUnknownOptions(options);
+
+  return options.config ?? loadServerConfig(env);
+};
+
 export type RunningServer = {
   config: ServerConfig;
   service: MessageLayerService;
@@ -60,7 +151,10 @@ const S3OptionsSchema = Schema.Struct({
 const resolveStorageAdapter = async (config: StorageConfig): Promise<StorageAdapter> => {
   if (config.kind === "s3") {
     const { S3StorageAdapter } = await import("./storage/s3.js");
-    const s3Opts = await Schema.decodeUnknownPromise(S3OptionsSchema)(config.s3Options);
+
+    const s3Opts = await Schema.decodeUnknownPromise(S3OptionsSchema, {
+      onExcessProperty: "error",
+    })(config.s3Options);
 
     return new S3StorageAdapter(s3Opts);
   }
@@ -186,7 +280,8 @@ export const createServerMainProgram = (options?: StartServerOptions) =>
 
 export const startServer = async (options: StartServerOptions = {}): Promise<RunningServer> => {
   const env = options.env ?? process.env;
-  const config: ServerConfig = options.config ?? loadServerConfig(env);
+  const config = resolveConfig(options, env);
+  const plugins = resolvePlugins(config.plugins);
 
   const logger: PluginLogger =
     options.logger ??
@@ -194,13 +289,13 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
       console.log(msg);
     });
 
+  // Before the database, which a start that fails on its options would leave open.
+  const storage = options.storage ?? (await resolveStorageAdapter(config.artifacts));
   const db = options.db ?? (await connect(config.storage.path, config.storage.adapter));
 
   const bus = new InProcessEventBus((m) => {
     logger(`[event-bus] ${m}`);
   });
-
-  const storage = options.storage ?? (await resolveStorageAdapter(config.artifacts));
 
   const service = new MessageLayer(db, {
     bus,
@@ -209,7 +304,6 @@ export const startServer = async (options: StartServerOptions = {}): Promise<Run
   });
 
   const app = createApp(service);
-  const plugins = resolvePlugins(config.plugins);
 
   await applyPluginSchemas(db, plugins, logger);
 

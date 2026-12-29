@@ -113,7 +113,6 @@ describe("Postgres adapter / neon.new", () => {
         storage: { adapter: "postgres", path: connectionString },
         artifacts: { kind: "memory", maxBytes: 1024 * 1024 },
         plugins: [durableStreamsPlugin(), durableStreamsStoragePlugin()],
-        auth: { provider: "none" },
       },
     });
     try {

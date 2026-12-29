@@ -137,6 +137,105 @@ describe("storage factories", () => {
 
 // ─────────────────────────────────────────────────────────────────────────────
 
+describe("startServer() with options that it does not know", () => {
+  // Object.assign gets past the type check, as a JavaScript caller does.
+  test("plugins next to config is refused, with the place where they go", async () => {
+    const options = Object.assign({ port: 0 }, { plugins: [apiKeyAuthPlugin({ strict: true })] });
+
+    await expect(startServer(options)).rejects.toThrow(
+      'startServer got the unknown option "plugins". "plugins" belongs in config: startServer({ config: { ...defaultServerConfig(), plugins } }). It takes config, db, storage, logger, env, port.',
+    );
+  });
+
+  test("a misspelled option is refused, with the ones that exist", async () => {
+    await expect(startServer(Object.assign({ port: 0 }, { databse: null }))).rejects.toThrow(
+      'startServer got the unknown option "databse". It takes config, db, storage, logger, env, port.',
+    );
+  });
+
+  test("a misspelled key of config is refused", async () => {
+    const config = Object.assign(defaultServerConfig({}), { plugin: [], websocket: true });
+
+    await expect(startServer({ port: 0, config })).rejects.toThrow(
+      'startServer got the unknown options "config.plugin", "config.websocket". config takes port, storage, artifacts, plugins.',
+    );
+  });
+
+  test.each([
+    {
+      name: "storage",
+      part: { storage: Object.assign({ adapter: "pglite", path: "memory://" }, { adaptor: "postgres" }) },
+      message:
+        'startServer got the unknown option "config.storage.adaptor". config.storage takes adapter, path.',
+    },
+    {
+      name: "artifacts",
+      part: { artifacts: Object.assign({ kind: "memory" }, { maxByte: 1 }) },
+      message:
+        'startServer got the unknown option "config.artifacts.maxByte". config.artifacts takes kind, basePath, s3Options, maxBytes.',
+    },
+    {
+      name: "a plugin by name",
+      part: { plugins: [{ name: "api-key-header-auth", option: { strict: true }, on: true }] },
+      message:
+        'plugin "api-key-header-auth" got the unknown keys "option", "on". An entry by name takes name and options',
+    },
+    {
+      name: "a plugin by name, one key",
+      part: { plugins: [{ name: "websocket", option: { path: "/ws" } }] },
+      message: 'plugin "websocket" got the unknown key "option". An entry by name takes name and options',
+    },
+    {
+      name: "a plugin by name, next to an undefined hook",
+      part: {
+        plugins: [{ name: "api-key-header-auth", setup: undefined, options: { strict: true } }],
+      },
+      message: 'plugin "api-key-header-auth" got the unknown key "setup". An entry by name takes name and options',
+    },
+  ])("a misspelled key in $name is refused", async ({ part, message }) => {
+    const config = Object.assign(defaultServerConfig({}), part);
+
+    await expect(startServer({ port: 0, config })).rejects.toThrow(message);
+  });
+
+  test("a misspelled key of artifacts.s3Options is refused", async () => {
+    const s3Options = Object.assign({ bucket: "files" }, { regoin: "us-east-1" });
+
+    // Nothing listens at this address, so a start that connects first fails with another error.
+    const config = {
+      ...defaultServerConfig({}),
+      storage: { adapter: "postgres" as const, path: "postgres://127.0.0.1:1/none" },
+      artifacts: { kind: "s3" as const, s3Options },
+    };
+
+    await expect(startServer({ port: 0, config })).rejects.toThrow(/regoin/u);
+  });
+
+  test("a config without storage starts with a db", async () => {
+    const config = Object.assign(defaultServerConfig({}), {
+      artifacts: { kind: "memory" },
+      storage: undefined,
+    });
+
+    const db = await createPgliteDatabase();
+    const running = await startServer({ port: 0, db, config, logger: () => {} });
+    const response = await fetch(`${running.address}/health`);
+    await running.close();
+    await db.close?.();
+    expect(response.status).toBe(200);
+  });
+
+  test("a wrong plugin is reported before the server connects to its database", async () => {
+    const config = {
+      ...defaultServerConfig({}),
+      storage: { adapter: "postgres" as const, path: "postgres://127.0.0.1:1/none" },
+      plugins: ["not-a-plugin"],
+    };
+
+    await expect(startServer({ port: 0, config })).rejects.toThrow("unknown plugin: not-a-plugin");
+  });
+});
+
 describe("plugin subpaths via startServer()", () => {
   let server: RunningServer | undefined;
 

@@ -112,6 +112,36 @@ const PrincipalTokenAuthOptionsSchema = Schema.Struct({
   replayWindowSeconds: Schema.optional(Schema.Finite),
 });
 
+const WebhookOptionsSchema = Schema.Struct({
+  mountPath: Schema.optional(Schema.String),
+  timeoutMs: Schema.optional(Schema.Finite),
+  defaultSecret: Schema.optional(Schema.String),
+  allowPrivateNetworks: Schema.optional(Schema.Boolean),
+});
+
+const DurableStreamsOptionsSchema = Schema.Struct({
+  mountPath: Schema.optional(Schema.String),
+  longPollTimeoutMs: Schema.optional(Schema.Finite),
+});
+
+const TelegramBridgeOptionsSchema = Schema.Struct({
+  mountPath: Schema.optional(Schema.String),
+  telegramApiBaseUrl: Schema.optional(Schema.String),
+  requestTimeoutMs: Schema.optional(Schema.Finite),
+  publicBaseUrl: Schema.optional(Schema.String),
+  webhookSecretSigningKey: Schema.optional(Schema.String),
+});
+
+const rejectOptions = (pluginName: string, exportName: string, raw: JsonObject | undefined): void => {
+  const keys = Object.keys(raw ?? {});
+
+  if (keys.length > 0) {
+    throw new Error(
+      `plugin "${pluginName}" takes no options by name, and got ${keys.map((key) => `"${key}"`).join(", ")}. Pass ${exportName}({ ... }) in config.plugins instead`,
+    );
+  }
+};
+
 const decodeOptional = <A, I>(
   pluginName: string,
   schema: Schema.Codec<A, I>,
@@ -121,7 +151,7 @@ const decodeOptional = <A, I>(
     return undefined;
   }
 
-  const decoded = Schema.decodeUnknownResult(schema)(raw);
+  const decoded = Schema.decodeUnknownResult(schema, { onExcessProperty: "error" })(raw);
 
   if (Result.isFailure(decoded)) {
     throw new Error(
@@ -185,18 +215,32 @@ export const builtInPluginFactories = {
   },
   "event-logger": (options?: JsonObject) =>
     eventLoggerPlugin(decodeOptional("event-logger", EventLoggerOptionsSchema, options)),
-  memory: () => memoryPlugin(),
-  search: () => searchPlugin(),
-  webhooks: (options?: JsonObject) => webhookPlugin(options),
-  "durable-streams": (options?: JsonObject) => durableStreamsPlugin(options),
-  "durable-streams-storage": (options?: JsonObject) => durableStreamsStoragePlugin(options),
+  memory: (options?: JsonObject) => {
+    rejectOptions("memory", "memoryPlugin", options);
+
+    return memoryPlugin();
+  },
+  search: (options?: JsonObject) => {
+    rejectOptions("search", "searchPlugin", options);
+
+    return searchPlugin();
+  },
+  webhooks: (options?: JsonObject) =>
+    webhookPlugin(decodeOptional("webhooks", WebhookOptionsSchema, options)),
+  "durable-streams": (options?: JsonObject) =>
+    durableStreamsPlugin(decodeOptional("durable-streams", DurableStreamsOptionsSchema, options)),
+  "durable-streams-storage": (options?: JsonObject) =>
+    durableStreamsStoragePlugin(
+      decodeOptional("durable-streams-storage", DurableStreamsOptionsSchema, options),
+    ),
   "neon-durable-streams": (options?: JsonObject) =>
     neonDurableStreamsPlugin(
       decodeOptional("neon-durable-streams", NeonDurableStreamsOptionsSchema, options),
     ),
   websocket: (options?: JsonObject) =>
     websocketPlugin(decodeOptional("websocket", WebSocketOptionsSchema, options)),
-  "telegram-bridge": (options?: JsonObject) => telegramBridgePlugin(options),
+  "telegram-bridge": (options?: JsonObject) =>
+    telegramBridgePlugin(decodeOptional("telegram-bridge", TelegramBridgeOptionsSchema, options)),
   connect: (options?: JsonObject) =>
     connectPlugin(
       decodeOptional("connect", ConnectPluginOptionsSchema, options) ?? { connections: [] },
@@ -212,19 +256,26 @@ export type PluginSpec =
   | { readonly name: string; readonly options?: JsonObject }
   | ServerPlugin;
 
-const isPluginInstance = (spec: PluginSpec): spec is ServerPlugin => {
-  if (Predicate.isString(spec)) {
-    return false;
-  }
+const INSTANCE_KEYS = [
+  "setup",
+  "registerRoutes",
+  "onEvent",
+  "onServerBound",
+  "dispose",
+  "schemaSql",
+] as const satisfies readonly (keyof ServerPlugin)[];
 
-  return (
-    "setup" in spec ||
-    "registerRoutes" in spec ||
-    "onEvent" in spec ||
-    "onServerBound" in spec ||
-    "dispose" in spec ||
-    "schemaSql" in spec
-  );
+const isPluginInstance = (spec: PluginSpec): spec is ServerPlugin =>
+  INSTANCE_KEYS.some((key) => Predicate.hasProperty(spec, key) && spec[key] !== undefined);
+
+const rejectUnknownEntryKeys = (spec: { readonly name: string }): void => {
+  const unknown = Object.keys(spec).filter((key) => key !== "name" && key !== "options");
+
+  if (unknown.length > 0) {
+    throw new Error(
+      `plugin "${spec.name}" got the unknown key${unknown.length === 1 ? "" : "s"} ${unknown.map((key) => `"${key}"`).join(", ")}. An entry by name takes name and options`,
+    );
+  }
 };
 
 const lookupBuiltInFactory = (name: string): PluginFactory | undefined =>
@@ -234,6 +285,10 @@ export const instantiatePlugins = (specs: readonly PluginSpec[]): ServerPlugin[]
   specs.map((spec) => {
     if (isPluginInstance(spec)) {
       return spec;
+    }
+
+    if (!Predicate.isString(spec)) {
+      rejectUnknownEntryKeys(spec);
     }
 
     const name = Predicate.isString(spec) ? spec : spec.name;

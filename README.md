@@ -148,7 +148,7 @@ new MessageLayerClient({ ..., apiKey: "...", apiKeyHeader: "x-ml-secret" })
 | `PLUGINS` | _(none)_ | Comma-separated plugin names, e.g. `request-logging,webhooks` |
 | `MESSAGE_LAYER_API_KEY` | _(none)_ | Shared secret for `api-key-header-auth` plugin |
 | `MESSAGE_LAYER_TOKEN_SECRET` | _(none)_ | HS256 signing secret for `principal-token-auth` plugin |
-| `MESSAGE_LAYER_CONFIG` | _(none)_ | Full config as JSON string (overrides individual env vars) |
+| `MESSAGE_LAYER_CONFIG` | _(none)_ | Full config as JSON string (overrides individual env vars). An unknown key stops the start |
 
 ---
 

@@ -86,4 +86,15 @@ describe("config", () => {
       parseServerConfig({ MESSAGE_LAYER_CONFIG: "not-json" }),
     ).toThrow(/not valid JSON/);
   });
+
+  test.each([
+    { config: { plugin: ["api-key-header-auth"] }, key: "plugin" },
+    { config: { storage: { adaptor: "postgres" } }, key: "storage.adaptor" },
+    { config: { artifacts: { path: "./files" } }, key: "artifacts.path" },
+    { config: { plugins: [{ name: "websocket", option: { path: "/ws" } }] }, key: "option" },
+  ])("MESSAGE_LAYER_CONFIG with the unknown key $key is an error that names it", ({ config, key }) => {
+    expect(() => parseServerConfig({ MESSAGE_LAYER_CONFIG: JSON.stringify(config) })).toThrow(
+      new RegExp(`MESSAGE_LAYER_CONFIG is invalid: .*${key}`, "u"),
+    );
+  });
 });
