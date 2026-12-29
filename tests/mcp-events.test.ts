@@ -438,6 +438,62 @@ describe("MCP events", () => {
     await expect(poll(mcp, { cursor }).then(messageIds)).resolves.toStrictEqual([]);
   });
 
+  it("sends a private thread only to channel members, and nothing to other organizations", async () => {
+    const { service, mcp, alice, agent } = await setup();
+    const { cursor } = await poll(mcp, { cursor: null });
+    const channelId = await service.createChannel(alice, "general", "public");
+    const parent = await post(service, agent, channelId, text("Parent"));
+    const threadId = await service.createThread(alice, channelId, parent, "private");
+
+    await post(service, alice, threadId, text("Between members"));
+
+    const orgId = await service.createOrg("Other");
+    const actorId = await service.createActor(orgId, "human", "Mallory");
+    const scopes = ["channel:create", "message:append"];
+    const outsider = { actorId, orgId, scopes, provider: "test" };
+    const elsewhere = await service.createChannel(outsider, "general", "public");
+
+    await post(service, outsider, elsewhere, text("Another org"));
+    await service.createPermissionRequest(outsider, "org:admin", "org", orgId);
+
+    const read = async (name: string, actor: string) =>
+      poll(mcp, { name, cursor, arguments: { includeOwn: true } }, actor).then(({ events }) =>
+        events.map(({ data }) => data.streamId),
+      );
+
+    await expect(read("message.appended", "agent")).resolves.toStrictEqual([channelId]);
+    await service.addChannelMember(alice, channelId, agent.actorId);
+    await expect(read("message.appended", "agent")).resolves.toStrictEqual([channelId, threadId]);
+    await expect(read("permission_request.created", "alice")).resolves.toStrictEqual([]);
+  });
+
+  it("tells an approver about requests only while the grant lasts", async () => {
+    const { service, mcp, alice, agent, orgId, addActor } = await setup();
+    const approver = await addActor("approver");
+    const { cursor } = await poll(mcp, { cursor: null });
+
+    await service.createPermissionRequest(agent, "channel:create", "org", orgId);
+
+    const count = async () =>
+      poll(mcp, { name: "permission_request.created", cursor }, "approver").then(
+        ({ events }) => events.length,
+      );
+
+    await expect(count()).resolves.toBe(0);
+
+    const grantId = await service.createGrant(
+      alice,
+      approver.actorId,
+      "org",
+      orgId,
+      "grant:create",
+    );
+
+    await expect(count()).resolves.toBe(1);
+    await service.revokeGrant(alice, grantId);
+    await expect(count()).resolves.toBe(0);
+  });
+
   it("refuses a stream that does not exist and invalid arguments", async () => {
     const { mcp } = await setup();
 
@@ -449,6 +505,17 @@ describe("MCP events", () => {
     await expect(refusal({ streamId: "missing" })).resolves.toBe(-32_023);
     await expect(refusal({ streamId: "" })).resolves.toBe(-32_602);
     await expect(refusal({ streamId: "null \u0000 character" })).resolves.toBe(-32_602);
+    await expect(refusal({ streamId: 7 })).resolves.toBe(-32_602);
+    await expect(refusal({ includeOwn: "yes" })).resolves.toBe(-32_602);
+
+    for (const maxEvents of [0, 1.5]) {
+      const { body } = await eventsRequest(mcp, "events/poll", {
+        name: "message.appended",
+        maxEvents,
+      });
+
+      expect(body.error.code).toBe(-32_602);
+    }
   });
 
   it("tells approvers about requests, and requesters about decisions", async () => {
