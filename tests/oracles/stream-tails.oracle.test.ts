@@ -23,6 +23,7 @@
  *
  * Not here: a reader on another server than the writer. It learns of a write after its timeout.
  */
+import { setImmediate } from "node:timers/promises";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import { Predicate, Schema } from "effect";
@@ -34,6 +35,7 @@ import { createPgliteDatabase } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
 import { createApp } from "../../src/http.js";
 import { durableStreamsStoragePlugin } from "../../src/plugins/durable-streams-storage.js";
+import { StreamWaiterRegistry } from "../../src/plugins/durable-streams/shared.js";
 import { durableStreamsPlugin } from "../../src/plugins/durable-streams.js";
 import { applyPluginSchemas, applyPluginsToApp } from "../../src/plugins.js";
 import { MessageLayer } from "../../src/service.js";
@@ -395,6 +397,60 @@ const firstReader =
         : observation,
     );
 
+const WAKE = "ml-stream-wake";
+
+oracleProperty({
+  id: WAKE,
+  law: {
+    statement: "A write wakes every live reader of its stream, including readers still checking for chunks.",
+    authority: "docs/spec/http-api.md (Durable Streams, live reads and tail)",
+    limits: "One notification, two readers and an unrelated stream on one server.",
+  },
+  owns: [
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.listen",
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.notify",
+  ],
+  histories: {
+    enumerated: ["before wait", "during wait"] as const,
+    states: ["before wait", "during wait"],
+  },
+  label: (when) => when,
+  model: () => [0, 1],
+  driver: async (when, observe) => {
+    const registry = new StreamWaiterRegistry();
+    const cancel = new AbortController();
+    const woke: number[] = [];
+
+    const readers = ["active", "active", "other"].map((stream, index) =>
+      registry.listen(stream, async (news) => {
+        if (when === "before wait") {
+          await setImmediate();
+        }
+
+        await news(TEN_MINUTES, cancel.signal);
+        woke.push(index);
+      }),
+    );
+
+    try {
+      registry.notify("active");
+      await setImmediate();
+      observe("reach", when);
+      observe("woke", woke.toSorted());
+    } finally {
+      cancel.abort();
+      await Promise.all(readers);
+    }
+  },
+  check: (_when, trace, expected) => differs("woke", WAKE, at(trace, "woke"), expected) ?? pass,
+  calibrations: [{
+    name: "rejects a missed wakeup during the initial read",
+    law: WAKE,
+    history: { enumerated: 0 },
+    corrupt: (trace) => trace.map((item) => item.checkpoint === "woke" ? { ...item, value: [0] } : item),
+  }],
+});
+
 oracleProperty({
   id: LAW,
   law: {
@@ -405,7 +461,8 @@ oracleProperty({
     limits: "Readers and writers on one server, and PGlite, which runs one statement at a time.",
   },
   owns: [
-    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry",
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.listen",
+    "src/plugins/durable-streams/shared.ts#StreamWaiterRegistry.notify",
     "src/plugins/durable-streams/routes.ts#readStreamWithLiveWait",
     "src/plugins/durable-streams/routes.ts#handleTail",
     "src/plugins/durable-streams-storage/routes.ts#readDssWithLiveWait",

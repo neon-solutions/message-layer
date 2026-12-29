@@ -471,7 +471,7 @@ const reached = ({ ops, hangsUp }: History): Set<string> => {
   }
 
   if (hangsUp && subscribing) {
-    states.add("connection closed during a replay");
+    states.add(held === "all answers" ? "connection closed during stream lookup" : "connection closed during a replay");
   }
 
   return states;
@@ -875,6 +875,11 @@ const constructed = [
     name: "a subscriber that knows the next message",
     enters: ["a message the client already knows"],
     build: (): History => history(append, { op: "subscribe", from: "next" }, mention, append),
+  },
+  {
+    name: "a connection that closes during stream lookup",
+    enters: ["connection closed during stream lookup"],
+    build: (): History => ({ ops: [append, holdAll, subscribe], hangsUp: true }),
   },
   {
     name: "a connection that closes during the replay",
