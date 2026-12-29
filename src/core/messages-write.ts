@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Array as Arr, Effect, Schema } from "effect";
 import type { DbClient } from "../db.js";
 import type { SqlTransaction } from "./db.js";
 import { PermissionDeniedError } from "./errors.js";
@@ -38,23 +38,15 @@ const NextSeqRowSchema = Schema.Struct({
 /** Takes the stream's next position. */
 export const nextSeqTx = (tx: SqlTransaction, streamId: string) =>
   Effect.gen(function* () {
-    const row = yield* tx.queryRowOne(
-      "SELECT next_seq FROM stream_counters WHERE stream_id=?",
+    const [row] = yield* tx.queryRows(
+      `INSERT INTO stream_counters(stream_id,next_seq) VALUES (?,2)
+       ON CONFLICT (stream_id) DO UPDATE SET next_seq=stream_counters.next_seq+1
+       RETURNING next_seq`,
       [streamId],
       NextSeqRowSchema,
     );
 
-    if (row === null) {
-      yield* tx.query("INSERT INTO stream_counters(stream_id,next_seq) VALUES (?,?)", [streamId, 2]);
-
-      return 1;
-    }
-
-    const seq = row.next_seq;
-
-    yield* tx.query("UPDATE stream_counters SET next_seq=? WHERE stream_id=?", [seq + 1, streamId]);
-
-    return seq;
+    return row.next_seq - 1;
   });
 
 /** `eventSeq` is the position of the append or edit. The payload names the message's own. */
@@ -215,19 +207,25 @@ export const insertMessagePartsInTx = (
   messageId: string,
   parts: readonly MessagePart[],
 ) =>
-  Effect.forEach(
-    parts.entries(),
-    ([idx, part]) =>
-      Effect.gen(function* () {
-        const partId = yield* deps.clockId.nextId;
+  Effect.gen(function* () {
+    // Bound the number of parameters per statement. Part indices span batches.
+    for (const batch of Arr.chunksOf(parts.entries(), 512)) {
+      const values = yield* Effect.forEach(
+        batch,
+        ([index, part]) =>
+          Effect.map(deps.clockId.nextId, (id) =>
+            [id, messageId, index, part.type, stableJson(part.payload)],
+          ),
+        { concurrency: 1 },
+      );
 
-        yield* tx.query(
-          "INSERT INTO message_parts(id,message_id,part_index,part_type,payload_json) VALUES (?,?,?,?,?)",
-          [partId, messageId, idx, part.type, stableJson(part.payload)],
-        );
-      }),
-    { concurrency: 1 },
-  );
+      yield* tx.query(
+        `INSERT INTO message_parts(id,message_id,part_index,part_type,payload_json)
+         VALUES ${batch.map(() => "(?,?,?,?,?)").join(",")}`,
+        values.flat(),
+      );
+    }
+  });
 
 export const insertMessageTargetsInTx = (
   deps: MessageDeps,

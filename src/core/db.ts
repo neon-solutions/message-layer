@@ -49,8 +49,8 @@ export type SqlTransaction = {
 /** The reads that behave the same on the pool and inside a transaction. */
 export type SqlReader = Omit<SqlTransaction, "rawClient">;
 
-const decodeRow = <A, I>(
-  row: QueryResultRow,
+const decodeResult = <A, I>(
+  row: QueryResultRow | readonly QueryResultRow[],
   schema: Schema.Codec<A, I>,
   operation: string,
 ): Effect.Effect<A, DatabaseError> =>
@@ -112,7 +112,7 @@ const wrapDbClient = (client: DbClient): SqlTransaction => {
     ) =>
       query(sql, params).pipe(
         Effect.flatMap((rows) =>
-          Effect.forEach(rows, (row) => decodeRow(row, schema, "db.queryRows"), { concurrency: 1 }),
+          decodeResult(rows, Schema.Array(schema), "db.queryRows"),
         ),
         Effect.withSpan("db.query_rows"),
       ),
@@ -125,7 +125,7 @@ const wrapDbClient = (client: DbClient): SqlTransaction => {
         Effect.flatMap((row) =>
           row === null
             ? Effect.succeed<A | null>(null)
-            : decodeRow(row, schema, "db.queryRowOne"),
+            : decodeResult(row, schema, "db.queryRowOne"),
         ),
         Effect.withSpan("db.query_row_one"),
       ),

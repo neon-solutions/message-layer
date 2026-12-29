@@ -21,6 +21,9 @@ pnpm --dir website install --frozen-lockfile
 ```bash
 pnpm run dev                    # HTTP + WS server on http://localhost:3000
 pnpm run test                   # full unit + e2e suite (no mocks)
+pnpm run test:oracles           # compare generated histories with their models
+pnpm run bench:messaging        # writes, reads, replay and WebSocket delivery
+pnpm run bench:fanout           # event routing as the number of streams grows
 pnpm run test:watch             # watch mode
 pnpm run build                  # typecheck + emit to dist/ (includes .d.ts)
 pnpm run demo:hero              # narrated in-process end-to-end demo
@@ -38,6 +41,12 @@ pnpm run docs:check             # doctor, strict link validation, build and audi
 pnpm run agent:poet             # Pi poet agent daemon
 pnpm run agent:assistant        # Pi assistant agent daemon
 ```
+
+### Checking message histories
+
+The [oracles](tests/oracles/) compare real operations with independent expectations. In addition to generated histories, the serial-write and durable-stream drivers enumerate bounded pairs and compare concurrent results with possible serial orders. The WebSocket checks cover replay through a shared sequence at a page boundary and a concurrent write during handoff.
+
+The Postgres suite uses `@neon/verify` to queue transactions at a lock, count statements for multipart appends and measure buffers read as history grows. These checks run in CI. For local latency and throughput comparisons see [Messaging benchmarks](bench/README.md#messaging).
 
 ### Optional Postgres e2e
 
@@ -99,7 +108,7 @@ tests/
   oracles/              Property tests that compare the core with a small model (@tanstack/oracles)
   postgres/             Overlapping transactions on a real Postgres server
 
-bench/                  Search quality and speed on a public benchmark (see bench/README.md)
+bench/                  Messaging, event routing, memory and search benchmarks (see bench/README.md)
 
 clients/
   terminal/             Interactive REPL and smoke-test runner

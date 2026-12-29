@@ -64,3 +64,57 @@ describe("InProcessEventBus", () => {
     expect(received).toHaveLength(1);
   });
 });
+
+test("merges stream and global subscriptions in order, including changes during delivery", () => {
+  const bus = new InProcessEventBus();
+  const heard: string[] = [];
+  const record = (label: string) => () => { heard.push(label); };
+  for (let i = 0; i < 10; i++) bus.subscribe(record("other"), { streamId: String(i) });
+  bus.subscribe(record("first"), { streamId: null });
+  const stop = bus.subscribe(() => {
+    heard.push("global");
+    remove();
+    bus.subscribe(record("other"), { streamId: "elsewhere" });
+    bus.subscribe(record("late"), { streamId: null });
+  });
+  const remove = bus.subscribe(record("removed"), { streamId: null });
+  bus.subscribe(record("last"));
+  bus.publish(makeEvent({ streamId: null }));
+  expect(heard).toEqual(["first", "global", "last", "late"]);
+  stop();
+  remove();
+  heard.length = 0;
+  bus.publish(makeEvent({ streamId: null }));
+  expect(heard).toEqual(["first", "last", "late"]);
+  expect(bus.listenerCount()).toBe(14);
+});
+
+test("a repeated unsubscribe leaves a replacement bucket intact", () => {
+  const bus = new InProcessEventBus();
+  const heard: string[] = [];
+  const sub = () => bus.subscribe((event) => { heard.push(event.type); }, { streamId: "stream-1" });
+  const stop = sub();
+  stop();
+  const replacement = sub();
+  stop();
+  bus.publish(makeEvent());
+  replacement();
+  bus.publish(makeEvent());
+  expect(heard).toEqual(["message.appended"]);
+  expect(bus.listenerCount()).toBe(0);
+});
+
+
+test("dispatch visits only the event stream and listeners without a stream filter", () => {
+  const bus = new InProcessEventBus();
+  const heard: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    bus.subscribe(() => { heard.push(String(i)); }, { streamId: String(i) });
+  }
+  bus.publish(makeEvent({ streamId: "1" }));
+  bus.publish(makeEvent({ streamId: null }));
+  bus.subscribe(() => { heard.push("all"); });
+  bus.publish(makeEvent({ streamId: "2" }));
+  bus.publish(makeEvent({ streamId: "absent" }));
+  expect(heard).toEqual(["1", "2", "all", "all"]);
+});

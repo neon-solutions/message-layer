@@ -225,7 +225,7 @@ export const buildUnreadSummarySql = (
   const where = buildWhereClauses(principal, options, options.unread);
   const col = watermarkColumn(options.unread);
 
-  const params: SqlValue[] = [...cte.params, principal.actorId, ...where.params, options.limit];
+  const params: SqlValue[] = [...cte.params, principal.orgId, principal.actorId, ...where.params, options.limit];
 
   const sql = `WITH ${cte.sql},
 per_stream AS (
@@ -233,14 +233,17 @@ per_stream AS (
          rs.stream_type,
          rs.channel_id,
          COALESCE(${col}, 0)::int AS cursor_seq,
-         COUNT(*)::int AS unread_count,
-         MAX(m.stream_seq)::int AS latest_seq,
-         MAX(m.created_at) AS latest_created_at
-  FROM messages m
-  INNER JOIN readable_streams rs ON rs.stream_id = m.stream_id
-  LEFT JOIN cursors cur ON cur.org_id = m.org_id AND cur.actor_id = ? AND cur.stream_id = m.stream_id
-  WHERE ${where.clauses.join(" AND ")}
-  GROUP BY rs.stream_id, rs.stream_type, rs.channel_id, COALESCE(${col}, 0)
+         unread.*
+  FROM readable_streams rs
+  LEFT JOIN cursors cur ON cur.org_id = ? AND cur.actor_id = ? AND cur.stream_id = rs.stream_id
+  CROSS JOIN LATERAL (
+    SELECT COUNT(*)::int AS unread_count,
+           MAX(m.stream_seq)::int AS latest_seq,
+           MAX(m.created_at) AS latest_created_at
+    FROM messages m
+    WHERE m.stream_id = rs.stream_id AND ${where.clauses.join(" AND ")}
+    HAVING COUNT(*) > 0
+  ) unread
 )
 SELECT stream_id,
        stream_type,
