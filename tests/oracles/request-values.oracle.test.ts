@@ -8,13 +8,14 @@
  * GET  /v1/streams/:streamId/messages?afterSeq=2147483648       // 400
  * ```
  *
- * Both are valid JSON and valid query strings, so they pass every schema and fail in the database.
+ * Both are valid JSON and valid query strings. Some fields only fail at the database boundary.
  * A `500` for them tells a client to try again, and it will get the same answer for ever.
  *
- * The law: the API accepts a request or answers `400 VALIDATION`, and a refused request leaves the database as it
- * was. What is stored as JSON, such as the payload of a text part, takes both. Each history sends a few requests that are fine but for one field. Not here: values that
- * the schemas refuse by themselves, ids that don't exist, and the routes of plugins.
+ * The law: a refused request returns `400 VALIDATION` and leaves the database unchanged.
+ * Message payloads stored as JSON round-trip exactly. Each request varies one field.
+ * The histories cover core routes with existing resource ids.
  */
+import { isDeepStrictEqual } from "node:util";
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Arbitrary } from "fast-check";
@@ -42,6 +43,7 @@ type Call = {
   readonly method: "GET" | "POST" | "DELETE";
   readonly path: string;
   readonly body?: object;
+  readonly readBack?: { streamId: string; parts: readonly object[] };
 };
 
 /** Gives the value of a field: the ordinary one, or the bad one if it is this field's turn. */
@@ -58,14 +60,50 @@ type Request = {
   readonly send: (world: World, fill: Fill, inPath: FillPath) => Promise<Call>;
 };
 
-const append = async (world: World, part: object, fill: Fill): Promise<Call> => ({
-  method: "POST",
-  path: "/v1/messages",
-  body: {
-    streamId: fill("streamId", await world.channel()),
-    streamType: "channel",
-    idempotencyKey: fill("idempotencyKey", "once"),
-    parts: [part],
+const append = async (world: World, part: object, fill: Fill): Promise<Call> => {
+  const streamId = await world.channel();
+  const parts = [part];
+
+  return {
+    method: "POST",
+    path: "/v1/messages",
+    body: {
+      streamId: fill("streamId", streamId),
+      streamType: "channel",
+      idempotencyKey: fill("idempotencyKey", "once"),
+      parts,
+    },
+    readBack: { streamId, parts },
+  };
+};
+
+const query = (route: "messages" | "unread"): Request => ({
+  fields: {
+    streamId: "text",
+    channelId: "text",
+    authorActorId: "text",
+    excludeActorId: "text",
+    mentionedActorId: "text",
+    commandOwnerActorId: "text",
+    targetActorId: "text",
+    commandName: "text",
+  },
+  isRead: true,
+  send: async (world, _, inPath) => {
+    const channel = await world.channel();
+    const params = [
+      `streamId=${channel}`,
+      `streamId=${inPath("streamId", channel)}`,
+      `channelId=${inPath("channelId", channel)}`,
+      `authorActorId=${inPath("authorActorId", world.actorId)}`,
+      `excludeActorId=${inPath("excludeActorId", "other")}`,
+      `mentionedActorId=${inPath("mentionedActorId", world.actorId)}`,
+      `commandOwnerActorId=${inPath("commandOwnerActorId", world.actorId)}`,
+      `targetActorId=${inPath("targetActorId", world.actorId)}`,
+      `commandName=${inPath("commandName", "deploy")}`,
+    ];
+
+    return { method: "GET", path: `/v1/${route}?${params.join("&")}` };
   },
 });
 
@@ -157,19 +195,24 @@ const REQUESTS: Readonly<Record<string, Request>> = {
   },
   "edit a message": {
     fields: { messageId: "text", text: "json", actorId: "text", label: "json" },
-    send: async (world, fill, inPath) => ({
-      method: "POST",
-      path: `/v1/messages/${inPath("messageId", await world.message(await world.channel()))}/edit`,
-      body: {
-        parts: [
-          { type: "text", payload: { text: fill("text", "hi again") } },
-          {
-            type: "mention",
-            payload: { actorId: fill("actorId", world.actorId), label: fill("label", "Ada") },
-          },
-        ],
-      },
-    }),
+    send: async (world, fill, inPath) => {
+      const streamId = await world.channel();
+      const messageId = inPath("messageId", await world.message(streamId));
+      const parts = [
+        { type: "text", payload: { text: fill("text", "hi again") } },
+        {
+          type: "mention",
+          payload: { actorId: fill("actorId", world.actorId), label: fill("label", "Ada") },
+        },
+      ];
+
+      return {
+        method: "POST",
+        path: `/v1/messages/${messageId}/edit`,
+        body: { parts },
+        readBack: { streamId, parts },
+      };
+    },
   },
   "redact a message": {
     fields: { messageId: "text", reason: "text" },
@@ -324,30 +367,27 @@ const REQUESTS: Readonly<Record<string, Request>> = {
       };
     },
   },
-  "search messages": {
-    fields: { authorActorId: "text", commandName: "text" },
-    isRead: true,
-    send: async ({ actorId }, _, inPath) => ({
-      method: "GET",
-      path: `/v1/messages?authorActorId=${inPath("authorActorId", actorId)}&commandName=${inPath("commandName", "deploy")}`,
-    }),
-  },
+  "search messages": query("messages"),
+  "summarize unread": query("unread"),
 };
 
-const VALUES = ["ordinary", "U+0000", "largest", "too large"] as const;
+const VALUES = ["ordinary", "U+0000", "unpaired surrogate", "largest", "too large", "negative", "fraction"] as const;
 
 type Value = (typeof VALUES)[number];
 
 const VALUES_OF = {
   text: ["ordinary", "U+0000"],
-  json: ["ordinary", "U+0000", "too large"],
-  number: ["ordinary", "largest", "too large"],
+  json: ["ordinary", "U+0000", "unpaired surrogate", "too large", "negative", "fraction"],
+  number: ["ordinary", "largest", "too large", "negative", "fraction"],
 } as const satisfies Record<FieldKind, readonly Value[]>;
 
 const spell = (value: Value, ordinary: string | number): string | number =>
   ({
     ordinary,
     "U+0000": `${ordinary}\u0000`,
+    "unpaired surrogate": `${ordinary}\uD800`,
+    negative: -1,
+    fraction: 1.5,
     largest: 2_147_483_647,
     "too large": 2_147_483_648,
   })[value];
@@ -396,7 +436,7 @@ type Answer = { readonly status: string; readonly hasChanged: boolean };
 const answersTo = ({ attempts }: History): Answer[] =>
   attempts.map(({ request, field, value }) => {
     const { fields, isRead } = requestOf(request);
-    const isStorable = fields[field] === "json" || (value !== "U+0000" && value !== "too large");
+    const isStorable = fields[field] === "json" || value === "ordinary" || value === "largest";
 
     return isStorable
       ? { status: "accepted", hasChanged: isRead !== true }
@@ -406,7 +446,7 @@ const answersTo = ({ attempts }: History): Answer[] =>
 const reached = ({ attempts }: History): Set<string> =>
   new Set(attempts.map(({ request, field, value }) => `${request}: ${field} is ${value}`));
 
-const LIST_TABLES = "SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public'";
+const LIST_TABLES = "SELECT table_name AS name FROM information_schema.tables WHERE table_schema='public' ORDER BY table_name";
 
 /** One text that is different after any change to any row. */
 const fingerprint = async (db: SqlDatabase): Promise<string> => {
@@ -494,7 +534,7 @@ const drive = async (
     const fill = (name: string, ordinary: string | number) =>
       name === field ? spell(value, ordinary) : ordinary;
 
-    const { method, path, body } = await requestOf(request).send(world, fill, (name, ordinary) =>
+    const { method, path, body, readBack } = await requestOf(request).send(world, fill, (name, ordinary) =>
       encodeURIComponent(fill(name, ordinary)),
     );
 
@@ -502,19 +542,39 @@ const drive = async (
 
     const response = await fetch(`${address}${path}`, {
       method,
-      headers: { "x-principal": JSON.stringify(caller), "content-type": "application/json" },
+      // Fingerprinting can outlast the server's keep-alive timeout between calls.
+      headers: {
+        "x-principal": JSON.stringify(caller),
+        "content-type": "application/json",
+        connection: "close",
+      },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     });
 
     const answer = await response.json();
 
+    let status = response.ok ? "accepted" : `${response.status} ${answer.code}`;
+
+    if (response.ok && readBack !== undefined) {
+      const messages = await service.listMessages(caller, readBack.streamId);
+      const parts = messages.at(0)?.parts.map(({ type, payload }) => ({ type, payload }));
+
+      if (messages.length !== 1 || !isDeepStrictEqual(parts, readBack.parts)) {
+        status = "stored different parts";
+      }
+    }
+
     answers.push({
-      status: response.ok ? "accepted" : `${response.status} ${answer.code}`,
+      status,
       hasChanged: (await fingerprint(db)) !== before,
     });
   }
 
   observe("answers", answers);
+
+  // Each fingerprint scans every table. Retire this history's isolated org
+  // after its last observation so later histories do not rescan its rows.
+  await service.deleteOrg({ ...caller, scopes: ["org:admin"] }, orgId);
 };
 
 const check = (_: History, trace: readonly Observation[], model: readonly Answer[]): Verdict =>
@@ -569,6 +629,12 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects a successful write that changed the payload",
+      law: LAW,
+      history: { constructed: "every field with a value that is unpaired surrogate" },
+      corrupt: replaceFirst({ status: "stored different parts" }),
+    },
     {
       name: "rejects a 500 for a text with U+0000",
       law: LAW,

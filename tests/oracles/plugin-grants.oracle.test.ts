@@ -15,8 +15,8 @@
  *
  * Each history gives a fresh actor some scopes and grants, revokes some of the grants, and then
  * tries the routes on things that somebody else made, because owners need no capability. A list
- * refuses by leaving those out. Not here: expiry (authorization.oracle.test.ts), uses of a grant,
- * and streams that are linked to a channel, which follow the channel's privacy.
+ * refuses by leaving those out. Read each stream as the grantee and as a peer before revocation,
+ * then check all routes again with only the surviving grants.
  */
 import type { Observation, Verdict } from "@tanstack/oracles";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
@@ -67,6 +67,7 @@ type Grant = {
   readonly capability: Capability;
   readonly resource: Resource;
   readonly isRevoked: boolean;
+  readonly expiry: "past" | "future" | "none";
 };
 
 type History = { readonly scopes: readonly Capability[]; readonly grants: readonly Grant[] };
@@ -78,6 +79,7 @@ const historyArb: Arbitrary<History> = record({
       capability: constantFrom(...capabilities),
       resource: constantFrom(...RESOURCES),
       isRevoked: boolean(),
+      expiry: constantFrom("past" as const, "future" as const, "none" as const),
     }),
     { maxLength: 6 },
   ),
@@ -85,26 +87,38 @@ const historyArb: Arbitrary<History> = record({
 
 type Answers = Readonly<Record<string, "answered" | "refused">>;
 
-const coversOrg = ({ resource, isRevoked }: Grant): boolean =>
-  !isRevoked && (resource === "the org" || resource === "any org");
+const coversOrg = ({ resource, expiry }: Grant): boolean =>
+  expiry !== "past" && (resource === "the org" || resource === "any org");
 
 const modelOf = ({ scopes, grants }: History): Answers => {
   const isAllowed = (route: Route) =>
     (scopes.includes(ROUTES[route]) && !GRANT_ONLY.has(route)) ||
-    grants.some((grant) => grant.capability === ROUTES[route] && coversOrg(grant));
+    grants.some((grant) => !grant.isRevoked && grant.capability === ROUTES[route] && coversOrg(grant));
 
-  return Object.fromEntries(
-    routes.map((route) => [route, isAllowed(route) ? "answered" : "refused"]),
-  );
+  const readGrant = grants.some((grant) => grant.capability === "durable_stream:read" && coversOrg(grant));
+
+  return {
+    ...Object.fromEntries(routes.map((route) => [route, isAllowed(route) ? "answered" : "refused"])),
+    "read before revocation": scopes.includes("durable_stream:read") || readGrant ? "answered" : "refused",
+    "read storage before revocation": readGrant ? "answered" : "refused",
+    "peer reads stream": "refused",
+    "peer reads storage": "refused",
+  };
 };
 
 const reached = ({ scopes, grants }: History): Set<string> => {
   const states = new Set<string>(scopes.map(() => "a scope"));
 
-  for (const { capability, resource, isRevoked } of grants) {
+  for (const { capability, resource, isRevoked, expiry } of grants) {
+    if (expiry === "past") {
+      states.add("expired grant");
+    } else if (expiry === "future") {
+      states.add("future expiry");
+    }
+
     if (isRevoked) {
       states.add("a revoked grant");
-    } else {
+    } else if (expiry !== "past") {
       states.add(`${capability} for ${resource}`);
     }
   }
@@ -164,6 +178,7 @@ const drive = async (
   ]);
 
   const bot = await principal("bot", scopes);
+  const peer = await principal("peer", []);
 
   const call = async (
     caller: Principal,
@@ -215,7 +230,16 @@ const drive = async (
     "any channel": ["channel", null],
   };
 
-  for (const { capability, resource, isRevoked } of grants) {
+  const revoke: string[] = [];
+
+  // The local clock is ahead for the expired grant and behind for the live one.
+  const expiryTimes = {
+    past: new Date(Date.now() + 60 * 60_000).toISOString().replace("Z", "+02:00"),
+    future: new Date(Date.now() - 60 * 60_000).toISOString().replace("Z", "-02:00"),
+    none: null,
+  };
+
+  for (const { capability, resource, isRevoked, expiry } of grants) {
     const [resourceType, resourceId] = targets[resource];
 
     const grantId = await service.createGrant(
@@ -224,11 +248,23 @@ const drive = async (
       resourceType,
       resourceId,
       capability,
+      expiryTimes[expiry],
     );
 
     if (isRevoked) {
-      await service.revokeGrant(owner, grantId);
+      revoke.push(grantId);
     }
+  }
+
+  const before = {
+    "read before revocation": await call(bot, "GET", `/v1/durable-streams/${streamId}/head`),
+    "read storage before revocation": await call(bot, "GET", `/v1/dss/${storedId}/head`),
+    "peer reads stream": await call(peer, "GET", `/v1/durable-streams/${streamId}/head`),
+    "peer reads storage": await call(peer, "GET", `/v1/dss/${storedId}/head`),
+  };
+
+  for (const grantId of revoke) {
+    await service.revokeGrant(owner, grantId);
   }
 
   /** A list always answers, so a refusal is one without the entry. */
@@ -248,7 +284,8 @@ const drive = async (
   /** Asks for an agent's bridge, which the plugin refuses after it has checked the capability. */
   const bridge = { humanActorId: owner.actorId, channelId: channel, botToken: "12345:oracle" };
 
-  const replies: Record<Route, Reply> = {
+  const replies: Record<Route | keyof typeof before, Reply> = {
+    ...before,
     "subscribe a webhook": await call(bot, "POST", "/v1/webhooks/subscriptions", webhook),
     "list somebody's webhook": await list(
       "/v1/webhooks/subscriptions",
@@ -302,7 +339,7 @@ const drive = async (
 
   observe(
     "answers",
-    Object.fromEntries(routes.map((route) => [route, answerOf(replies[route])])),
+    Object.fromEntries(Object.entries(replies).map(([name, reply]) => [name, answerOf(reply)])),
   );
 };
 
@@ -314,12 +351,39 @@ const check = (_: History, trace: readonly Observation[], model: Answers): Verdi
     model,
   ) ?? pass;
 
-const granting = (resource: Resource): History => ({
+const granting = (resource: Resource, expiry: Grant["expiry"] = "none"): History => ({
   scopes: [],
-  grants: capabilities.map((capability) => ({ capability, resource, isRevoked: false })),
+  grants: capabilities.map((capability) => ({ capability, resource, isRevoked: false, expiry })),
 });
 
 const constructed = [
+  {
+    name: "expired org grants with a positive timezone offset",
+    enters: ["expired grant"],
+    build: (): History => granting("the org", "past"),
+  },
+  {
+    name: "revoking the only live read grant leaves an expired wildcard",
+    enters: ["expired grant", "future expiry", "a revoked grant"],
+    build: (): History => ({
+      scopes: [],
+      grants: [
+        { capability: "durable_stream:read", resource: "any org", isRevoked: false, expiry: "past" },
+        { capability: "durable_stream:read", resource: "the org", isRevoked: true, expiry: "future" },
+      ],
+    }),
+  },
+  {
+    name: "a live wildcard survives revocation of the specific grant",
+    enters: ["future expiry", "a revoked grant"],
+    build: (): History => ({
+      scopes: [],
+      grants: [
+        { capability: "durable_stream:read", resource: "the org", isRevoked: true, expiry: "none" },
+        { capability: "durable_stream:read", resource: "any org", isRevoked: false, expiry: "future" },
+      ],
+    }),
+  },
   ...RESOURCES.map((resource) => ({
     name: `every capability for ${resource}`,
     enters: capabilities.map((capability) => `${capability} for ${resource}`),
@@ -330,7 +394,7 @@ const constructed = [
     enters: ["a scope", "a revoked grant"],
     build: (): History => ({
       scopes: ["durable_stream:write"],
-      grants: [{ capability: "webhook:read", resource: "the org", isRevoked: true }],
+      grants: [{ capability: "webhook:read", resource: "the org", isRevoked: true, expiry: "none" }],
     }),
   },
 ];
@@ -350,7 +414,7 @@ oracleProperty({
       "A plugin route that needs a capability answers a caller whose scopes name it or who has an active grant of it for the org, and refuses everyone else. Stored streams need a grant.",
     authority:
       "website/docs/concepts/permissions-and-privacy.mdx (host scopes, grants, built-in capabilities)",
-    limits: "Grants that don't expire and have no use limit, and streams without a linked channel.",
+    limits: "Unlimited uses and streams without a linked channel. The peer holds no scopes or grants.",
   },
   owns: ["src/plugins/org-capability.ts"],
   histories: {
@@ -366,6 +430,12 @@ oracleProperty({
   driver: drive,
   check,
   calibrations: [
+    {
+      name: "rejects access retained after the last live read grant is revoked",
+      law: LAW,
+      history: { constructed: "revoking the only live read grant leaves an expired wildcard" },
+      corrupt: answer("read somebody's stored stream", "answered"),
+    },
     {
       name: "rejects a grant for a channel that opens the org",
       law: LAW,

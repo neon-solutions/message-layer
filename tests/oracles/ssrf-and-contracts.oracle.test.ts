@@ -3,22 +3,15 @@ import { constant, constantFrom, integer, oneof, record, tuple } from "fast-chec
 import type { Arbitrary } from "fast-check";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Observation } from "@tanstack/oracles";
-import { Result, Schema } from "effect";
+import { Array as Arr, Order, Schema } from "effect";
+import { aroundAll } from "vitest";
 import {
   assertWebhookEndpointSafe,
   BlockedEndpointError,
   classifyBlockedIp,
 } from "../../src/plugins/webhook-ssrf-guard.js";
-import { createServiceHarness } from "../helpers/harness.js";
-import {
-  applyPluginSchemas,
-  applyPluginsToApp,
-  createApp,
-  defaultServerConfig,
-} from "../../src/index.js";
-import type { Principal } from "../../src/index.js";
-import { memoryPlugin } from "../../src/plugins/memory.js";
-import { searchPlugin } from "../../src/plugins/search.js";
+import { startServer } from "../../src/server-runtime.js";
+import type { Principal } from "../../src/types.js";
 import { MessageLayerClient } from "../../src/sdk/index.js";
 
 type Ipv4Octets = readonly [number, number, number, number];
@@ -275,234 +268,254 @@ oracleProperty({
   ],
 });
 
-type ContractObservation = {
-  sdkCursorRoundTripSeq: number | null;
-  invalidBase64Status: number;
-  memoryStreamFilterLeakedOtherStream: boolean;
-  searchStreamFilterLeakedActor: boolean;
-};
+const CONTRACT = "ml-http-sdk-contracts";
+const QUERY = "zephyrium";
 
-const ContractObservationSchema = Schema.Struct({
-  sdkCursorRoundTripSeq: Schema.NullOr(Schema.Finite),
-  invalidBase64Status: Schema.Finite,
-  memoryStreamFilterLeakedOtherStream: Schema.Boolean,
-  searchStreamFilterLeakedActor: Schema.Boolean,
+const cases = [
+  { seen: 0, ack: 0, role: "human", valid: "AA==", bytes: [0], invalid: "%%%not-base64%%%" },
+  { seen: 3, ack: 1, role: "agent", valid: "+/8=", bytes: [251, 255], invalid: "AA=A" },
+  { seen: 42, ack: 0, role: "app", valid: "AAEC", bytes: [0, 1, 2], invalid: "AAA" },
+] as const;
+
+type Contract = (typeof cases)[number];
+
+const cursorResponse = Schema.decodeUnknownPromise(Schema.Struct({
+  cursor: Schema.Struct({ lastSeenSeq: Schema.Finite, lastAckSeq: Schema.Finite }),
+}));
+
+const contractModel = ({ seen, ack, role, bytes }: Contract) => ({
+  initialCursor: null,
+  httpCursor: { lastSeenSeq: seen, lastAckSeq: ack },
+  sdkCursor: [seen + 1, ack + 1],
+  defaultAck: [seen, seen],
+  otherStream: null,
+  invalidBase64: 400,
+  artifact: { status: 200, size: bytes.length, bytes, listed: ["valid.bin"] },
+  actor: [`actor ${role} ${QUERY} ${role}`],
+  suggestions: [`${QUERY} agent`, `${QUERY} app`, `${QUERY} human`],
+  scoped: [`memory ${QUERY} east`, `message ${QUERY} east`],
+  messages: [`message ${QUERY} east`, `message ${QUERY} west`],
+  memory: [`${QUERY} east`],
+  promoted: [`${QUERY} west`, "Published", true],
+  limits: [1, 1, 1],
+  response: [QUERY, false, QUERY, false],
 });
 
-const MemoryListSchema = Schema.Struct({
-  units: Schema.Array(Schema.Struct({ id: Schema.String })),
-});
-
-const MemorySearchSchema = Schema.Struct({
-  hits: Schema.Array(Schema.Struct({ unit: Schema.Struct({ sourceStreamId: Schema.String }) })),
-});
-
-const SearchResponseSchema = Schema.Struct({
-  hits: Schema.Array(Schema.Struct({ entityType: Schema.String })),
-});
-
-const noopLogger = (): void => undefined;
-
-const corruptContractsTrace = (trace: readonly Observation[]): Observation[] =>
-  trace.map((obs) => {
-    if (obs.checkpoint !== "contracts") {
-      return obs;
-    }
-
-    const parsed = Schema.decodeUnknownResult(ContractObservationSchema)(obs.value);
-
-    if (Result.isFailure(parsed)) {
-      return obs;
-    }
-
-    return {
-      ...obs,
-      value: { ...parsed.success, invalidBase64Status: 200 },
-    };
+const startContracts = async () =>
+  startServer({
+    port: 0,
+    config: {
+      port: 0,
+      storage: { adapter: "pglite", path: "memory://" },
+      artifacts: { kind: "memory" },
+      plugins: ["memory", "search"],
+    },
+    logger: () => undefined,
   });
 
+let contracts: ReturnType<typeof startContracts> | undefined = undefined;
+
+aroundAll(async (runSuite) => {
+  try {
+    await runSuite();
+  } finally {
+    const current = await contracts;
+    await current?.close();
+  }
+});
+
+const setupContracts = async () => {
+  contracts ??= startContracts();
+  const { service, address: baseUrl } = await contracts;
+  const orgId = await service.createOrg("ContractOrg");
+
+  const principal: Principal = {
+    actorId: await service.createActor(orgId, "human", `${QUERY} human`),
+    orgId,
+    scopes: ["channel:create", "message:append", "memory:promote"],
+    provider: "oracle",
+  };
+
+  const sdk = new MessageLayerClient({ baseUrl, principal });
+  await sdk.createActor({ orgId, displayName: `${QUERY} agent`, actorType: "agent" });
+  await sdk.createActor({ orgId, displayName: `${QUERY} app`, actorType: "app" });
+  const { channelId: east } = await sdk.createChannel("east");
+  const { channelId: west } = await sdk.createChannel("west");
+
+  const http = async (path: string, body?: Readonly<Record<string, string | number>>) =>
+    fetch(`${baseUrl}/v1/${path}`, {
+      method: body === undefined ? "GET" : "POST",
+      headers: { "x-principal": JSON.stringify(principal), "content-type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+
+  return { sdk, east, west, http };
+};
+
+type Clients = Awaited<ReturnType<typeof setupContracts>>;
+
+type Observe = (checkpoint: string, value: Observation["value"]) => void;
+
+const cursors = async ({ sdk, east, west, http }: Clients, { seen, ack }: Contract, observe: Observe) => {
+  observe("initialCursor", await sdk.getCursor(east));
+  await sdk.updateCursor(east, seen, ack);
+  const response = await http(`streams/${east}/cursor`);
+  const result = await cursorResponse(await response.json());
+  observe("httpCursor", result.cursor);
+  observe("otherStream", await sdk.getCursor(west));
+
+  const written = await http("cursors", { streamId: east, lastSeenSeq: seen + 1, lastAckSeq: ack + 1 });
+
+  if (!written.ok) {
+    throw new Error(`cursor write failed with ${written.status}`);
+  }
+
+  await written.text();
+  const cursor = await sdk.getCursor(east);
+  observe("sdkCursor", [cursor?.lastSeenSeq, cursor?.lastAckSeq]);
+
+  await sdk.updateCursor(west, seen);
+  const other = await sdk.getCursor(west);
+  observe("defaultAck", [other?.lastSeenSeq, other?.lastAckSeq]);
+};
+
+const artifacts = async ({ sdk, east, http }: Clients, { valid, invalid }: Contract, observe: Observe) => {
+  const target = { streamId: east, streamType: "channel", contentType: "application/octet-stream" } as const;
+  const rejected = await http("artifacts", { ...target, filename: "bad.bin", contentBase64: invalid });
+  observe("invalidBase64", rejected.status);
+  await rejected.text();
+
+  const saved = await sdk.registerArtifact({ ...target, filename: "valid.bin", content: valid });
+  const content = await http(`artifacts/${saved.id}/content`);
+  const listed = await sdk.listStreamArtifacts(east);
+  observe("artifact", {
+    status: content.status,
+    size: saved.size,
+    bytes: [...new Uint8Array(await content.arrayBuffer())],
+    listed: listed.map((item) => item.filename),
+  });
+};
+
+const publish = async (sdk: MessageLayerClient, streamId: string, direction: string) => {
+  const message = await sdk.appendMessage({
+    streamId,
+    streamType: "channel",
+    parts: [{ type: "text", payload: { text: `${QUERY} ${direction}` } }],
+    idempotencyKey: direction,
+  });
+
+  if (!message.ok) {
+    throw new Error(`append denied for ${direction}`);
+  }
+
+  const deadline = Date.now() + 5000;
+
+  do {
+    const units = await sdk.listMemory(streamId);
+    const unit = units.find((entry) => entry.sourceMessageIds.includes(message.messageId));
+
+    if (unit !== undefined) {
+      return unit.id;
+    }
+
+    await delay(10);
+  } while (Date.now() < deadline);
+
+  throw new Error(`memory missing for ${direction}`);
+};
+
+const searches = async ({ sdk, east, west }: Clients, { role }: Contract, observe: Observe) => {
+  await publish(sdk, east, "east");
+  const memoryId = await publish(sdk, west, "west");
+  await sdk.promoteMemory(memoryId, "Published");
+  const promoted = await sdk.getMemory(memoryId);
+  observe("promoted", [promoted.canonicalText, promoted.promotionSummary, promoted.promoted]);
+
+  const actors = await sdk.search(QUERY, { entityTypes: ["actor"], actorType: role });
+  observe("actor", actors.hits.map((hit) => `${hit.entityType} ${hit.actorType} ${hit.title}`));
+  const suggest = await sdk.searchSuggest("ZePhYr");
+  observe("suggestions", Arr.sort(suggest.suggestions.map((hit) => hit.label), Order.String));
+
+  const scoped = await sdk.search(QUERY, { streamId: east });
+
+  const scopedHits = scoped.hits.map((hit) =>
+    hit.sourceStreamId === east ? `${hit.entityType} ${hit.snippet}` : "wrong stream");
+
+  observe("scoped", Arr.sort(scopedHits, Order.String));
+  const messages = await sdk.search(QUERY, { entityTypes: ["message"] });
+  observe("messages", Arr.sort(messages.hits.map((hit) => `${hit.entityType} ${hit.snippet}`), Order.String));
+  const memory = await sdk.searchMemory(QUERY, { streamId: east });
+  observe("memory", memory.hits.map(({ unit }) =>
+    unit.sourceStreamId === east ? unit.canonicalText : "wrong stream"));
+  const limited = await sdk.search(QUERY, { limit: 1 });
+  const oneMemory = await sdk.searchMemory(QUERY, { limit: 1 });
+  const oneSuggestion = await sdk.searchSuggest(QUERY, { limit: 1 });
+  observe("limits", [limited.hits.length, oneMemory.hits.length, oneSuggestion.suggestions.length]);
+  observe("response", [scoped.query, scoped.degraded, memory.query, memory.degraded]);
+};
+
+const changeContract = (checkpoint: string, value: Observation["value"]) => (trace: readonly Observation[]) =>
+  trace.map((item) => item.checkpoint === checkpoint ? { ...item, value } : item);
+
 oracleProperty({
-  id: "ml-http-sdk-contracts",
+  id: CONTRACT,
   law: {
     statement:
-      "SDK updateCursor matches HTTP /v1/cursors; HTTP /v1/artifacts rejects invalid base64 with 400; /v1/memory/search?streamId=X only returns units from stream X; and /v1/search?streamId=X only returns entities belonging to stream X.",
-    authority: "docs/spec/errors.md, src/http.ts, src/sdk/index.ts, src/plugins/memory.ts, src/plugins/search.ts",
-    limits: "In-process HTTP app + SDK client using custom fetch bridge against PGlite.",
+      "SDK and HTTP exchange both cursor positions and binary artifacts. Search filters retain " +
+      "matching entities and exclude other streams, entity types and actor types.",
+    authority: "docs/spec/http-api.md (Cursors, Artifacts, Memory, Search), src/sdk/index.ts",
+    limits: "Real HTTP server with PGlite, sentence memory and keyword search.",
   },
-  owns: ["src/http.ts", "src/sdk/index.ts", "src/plugins/memory.ts", "src/plugins/search.ts"],
-  histories: {
-    enumerated: [{ cursorSeq: 3, invalidB64: "%%%not-base64%%%" }],
-    states: ["contract-parity"],
-  },
-  model: (plan): ContractObservation => ({
-    sdkCursorRoundTripSeq: plan.cursorSeq,
-    invalidBase64Status: 400,
-    memoryStreamFilterLeakedOtherStream: false,
-    searchStreamFilterLeakedActor: false,
-  }),
+  owns: [
+    "src/http/routes-messages.ts", "src/http/routes-resources.ts", "src/sdk/client-streams.ts",
+    "src/sdk/client-governance.ts", "src/sdk/client-plugins.ts", "src/plugins/memory.ts", "src/plugins/search.ts",
+  ],
+  histories: { enumerated: cases, states: ["human", "agent", "app"] },
+  label: ({ role, seen, ack }) => `${role} with ${seen} seen and ${ack} acknowledged`,
+  model: contractModel,
   driver: async (plan, observe) => {
-    observe("reach", "contract-parity");
-    const { db, bus, service, close } = await createServiceHarness();
-    const plugins = [memoryPlugin(), searchPlugin()];
-    const app = createApp(service);
-    await applyPluginSchemas(db, plugins);
-
-    const disposePlugins = await applyPluginsToApp(
-      { app, db, service, bus, logger: noopLogger, env: {}, config: defaultServerConfig({}) },
-      plugins,
-    );
-
-    try {
-      const orgId = await service.createOrg("ContractOrg");
-      const actorId = await service.createActor(orgId, "human", "searchable-alice");
-
-      const admin: Principal = {
-        actorId,
-        orgId,
-        scopes: [
-          "channel:create",
-          "channel:admin",
-          "message:append",
-          "grant:create",
-          "memory:promote",
-        ],
-        provider: "oracle",
-      };
-
-      const ch1 = await service.createChannel(admin, "ch1", "public");
-      const ch2 = await service.createChannel(admin, "ch2", "public");
-
-      const sdk = new MessageLayerClient({
-        baseUrl: "http://localhost",
-        principal: admin,
-        fetch: async (input, init) => {
-          const req = input instanceof Request ? input : new Request(String(input), init);
-
-          return app.fetch(req);
-        },
-      });
-
-      await sdk.updateCursor(ch1, plan.cursorSeq);
-      const cur = await sdk.getCursor(ch1);
-      const sdkCursorRoundTripSeq = cur?.lastSeenSeq ?? null;
-
-      const badArtifactRes = await app.fetch(
-        new Request("http://localhost/v1/artifacts", {
-          method: "POST",
-          headers: {
-            "content-type": "application/json",
-            "x-principal": JSON.stringify(admin),
-          },
-          body: JSON.stringify({
-            streamId: ch1,
-            streamType: "channel",
-            filename: "bad.bin",
-            contentType: "application/octet-stream",
-            contentBase64: plan.invalidB64,
-          }),
-        }),
-      );
-
-      await service.appendMessage(admin, {
-        streamId: ch2,
-        streamType: "channel",
-        parts: [{ type: "text", payload: { text: "Decision: zephyr-token lives only in ch2" } }],
-        idempotencyKey: "mem-ch2",
-      });
-
-      let firstUnitId: string | undefined = undefined;
-
-      for (let attempt = 0; attempt < 40; attempt += 1) {
-        const res = await app.fetch(
-          new Request(`http://localhost/v1/memory?streamId=${ch2}`, {
-            headers: { "x-principal": JSON.stringify(admin) },
-          }),
-        );
-
-        const parsed = Schema.decodeUnknownSync(MemoryListSchema)(await res.json());
-        const candidate = parsed.units.at(0)?.id;
-
-        if (candidate !== undefined) {
-          firstUnitId = candidate;
-          break;
-        }
-
-        await delay(15);
-      }
-
-      if (firstUnitId === undefined) {
-        throw new Error("memory plugin never indexed ch2 message");
-      }
-
-      const promoteRes = await app.fetch(
-        new Request(`http://localhost/v1/memory/${firstUnitId}/promote`, {
-          method: "POST",
-          headers: { "x-principal": JSON.stringify(admin) },
-        }),
-      );
-
-      if (!promoteRes.ok) {
-        throw new Error(`memory promote failed with ${promoteRes.status}`);
-      }
-
-      const memSearchRes = await app.fetch(
-        new Request(`http://localhost/v1/memory/search?q=zephyr-token&streamId=${ch1}`, {
-          headers: { "x-principal": JSON.stringify(admin) },
-        }),
-      );
-
-      const memSearch = Schema.decodeUnknownSync(MemorySearchSchema)(await memSearchRes.json());
-
-      const memoryStreamFilterLeakedOtherStream = memSearch.hits.some(
-        (hit) => hit.unit.sourceStreamId !== ch1,
-      );
-
-      const unfilteredSearchRes = await app.fetch(
-        new Request("http://localhost/v1/search?q=searchable-alice", {
-          headers: { "x-principal": JSON.stringify(admin) },
-        }),
-      );
-
-      const unfilteredSearch = Schema.decodeUnknownSync(SearchResponseSchema)(await unfilteredSearchRes.json());
-
-      if (!unfilteredSearch.hits.some((hit) => hit.entityType === "actor")) {
-        throw new Error("unfiltered search did not index actor searchable-alice");
-      }
-
-      const searchRes = await app.fetch(
-        new Request(`http://localhost/v1/search?q=searchable-alice&streamId=${ch1}`, {
-          headers: { "x-principal": JSON.stringify(admin) },
-        }),
-      );
-
-      const filteredSearch = Schema.decodeUnknownSync(SearchResponseSchema)(await searchRes.json());
-
-      const searchStreamFilterLeakedActor = filteredSearch.hits.some(
-        (hit) => hit.entityType === "actor",
-      );
-
-      observe("contracts", {
-        sdkCursorRoundTripSeq,
-        invalidBase64Status: badArtifactRes.status,
-        memoryStreamFilterLeakedOtherStream,
-        searchStreamFilterLeakedActor,
-      });
-    } finally {
-      await disposePlugins();
-      await close();
-    }
+    const clients = await setupContracts();
+    await cursors(clients, plan, observe);
+    await artifacts(clients, plan, observe);
+    await searches(clients, plan, observe);
+    observe("reach", plan.role);
   },
   check: (_plan, observations, expected) => {
-    const actual = observations.find((o) => o.checkpoint === "contracts")?.value;
+    for (const [checkpoint, value] of Object.entries(expected)) {
+      const actual = observations.find((item) => item.checkpoint === checkpoint)?.value;
+      const difference = differs(checkpoint, CONTRACT, actual, value);
 
-    return differs("contracts", "ml-http-sdk-contracts", actual, expected) ?? pass;
+      if (difference !== undefined) {
+        return difference;
+      }
+    }
+
+    return pass;
   },
   calibrations: [
     {
       name: "rejects bad base64 returning 200",
-      law: "ml-http-sdk-contracts",
+      law: CONTRACT,
       history: { enumerated: 0 },
-      corrupt: corruptContractsTrace,
+      corrupt: changeContract("invalidBase64", 200),
+    },
+    {
+      name: "rejects an acknowledgment overwritten by the seen position",
+      law: CONTRACT,
+      history: { enumerated: 1 },
+      corrupt: changeContract("sdkCursor", [4, 4]),
+    },
+    {
+      name: "rejects a filter that drops all matching documents",
+      law: CONTRACT,
+      history: { enumerated: 2 },
+      corrupt: changeContract("scoped", []),
+    },
+    {
+      name: "rejects another stream's promoted memory",
+      law: CONTRACT,
+      history: { enumerated: 0 },
+      corrupt: changeContract("memory", [`${QUERY} east`, `${QUERY} west`]),
     },
   ],
 });

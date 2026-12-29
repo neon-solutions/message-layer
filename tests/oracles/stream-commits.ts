@@ -337,6 +337,24 @@ const commit = (by: Writer, key: "default" | "own" = "default"): StreamOp => ({
   key,
 });
 
+// Every ordered pair on an open, nonempty stream. A final commit with a fresh key must
+// return the existing message or commit exactly the chunks the pair left behind.
+const requests = [append(2), close, commit("owner"), commit("helper", "own"), commit("guest")];
+
+const describeRequest = (op: StreamOp): string => op.kind === "commit" ? op.by : op.kind;
+
+export const requestPairs = stores.flatMap((store) =>
+  requests.flatMap((left) =>
+    requests.map((right) => ({
+      name: `${store}: ${describeRequest(left)} and ${describeRequest(right)} then commit`,
+      history: {
+        store,
+        rounds: [[append()], [left, right], [commit("owner", "own")]],
+      } satisfies StreamHistory,
+    })),
+  ),
+);
+
 const shapes = [
   {
     name: "chunks arrive during a commit",
@@ -666,32 +684,32 @@ export const driveStreams =
       const sent = new Map<number, Promise<Reply>>();
       const cutUploads = new Map<number, HeldUpload>();
 
-      for (const [position, op] of ops.entries()) {
-        if (op.kind === "lost") {
-          const upload = servers.storage.hold();
-          const reply = start(position, op);
+      try {
+        for (const [position, op] of ops.entries()) {
+          if (op.kind === "lost") {
+            const upload = servers.storage.hold();
+            const reply = start(position, op);
 
-          sent.set(position, reply);
+            sent.set(position, reply);
 
-          if (await Promise.race([upload.hasStarted.then(() => true), reply.then(() => false)])) {
-            await servers.cut();
-            cutUploads.set(position, upload);
-          } else {
-            await upload.finish();
+            if (await Promise.race([upload.hasStarted.then(() => true), reply.then(() => false)])) {
+              cutUploads.set(position, upload);
+              await servers.cut();
+            } else {
+              await upload.finish();
+            }
           }
         }
-      }
 
-      await Promise.all(
-        ops.map(async (op, position) => {
-          if (op.kind !== "lost") {
-            await sent.set(position, start(position, op)).get(position);
-          }
-        }),
-      );
-
-      for (const upload of cutUploads.values()) {
-        await upload.finish();
+        await Promise.all(
+          ops.map(async (op, position) => {
+            if (op.kind !== "lost") {
+              await sent.set(position, start(position, op)).get(position);
+            }
+          }),
+        );
+      } finally {
+        await Promise.all([...cutUploads.values()].map((upload) => upload.finish()));
       }
 
       const replies = await Promise.all(ops.map(async (_, position) => sent.get(position)));

@@ -1,333 +1,363 @@
-import { array, constant, constantFrom, integer, oneof, record } from "fast-check";
+import { setTimeout as delay } from "node:timers/promises";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Observation } from "@tanstack/oracles";
+import { Array as Arr, Order } from "effect";
+import { aroundAll } from "vitest";
+import { MessageLayerClient, MessageLayerHttpError } from "../../src/sdk/index.js";
+import type { MemoryUnit, SearchHit } from "../../src/sdk/index.js";
 import { startServer } from "../../src/server-runtime.js";
-import type { Principal } from "../../src/types.js";
 
-type MemorySearchAction =
-  | { readonly kind: "append-private"; readonly slot: number }
-  | { readonly kind: "append-public"; readonly slot: number }
-  | { readonly kind: "promote-latest" }
-  | { readonly kind: "redact-latest-private" }
-  | { readonly kind: "search-nonmember"; readonly query: string }
-  | { readonly kind: "search-outsider"; readonly query: string }
-  | { readonly kind: "promote-as-outsider" };
+const LAW = "ml-memory-search-privacy";
+const ROOT = "orchid indigo";
+const REPLY = "orchid amber";
+const PUBLIC = "orchid jade";
+const EDIT = "orchid violet";
 
-type PrivacyReport = {
-  readonly leakedPrivateMemory: boolean;
-  readonly leakedPrivateMessage: boolean;
-  readonly nonMatchReturnedHits: boolean;
-  readonly outsiderSearchAllowed: boolean;
-  readonly outsiderPromoteAllowed: boolean;
-  readonly redactedMemoryRetained: boolean;
+type Plan = {
+  readonly before: boolean;
+  readonly after: boolean;
+  readonly change: "edit" | "redact";
 };
 
-const EXPECTED_REPORT: PrivacyReport = {
-  leakedPrivateMemory: false,
-  leakedPrivateMessage: false,
-  nonMatchReturnedHits: false,
-  outsiderSearchAllowed: false,
-  outsiderPromoteAllowed: false,
-  redactedMemoryRetained: false,
+// Exhaust the ways an identical message can arrive on either side of promotion.
+const histories: Plan[] = [];
+
+for (const before of [false, true]) {
+  for (const after of [false, true]) {
+    for (const change of ["edit", "redact"] as const) {
+      histories.push({ before, after, change });
+    }
+  }
+}
+
+type Unit = {
+  readonly text: string;
+  readonly stream: string;
+  readonly sources: readonly string[];
+  readonly promoted: boolean;
 };
 
-const corruptPrivacyTrace = (observations: readonly Observation[]): readonly Observation[] =>
-  observations.map((obs) =>
-    obs.checkpoint === "privacy"
-      ? { ...obs, value: { ...EXPECTED_REPORT, outsiderPromoteAllowed: true } }
-      : obs,
-  );
+const ordered = (units: readonly Unit[]) =>
+  Arr.sortWith(units, (unit) => unit.sources.join(","), Order.String);
 
-const corruptRedactedTrace = (observations: readonly Observation[]): readonly Observation[] =>
-  observations.map((obs) =>
-    obs.checkpoint === "privacy"
-      ? { ...obs, value: { ...EXPECTED_REPORT, redactedMemoryRetained: true } }
-      : obs,
-  );
+const publicUnit: Unit = { text: PUBLIC, stream: "public", sources: ["public"], promoted: false };
+const replyUnit: Unit = { text: REPLY, stream: "thread", sources: ["reply"], promoted: false };
 
-const actionArb = oneof<MemorySearchAction[]>(
-  record({ kind: constant("append-private" as const), slot: integer({ min: 1, max: 4 }) }),
-  record({ kind: constant("append-public" as const), slot: integer({ min: 1, max: 4 }) }),
-  record({ kind: constant("promote-latest" as const) }),
-  record({ kind: constant("redact-latest-private" as const) }),
-  record({
-    kind: constant("search-nonmember" as const),
-    query: constantFrom("privtok1", "privtok2", "pubtok1", "nonexistentxyz"),
-  }),
-  record({
-    kind: constant("search-outsider" as const),
-    query: constantFrom("privtok1", "pubtok1"),
-  }),
-  record({ kind: constant("promote-as-outsider" as const) }),
-);
+// A promotion shares the derived text and its approved source ids. The messages and thread title
+// stay in the private channel.
+const view = (units: readonly Unit[], title?: string, shared: readonly Unit[] = []) => {
+  const memories = ordered([...units, ...shared]);
 
-oracleProperty({
-  id: "ml-memory-search-privacy",
-  law: {
-    statement:
-      "Private memories and messages stay hidden from non-members until promoted; non-matching memory queries return 0 hits (never recency-boosted); " +
-      "redacting the sole source removes the memory; and outsiders receive 403 on search and promote endpoints even on already-promoted memories.",
-    authority: "src/plugins/memory/routes.ts, src/plugins/memory/schemas.ts, src/plugins/search/routes.ts",
-    limits: "Single-server in-memory PGlite runs with memory and search plugins enabled.",
-  },
-  owns: ["src/plugins/memory/routes.ts", "src/plugins/memory/schemas.ts", "src/plugins/search/routes.ts"],
-  histories: {
-    arbitrary: array(actionArb, { minLength: 2, maxLength: 8 }),
-    runs: 4,
-    fixedSeeds: [2026],
-    states: [
-      "promoted-private-memory",
-      "redacted-private-message",
-      "nonmatch-checked",
-      "outsider-search-checked",
-      "outsider-promote-checked",
-    ],
-    constructed: [
-      {
-        name: "private memory hidden, non-match returns 0 hits, outsider blocked on promote even after promotion",
-        enters: [
-          "promoted-private-memory",
-          "nonmatch-checked",
-          "outsider-search-checked",
-          "outsider-promote-checked",
-        ],
-        build: (): MemorySearchAction[] => [
-          { kind: "append-private", slot: 1 },
-          { kind: "search-nonmember", query: "privtok1" },
-          { kind: "search-nonmember", query: "nonexistentxyz" },
-          { kind: "promote-latest" },
-          { kind: "promote-as-outsider" },
-          { kind: "search-outsider", query: "privtok1" },
-        ],
-      },
-      {
-        name: "redacting sole source removes memory from search",
-        enters: ["redacted-private-message"],
-        build: (): MemorySearchAction[] => [
-          { kind: "append-private", slot: 2 },
-          { kind: "redact-latest-private" },
-          { kind: "search-nonmember", query: "privtok2" },
-        ],
-      },
-    ],
-    bases: 1,
-  },
-  model: () => EXPECTED_REPORT,
-  driver: async (actions, observe) => {
-    const server = await startServer({
+  const documents = memories.map(({ stream, text, promoted, sources }) =>
+    `memory ${stream} ${text} ${promoted} ${sources.join(",")}`);
+
+  for (const { text, stream, sources } of units) {
+    for (const source of sources) {
+      documents.push(`message ${stream} ${text} ${source}`);
+    }
+  }
+
+  if (title !== undefined) {
+    documents.push(`thread thread re: ${title}`);
+  }
+
+  return {
+    memories,
+    promoted: memories.filter((unit) => unit.promoted),
+    documents: Arr.sort(documents, Order.String),
+    suggestions: title === undefined ? [] : [`thread re: ${title}`],
+  };
+};
+
+const readerView = (approved: readonly Unit[]) => view([publicUnit], undefined, approved);
+
+const model = ({ before, after, change }: Plan) => {
+  const root: Unit = {
+    text: ROOT, stream: "private", sources: before ? ["root", "early"] : ["root"], promoted: false,
+  };
+
+  const approved = { ...root, promoted: true };
+  const reply = { ...replyUnit, promoted: true };
+  const later = after ? [{ ...root, sources: ["late"] }] : [];
+  const retained = before ? [{ ...approved, sources: ["early"] }] : [];
+  const edited = change === "edit" ? [{ ...root, text: EDIT, sources: ["root"] }] : [];
+
+  return {
+    initial: view([publicUnit, root, replyUnit], ROOT),
+    hidden: readerView([]),
+    promoted: view([publicUnit, approved, reply, ...later], ROOT),
+    shared: readerView([approved, reply]),
+    outsider: [403, 403, 403],
+    nonmatch: [0, 0],
+    changed: view([publicUnit, ...retained, ...later, ...edited, reply], change === "edit" ? EDIT : undefined),
+    remaining: readerView([...retained, reply]),
+    sourceList: ordered([...retained, ...later, ...edited]),
+    originalId: before ? 200 : 404,
+    deleted: view([publicUnit]),
+    afterDelete: readerView([]),
+    deletedIds: [404, 404],
+  };
+};
+
+const start = async () =>
+  startServer({
+    port: 0,
+    config: {
       port: 0,
-      config: {
-        port: 0,
-        storage: { adapter: "pglite", path: "memory://" },
-        artifacts: { kind: "memory" },
-        plugins: ["memory", "search"],
-      },
-      logger: () => undefined,
+      storage: { adapter: "pglite", path: "memory://" },
+      artifacts: { kind: "memory" },
+      plugins: ["memory", "search"],
+    },
+    logger: () => undefined,
+  });
+
+let running: ReturnType<typeof start> | undefined = undefined;
+
+aroundAll(async (runSuite) => {
+  try {
+    await runSuite();
+  } finally {
+    const current = await running;
+    await current?.close();
+  }
+});
+
+const setup = async () => {
+  running ??= start();
+  const { service, address: baseUrl } = await running;
+  const orgId = await service.createOrg("Oracle Org");
+  const otherOrgId = await service.createOrg("Other Org");
+
+  const client = (actorId: string, scopes: string[]) =>
+    new MessageLayerClient({ baseUrl, principal: { actorId, orgId, scopes, provider: "oracle" } });
+
+  const owner = client(await service.createActor(orgId, "human", "Owner"), [
+    "org:admin", "channel:create", "channel:admin", "thread:create", "message:append",
+    "message:redact", "memory:promote",
+  ]);
+
+  const reader = client(await service.createActor(orgId, "human", "Reader"), []);
+  const outsider = client(await service.createActor(otherOrgId, "human", "Outsider"), ["org:admin"]);
+  const { channelId: channel } = await owner.createChannel("decisions", "private");
+  const { channelId: control } = await owner.createChannel("updates", "public");
+  const labels = new Map([[channel, "private"], [control, "public"]]);
+  const label = (id: string) => labels.get(id) ?? id;
+
+  const append = async (streamId: string, key: string, text: string) => {
+    const result = await owner.appendMessage({
+      streamId,
+      streamType: label(streamId) === "thread" ? "thread" : "channel",
+      idempotencyKey: key,
+      parts: [{ type: "text", payload: { text } }],
     });
 
-    try {
-      const orgId = await server.service.createOrg("Oracle Org");
-      const otherOrgId = await server.service.createOrg("Other Org");
-      const ownerId = await server.service.createActor(orgId, "human", "Owner");
-      const nonMemberId = await server.service.createActor(orgId, "human", "NonMember");
-      const outsiderId = await server.service.createActor(otherOrgId, "human", "Outsider");
-
-      const owner: Principal = {
-        actorId: ownerId,
-        orgId,
-        scopes: [
-          "org:admin",
-          "channel:create",
-          "channel:admin",
-          "message:append",
-          "message:redact",
-          "memory:promote",
-        ],
-        provider: "oracle",
-      };
-      const nonMember: Principal = {
-        actorId: nonMemberId,
-        orgId,
-        scopes: [],
-        provider: "oracle",
-      };
-      const forgedOutsider: Principal = {
-        actorId: outsiderId,
-        orgId,
-        scopes: ["org:admin"],
-        provider: "oracle",
-      };
-
-      const privCh = await server.service.createChannel(owner, "priv-oracle", "private");
-      const pubCh = await server.service.createChannel(owner, "pub-oracle", "public");
-
-      const privateMsgIds: string[] = [];
-      const promotedMemoryIds: string[] = [];
-      const activePrivateTexts = new Set<string>();
-      let seq = 0;
-
-      let leakedPrivateMemory = false;
-      let leakedPrivateMessage = false;
-      let nonMatchReturnedHits = false;
-      let outsiderSearchAllowed = false;
-      let outsiderPromoteAllowed = false;
-      let redactedMemoryRetained = false;
-
-      for (const action of actions) {
-        seq += 1;
-        if (action.kind === "append-private") {
-          const text = `Private architecture decision privtok${action.slot} confirmed today.`;
-          const appended = await server.service.appendMessage(owner, {
-            streamId: privCh,
-            streamType: "channel",
-            idempotencyKey: `oracle-priv-${seq}`,
-            parts: [{ type: "text", payload: { text } }],
-          });
-          privateMsgIds.push(appended.messageId);
-          activePrivateTexts.add(text);
-        } else if (action.kind === "append-public") {
-          const text = `Public release note pubtok${action.slot} published now.`;
-          await server.service.appendMessage(owner, {
-            streamId: pubCh,
-            streamType: "channel",
-            idempotencyKey: `oracle-pub-${seq}`,
-            parts: [{ type: "text", payload: { text } }],
-          });
-        } else if (action.kind === "promote-latest") {
-          const listRes = await fetch(`${server.address}/v1/memory?streamId=${privCh}`, {
-            headers: { "x-principal": JSON.stringify(owner) },
-          });
-          const listBody = (await listRes.json()) as { units: { id: string; promoted: boolean }[] };
-          const target = listBody.units.find((u) => !u.promoted);
-          if (target !== undefined) {
-            const promRes = await fetch(`${server.address}/v1/memory/${target.id}/promote`, {
-              method: "POST",
-              headers: { "x-principal": JSON.stringify(owner) },
-              body: JSON.stringify({ summary: "Approved" }),
-            });
-            if (promRes.status !== 200) {
-              throw new Error(`expected owner promote to return 200, got ${promRes.status}`);
-            }
-            promotedMemoryIds.push(target.id);
-            observe("reach", "promoted-private-memory");
-          }
-        } else if (action.kind === "redact-latest-private") {
-          const msgId = privateMsgIds.pop();
-          if (msgId !== undefined) {
-            await server.service.redactMessage(owner, msgId, "redacted");
-            // Wait briefly for the serialized in-process memory event queue to drain.
-            let retained = true;
-            for (let attempt = 0; attempt < 20; attempt += 1) {
-              const ownerList = await fetch(`${server.address}/v1/memory?streamId=${privCh}`, {
-                headers: { "x-principal": JSON.stringify(owner) },
-              });
-              const ownerBody = (await ownerList.json()) as {
-                units: { sourceMessageIds: string[] }[];
-              };
-              retained = ownerBody.units.some((u) => u.sourceMessageIds.includes(msgId));
-              if (!retained) {
-                break;
-              }
-              await new Promise((r) => setTimeout(r, 10));
-            }
-            if (retained) {
-              redactedMemoryRetained = true;
-            }
-            observe("reach", "redacted-private-message");
-          }
-        } else if (action.kind === "search-nonmember") {
-          const memRes = await fetch(
-            `${server.address}/v1/memory/search?q=${encodeURIComponent(action.query)}`,
-            { headers: { "x-principal": JSON.stringify(nonMember) } },
-          );
-          const memBody = (await memRes.json()) as {
-            hits: { unit: { canonicalText: string; promoted: boolean } }[];
-          };
-          if (action.query.includes("nonexistent")) {
-            if (memBody.hits.length > 0) {
-              nonMatchReturnedHits = true;
-            }
-            observe("reach", "nonmatch-checked");
-          }
-          for (const hit of memBody.hits) {
-            if (!hit.unit.promoted && activePrivateTexts.has(hit.unit.canonicalText)) {
-              leakedPrivateMemory = true;
-            }
-          }
-          const searchRes = await fetch(
-            `${server.address}/v1/search?q=${encodeURIComponent(action.query)}`,
-            { headers: { "x-principal": JSON.stringify(nonMember) } },
-          );
-          const searchBody = (await searchRes.json()) as {
-            hits: { entityType: string; snippet: string }[];
-          };
-          for (const hit of searchBody.hits) {
-            if (hit.entityType === "message" && activePrivateTexts.has(hit.snippet)) {
-              leakedPrivateMessage = true;
-            }
-          }
-        } else if (action.kind === "search-outsider") {
-          const memRes = await fetch(
-            `${server.address}/v1/memory/search?q=${encodeURIComponent(action.query)}`,
-            { headers: { "x-principal": JSON.stringify(forgedOutsider) } },
-          );
-          const searchRes = await fetch(
-            `${server.address}/v1/search?q=${encodeURIComponent(action.query)}`,
-            { headers: { "x-principal": JSON.stringify(forgedOutsider) } },
-          );
-          if (memRes.status !== 403 || searchRes.status !== 403) {
-            outsiderSearchAllowed = true;
-          }
-          observe("reach", "outsider-search-checked");
-        } else if (action.kind === "promote-as-outsider") {
-          const [promotedId] = promotedMemoryIds;
-          if (promotedId !== undefined) {
-            const res = await fetch(`${server.address}/v1/memory/${promotedId}/promote`, {
-              method: "POST",
-              headers: { "x-principal": JSON.stringify(forgedOutsider) },
-            });
-            if (res.status !== 403) {
-              outsiderPromoteAllowed = true;
-            }
-            observe("reach", "outsider-promote-checked");
-          }
-        }
-      }
-
-      observe("privacy", {
-        leakedPrivateMemory,
-        leakedPrivateMessage,
-        nonMatchReturnedHits,
-        outsiderSearchAllowed,
-        outsiderPromoteAllowed,
-        redactedMemoryRetained,
-      } satisfies PrivacyReport);
-    } finally {
-      await server.close();
+    if (!result.ok) {
+      throw new Error(`append denied for ${key}`);
     }
+
+    labels.set(result.messageId, key);
+
+    return result.messageId;
+  };
+
+  const unit = (memory: MemoryUnit): Unit => ({
+    text: memory.canonicalText,
+    stream: label(memory.sourceStreamId),
+    sources: memory.sourceMessageIds.map(label),
+    promoted: memory.promoted,
+  });
+
+  const document = (hit: SearchHit) => {
+    const line = `${hit.entityType} ${label(hit.sourceStreamId ?? "")} ${hit.snippet}`;
+
+    if (hit.entityType === "message") {
+      return `${line} ${label(hit.entityId)}`;
+    }
+
+    if (hit.entityType === "memory") {
+      const sources = hit.metadata.sourceMessageIds;
+      const ids = Array.isArray(sources) ? sources.map((id) => label(String(id))).join(",") : "missing";
+
+      return `${line} ${hit.promoted} ${ids}`;
+    }
+
+    return line;
+  };
+
+  const snapshot = async (sdk: MessageLayerClient) => {
+    const [memory, promoted, search, suggest] = await Promise.all([
+      sdk.searchMemory("orchid"),
+      sdk.listPromotedMemory(),
+      sdk.search("orchid"),
+      sdk.searchSuggest("orchid"),
+    ]);
+
+    return {
+      memories: ordered(memory.hits.map((hit) => unit(hit.unit))),
+      promoted: ordered(promoted.map((memoryUnit) => unit(memoryUnit))),
+      documents: Arr.sort(search.hits.map((hit) => document(hit)), Order.String),
+      suggestions: Arr.sort(
+        suggest.suggestions.map((s) => `${label(s.entityId)} ${s.label}`),
+        Order.String,
+      ),
+    };
+  };
+
+  return { owner, reader, outsider, channel, control, labels, append, snapshot, unit };
+};
+
+// Derivation runs in a worker. Wait for the new source in the mixed index before comparing views.
+const indexed = async (owner: MessageLayerClient, source: string, text: string) => {
+  const deadline = Date.now() + 5000;
+
+  do {
+    const { hits } = await owner.search("orchid", { entityTypes: ["memory"] });
+
+    const found = hits.find(({ snippet, metadata }) =>
+      snippet === text && Array.isArray(metadata.sourceMessageIds) && metadata.sourceMessageIds.includes(source));
+
+    if (found !== undefined) {
+      return found.entityId;
+    }
+
+    await delay(10);
+  } while (Date.now() < deadline);
+
+  throw new Error(`Missing indexed memory for ${text}, source ${source}`);
+};
+
+const status = async (request: Promise<unknown>) => {
+  try {
+    await request;
+
+    return 200;
+  } catch (error) {
+    if (error instanceof MessageLayerHttpError) {
+      return error.status;
+    }
+
+    throw error;
+  }
+};
+
+const corrupt = (checkpoint: string, value: Observation["value"]) => (trace: readonly Observation[]) =>
+  trace.map((item) => item.checkpoint === checkpoint ? { ...item, value } : item);
+
+oracleProperty({
+  id: LAW,
+  law: {
+    statement:
+      "Edits, redactions and channel deletion update memory, mixed search and thread suggestions. " +
+      "Promotion shares only approved sources, including when identical text arrives later.",
+    authority: "docs/spec/http-api.md (Memory, Search, channel deletion)",
+    limits: "Sentence memory and keyword search on PGlite with one private thread and a public control.",
+  },
+  owns: [
+    "src/plugins/memory/routes.ts", "src/plugins/memory/schemas.ts", "src/plugins/memory/messages.ts",
+    "src/plugins/memory/promotion.ts", "src/plugins/search/routes.ts", "src/plugins/search/indexer.ts",
+    "src/plugins/search/documents.ts",
+  ],
+  histories: {
+    enumerated: histories,
+    states: ["edit", "redact", "shared sources", "later duplicate", "channel deleted"],
+  },
+  label: ({ change, before, after }) =>
+    `${change} with ${Number(before)} earlier and ${Number(after)} later duplicates`,
+  model,
+  driver: async ({ before, after, change }, observe) => {
+    const { owner, reader, outsider, channel, control, labels, append, snapshot, unit } = await setup();
+    const root = await append(channel, "root", ROOT);
+    const { threadId } = await owner.createThread(channel, root, "private");
+    labels.set(threadId, "thread");
+    const reply = await append(threadId, "reply", REPLY);
+    const controlId = await append(control, "public", PUBLIC);
+
+    if (before) {
+      await indexed(owner, await append(channel, "early", ROOT), ROOT);
+      observe("reach", "shared sources");
+    }
+
+    const rootMemory = await indexed(owner, root, ROOT);
+    const replyMemory = await indexed(owner, reply, REPLY);
+    await indexed(owner, controlId, PUBLIC);
+    observe("initial", await snapshot(owner));
+    observe("hidden", await snapshot(reader));
+
+    await owner.promoteMemory(rootMemory, "Approved decision");
+    await owner.promoteMemory(replyMemory, "Approved reply");
+
+    if (after) {
+      await indexed(owner, await append(channel, "late", ROOT), ROOT);
+      observe("reach", "later duplicate");
+    }
+
+    observe("promoted", await snapshot(owner));
+    observe("shared", await snapshot(reader));
+    observe("outsider", await Promise.all([
+      status(outsider.searchMemory("orchid")),
+      status(outsider.search("orchid")),
+      status(outsider.promoteMemory(rootMemory)),
+    ]));
+    const missingMemory = await reader.searchMemory("absentxyz");
+    const missingSearch = await reader.search("absentxyz");
+    observe("nonmatch", [missingMemory.hits.length, missingSearch.hits.length]);
+
+    if (change === "edit") {
+      await owner.editMessage(root, [{ type: "text", payload: { text: EDIT } }]);
+      await indexed(owner, root, EDIT);
+    } else {
+      await owner.redactMessage(root);
+    }
+
+    observe("reach", change);
+    observe("changed", await snapshot(owner));
+    observe("remaining", await snapshot(reader));
+    const sourceList = await owner.listMemory(channel);
+    observe("sourceList", ordered(sourceList.map((memory) => unit(memory))));
+    observe("originalId", await status(owner.getMemory(rootMemory)));
+
+    await owner.deleteChannel(channel);
+    observe("reach", "channel deleted");
+    observe("deleted", await snapshot(owner));
+    observe("afterDelete", await snapshot(reader));
+    observe("deletedIds", [await status(owner.getMemory(rootMemory)), await status(owner.getMemory(replyMemory))]);
   },
   check: (_plan, observations, expected) => {
-    const actual = observations.find((o) => o.checkpoint === "privacy")?.value;
+    for (const [checkpoint, value] of Object.entries(expected)) {
+      const actual = observations.find((item) => item.checkpoint === checkpoint)?.value;
+      const difference = differs(checkpoint, LAW, actual, value);
 
-    return differs("privacy", "ml-memory-search-privacy", actual, expected) ?? pass;
+      if (difference !== undefined) {
+        return difference;
+      }
+    }
+
+    return pass;
   },
   calibrations: [
     {
-      name: "catches outsider allowed to promote already-promoted memory",
-      law: "ml-memory-search-privacy",
-      history: {
-        constructed:
-          "private memory hidden, non-match returns 0 hits, outsider blocked on promote even after promotion",
-      },
-      corrupt: corruptPrivacyTrace,
+      name: "catches an outsider promoting a shared memory",
+      law: LAW,
+      history: { enumerated: 0 },
+      corrupt: corrupt("outsider", [403, 403, 200]),
     },
     {
-      name: "catches redacted message memory still retained in owner list",
-      law: "ml-memory-search-privacy",
-      history: {
-        constructed: "redacting sole source removes memory from search",
-      },
-      corrupt: corruptRedactedTrace,
+      name: "catches a redacted sole source in the stream list",
+      law: LAW,
+      history: { enumerated: 1 },
+      corrupt: corrupt("sourceList", [{ text: ROOT, stream: "private", sources: ["root"], promoted: true }]),
+    },
+    {
+      name: "catches a later duplicate inheriting promotion",
+      law: LAW,
+      history: { enumerated: 2 },
+      corrupt: corrupt("originalId", 200),
+    },
+    {
+      name: "catches a promoted reply retained after deleting its channel",
+      law: LAW,
+      history: { enumerated: 0 },
+      corrupt: corrupt("deletedIds", [404, 200]),
     },
   ],
 });

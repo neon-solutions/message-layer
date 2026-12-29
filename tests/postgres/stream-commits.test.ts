@@ -16,6 +16,7 @@ import {
   historyArb,
   initialState,
   openServers,
+  requestPairs,
   requireString,
 } from "../oracles/stream-commits.js";
 import type { StreamHistory, StreamServers } from "../oracles/stream-commits.js";
@@ -51,7 +52,12 @@ const cut = async (): Promise<void> => {
   );
 
   expect(rows).toHaveLength(1);
-  await db.query("SELECT pg_terminate_backend(?)", [Number(rows[0]?.pid)]);
+  // The next interrupted upload must find only its own connection.
+  const stopped = await db.query("SELECT pg_terminate_backend(?, 5000) AS stopped", [
+    Number(rows[0]?.pid),
+  ]);
+
+  expect(stopped.rows).toEqual([{ stopped: true }]);
 };
 
 const expectSerial = async (history: StreamHistory, on = servers): Promise<void> => {
@@ -65,10 +71,27 @@ const expectSerial = async (history: StreamHistory, on = servers): Promise<void>
 };
 
 describe("requests that overlap on a durable stream match some one-at-a-time order", () => {
+  test.each(requestPairs)("$name", async ({ history }) => expectSerial(history));
+
   test.each(constructedHistories)("$name", async ({ build }) => {
     for (let attempt = 0; attempt < 20; attempt += 1) {
       await expectSerial(build());
     }
+  });
+
+  test("two interrupted closes release their connections before later appends", async () => {
+    await expectSerial({
+      store: "objects",
+      rounds: [
+        [{ kind: "append", chunks: 1 }],
+        [
+          { kind: "append", chunks: 1 },
+          { kind: "lost", request: "close" },
+          { kind: "lost", request: "close" },
+          { kind: "append", chunks: 2 },
+        ],
+      ],
+    });
   });
 
   test("generated histories", async () => {

@@ -1,7 +1,10 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, expect, it } from "vitest";
+import { differs, oracleProperty, pass } from "@tanstack/oracles";
+import type { Arbitrary } from "fast-check";
+import { array, boolean, constantFrom, integer, record } from "fast-check";
+import { afterAll, describe, expect, it } from "vitest";
 import {
   MessageLayer,
   NotFoundError,
@@ -460,9 +463,9 @@ describe("cross-stream message query & unread summary oracles", () => {
 
       // Re-open the same persistent DB twice (simulating upgrade + idempotent rolling-deploy re-migrate)
       await service.dispose();
-      await db.close();
+      await db.close?.();
       db = await createPgliteDatabase(tmpDir);
-      await db.close();
+      await db.close?.();
       db = await createPgliteDatabase(tmpDir);
       service = new MessageLayer(db);
 
@@ -503,7 +506,7 @@ describe("cross-stream message query & unread summary oracles", () => {
       ).toHaveLength(0);
     } finally {
       await service.dispose();
-      await db.close();
+      await db.close?.();
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });
@@ -538,6 +541,32 @@ describe("cross-stream message query & unread summary oracles", () => {
           idempotencyKey: `page-${i}`,
         });
       }
+
+      // The database clock stores milliseconds. A lower bound one nanosecond
+      // later excludes all three messages at t0, even with a timezone offset.
+      const since = "2026-06-01T05:00:00.000000001-07:00";
+      const until = "2026-06-01T12:00:01.000000001Z";
+      const bounds = { since, until, streamIds: [chA, chB] };
+      const window = await service.queryMessages(pAlice, bounds);
+      const summary = await service.getUnreadSummary(pAlice, bounds);
+      const exact = await service.queryMessages(pAlice, {
+        since: "2026-06-01T12:00:00.000000000Z",
+        until: "2026-06-01T12:00:00.000000001Z",
+      });
+
+      expect(window.messages.map((message) => message.createdAt)).toStrictEqual(["2026-06-01T12:00:01.000Z"]);
+      expect(summary.totalUnread).toBe(1);
+      expect(exact.messages).toHaveLength(3);
+
+      const pastLastMillisecond = await service.queryMessages(pAlice, {
+        since: "9999-12-31T23:59:59.999999999Z",
+      });
+      const pastLastYear = await service.getUnreadSummary(pAlice, {
+        until: "9999-12-31T23:59:59-01:00",
+      });
+
+      expect(pastLastMillisecond.messages).toHaveLength(0);
+      expect(pastLastYear.totalUnread).toBe(5);
 
       // Page-order ack loop across 20 messages sharing the exact same timestamp in one stream must not drop any message
       const chTied = await service.createChannel(pAlice, "tied", "public");
@@ -702,7 +731,297 @@ describe("cross-stream message query & unread summary oracles", () => {
       ).rejects.toBeInstanceOf(ValidationError);
     } finally {
       await service.dispose();
-      await db.close();
+      await db.close?.();
     }
   });
+});
+
+// The first page is read before the mutations. Its cursor still names a
+// position if the message at that position is later hidden or redacted.
+const PAGE_LAW = "ml-unread-continuation";
+const BASE = Date.UTC(2026, 0, 1);
+const slots = Array.from({ length: 9 }, (_, index) => index);
+const streamOf = (slot: number) => Math.floor(slot / 3);
+const seqOf = (slot: number) => (slot % 3) + 1;
+const createdAt = (slot: number) => new Date(BASE + streamOf(slot)).toISOString();
+
+type PageHistory = {
+  readonly order: "asc" | "desc";
+  readonly limit: number;
+  readonly unread: "seen" | "ack";
+  readonly targeted: boolean;
+  readonly includeRedacted: boolean;
+  readonly membership: "keep" | "leave" | "rejoin";
+  readonly changes: readonly {
+    readonly slot: number;
+    readonly kind: "edit" | "redact" | "see" | "ack";
+  }[];
+};
+
+const pageHistory: Arbitrary<PageHistory> = record({
+  order: constantFrom("asc", "desc"),
+  limit: integer({ min: 1, max: 3 }),
+  unread: constantFrom("seen", "ack"),
+  targeted: boolean(),
+  includeRedacted: boolean(),
+  membership: constantFrom("keep", "leave", "rejoin"),
+  changes: array(record({
+    slot: integer({ min: 0, max: 8 }),
+    kind: constantFrom("edit", "redact", "see", "ack"),
+  }), { minLength: 1, maxLength: 6 }),
+});
+
+const pageModel = (history: PageHistory) => {
+  const { order, limit, targeted, includeRedacted, membership, unread, changes } = history;
+  const marks = [0, 0, 0];
+  const edited = new Set<number>();
+  const redacted = new Set<number>();
+
+  for (const { slot, kind } of changes) {
+    if (kind === "edit" && !redacted.has(slot)) {
+      edited.add(slot);
+    } else if (kind === "redact") {
+      redacted.add(slot);
+    } else if (kind === "ack" || (kind === "see" && unread === "seen")) {
+      marks[streamOf(slot)] = Math.max(marks[streamOf(slot)]!, seqOf(slot));
+    }
+  }
+
+  const ordered = order === "asc" ? slots : slots.toReversed();
+  const matches = (slot: number) =>
+    (membership !== "leave" || streamOf(slot) === 0) &&
+    seqOf(slot) > marks[streamOf(slot)]! &&
+    (!redacted.has(slot) || includeRedacted) &&
+    (!targeted || (!edited.has(slot) && !redacted.has(slot)));
+  const remaining = ordered.slice(limit).filter((slot) => matches(slot));
+  const partsAt = (slot: number) => {
+    if (redacted.has(slot)) {
+      return [];
+    }
+
+    return edited.has(slot) ? ["text"] : ["mention", "mention"];
+  };
+  const summary = [2, 1, 0].flatMap((stream) => {
+    const unreadSlots = slots.filter((slot) => streamOf(slot) === stream && matches(slot));
+    const latest = unreadSlots.at(-1);
+
+    return latest === undefined ? [] : [{
+      stream,
+      cursorSeq: marks[stream],
+      unreadCount: unreadSlots.length,
+      latestSeq: seqOf(latest),
+      latestCreatedAt: createdAt(latest),
+    }];
+  });
+
+  return {
+    first: ordered.slice(0, limit),
+    continuation: remaining.map((slot) => ({
+      slot,
+      seq: seqOf(slot),
+      createdAt: createdAt(slot),
+      edited: edited.has(slot),
+      redacted: redacted.has(slot),
+      parts: partsAt(slot),
+    })),
+    summary: {
+      unread,
+      totalUnread: ordered.filter((slot) => matches(slot)).length,
+      totalStreams: summary.length,
+      streams: summary.slice(0, limit),
+    },
+  };
+};
+
+let pageDb: ReturnType<typeof createPgliteDatabase> | undefined = undefined;
+
+afterAll(async () => {
+  const db = await pageDb;
+
+  await db?.close?.();
+});
+
+const readPages = async (history: PageHistory) => {
+  pageDb ??= createPgliteDatabase();
+  let time = BASE;
+  const service = new MessageLayer(await pageDb, { now: () => new Date(time) });
+
+  try {
+    const org = await service.createOrg("Pages");
+    const author = makePrincipal(org, await service.createActor(org, "human", "author"), ADMIN_SCOPES);
+    const reader = makePrincipal(org, await service.createActor(org, "agent", "reader"));
+    const general = await service.createChannel(author, "general", "public");
+    const secret = await service.createChannel(author, "secret", "private");
+    await service.addChannelMember(author, secret, reader.actorId);
+
+    const streams = [general, secret];
+    const ids: string[] = [];
+    const mention = { type: "mention", payload: { actorId: reader.actorId } } as const;
+
+    for (const slot of slots) {
+      time = BASE + streamOf(slot);
+
+      if (slot === 6) {
+        streams.push(await service.createThread(author, secret, ids[3]!, "private"));
+      }
+
+      const message = await service.appendMessage(author, {
+        streamId: streams[streamOf(slot)]!,
+        streamType: slot < 6 ? "channel" : "thread",
+        parts: [mention, mention],
+        idempotencyKey: String(slot),
+      });
+
+      if (!("messageId" in message)) {
+        throw new Error("seed message refused");
+      }
+
+      ids.push(message.messageId);
+    }
+
+    const { unread, limit, includeRedacted, order, membership, changes } = history;
+    const filter = {
+      unread,
+      limit,
+      includeRedacted,
+      targetActorId: history.targeted ? reader.actorId : undefined,
+    };
+    const first = await service.queryMessages(reader, { ...filter, order });
+    const cursors = streams.map(() => ({ seen: 0, ack: 0 }));
+    const redacted = new Set<number>();
+
+    for (const { slot, kind } of changes) {
+      time += 1;
+
+      const index = streamOf(slot);
+      const cursor = cursors[index]!;
+
+      switch (kind) {
+        case "redact":
+          await service.redactMessage(author, ids[slot]!);
+          redacted.add(slot);
+          break;
+        case "edit": {
+          const edit = service.editMessage(author, ids[slot]!, [
+            { type: "text", payload: { text: "edited" } },
+          ]);
+
+          if (redacted.has(slot)) {
+            await expect(edit).rejects.toBeInstanceOf(ValidationError);
+          } else {
+            await edit;
+          }
+          break;
+        }
+        case "see":
+        case "ack":
+          cursor.seen = Math.max(cursor.seen, seqOf(slot));
+
+          if (kind === "ack") {
+            cursor.ack = Math.max(cursor.ack, seqOf(slot));
+          }
+
+          await service.updateCursor(reader, streams[index]!, cursor.seen, cursor.ack);
+          break;
+      }
+    }
+
+    if (membership !== "keep") {
+      await service.removeChannelMember(author, secret, reader.actorId);
+    }
+
+    if (membership === "rejoin") {
+      await service.addChannelMember(author, secret, reader.actorId);
+    }
+
+    const continuation = [];
+    let page = first;
+
+    while (page.hasMore) {
+      if (page.nextCursor === null || page.messages.length !== limit || continuation.length >= slots.length) {
+        throw new Error("invalid or nonterminating page");
+      }
+
+      page = await service.queryMessages(reader, { ...filter, order, cursor: page.nextCursor });
+      continuation.push(...page.messages.map((message) => ({
+        slot: ids.indexOf(message.id),
+        seq: message.streamSeq,
+        createdAt: message.createdAt,
+        edited: message.editedAt !== null,
+        redacted: message.redacted,
+        parts: message.parts.map((part) => part.type),
+      })));
+    }
+
+    if (!first.hasMore || page.nextCursor !== null || page.messages.length > limit) {
+      throw new Error("invalid cursor boundary");
+    }
+
+    const summary = await service.getUnreadSummary(reader, filter);
+
+    return {
+      first: first.messages.map((message) => ids.indexOf(message.id)),
+      continuation,
+      summary: {
+        ...summary,
+        streams: summary.streams.map(({ streamId, cursorSeq, unreadCount, latestSeq, latestCreatedAt }) => ({
+          stream: streams.indexOf(streamId), cursorSeq, unreadCount, latestSeq, latestCreatedAt,
+        })),
+      },
+    };
+  } finally {
+    await service.dispose();
+  }
+};
+
+const pageCases: readonly PageHistory[] = [
+  {
+    order: "asc", limit: 1, unread: "ack", targeted: true, includeRedacted: true, membership: "leave",
+    changes: [{ kind: "redact", slot: 0 }, { kind: "edit", slot: 1 }, { kind: "see", slot: 2 }],
+  },
+  {
+    order: "desc", limit: 2, unread: "seen", targeted: false, includeRedacted: true, membership: "rejoin",
+    changes: [
+      { kind: "see", slot: 3 }, { kind: "edit", slot: 6 },
+      { kind: "redact", slot: 6 }, { kind: "edit", slot: 6 },
+    ],
+  },
+  {
+    order: "asc", limit: 3, unread: "ack", targeted: true, includeRedacted: false, membership: "keep",
+    changes: [{ kind: "ack", slot: 3 }, { kind: "edit", slot: 5 }, { kind: "redact", slot: 7 }],
+  },
+];
+
+oracleProperty({
+  id: PAGE_LAW,
+  law: {
+    statement: "An unread page continues after the original position under current visibility, targets and cursors. Summary totals count all current matches.",
+    authority: "docs/spec/http-api.md (GET /v1/messages, GET /v1/unread, POST /v1/messages/:messageId/edit)",
+    limits: "Two channels and one private thread. Membership changes between pages.",
+  },
+  owns: ["src/core/messages-query.ts", "src/core/messages-query-sql.ts"],
+  histories: {
+    arbitrary: pageHistory,
+    fixedSeeds: [7, 2026],
+    runs: 20,
+    states: pageCases.map(({ membership }) => membership),
+    constructed: pageCases.map((history) => ({
+      name: history.membership,
+      enters: [history.membership],
+      build: () => history,
+    })),
+    bases: 1,
+  },
+  reached: (history) => new Set([history.membership]),
+  model: pageModel,
+  driver: async (history, observe) => observe("pages", await readPages(history)),
+  check: (_, trace, expected) => differs("pages", PAGE_LAW, trace.at(0)?.value, expected) ?? pass,
+  calibrations: [{
+    name: "rejects a continuation that hides the last unread mention",
+    law: PAGE_LAW,
+    history: { constructed: "leave" },
+    corrupt: (trace) => trace.map((observation) => ({
+      ...observation, value: { ...pageModel(pageCases[0]!), continuation: [] },
+    })),
+  }],
 });

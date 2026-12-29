@@ -1,7 +1,8 @@
 import { setTimeout } from "node:timers/promises";
-import { Client } from "pg";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { createPostgresDatabase } from "../../src/db.js";
+import { race } from "@neon/verify";
+import { Client, Pool } from "pg";
+import { afterAll, beforeAll, describe, expect, it, test } from "vitest";
+import { createPostgresDatabase, createPostgresDatabaseFromPool } from "../../src/db.js";
 import type { SqlDatabase } from "../../src/db.js";
 import { InProcessEventBus } from "../../src/event-bus.js";
 import {
@@ -18,6 +19,7 @@ import type { MessagePart, Principal } from "../../src/types.js";
 // serial-writes.test.ts leave the overlap to chance and don't change who may do what.
 
 let db: SqlDatabase;
+const pool = new Pool({ connectionString: process.env.POSTGRES_TEST_URL });
 let service: MessageLayer;
 /** Another server on the same database. One server sends one write per org at a time. */
 let elsewhere: MessageLayer;
@@ -29,7 +31,7 @@ beforeAll(async () => {
     throw new Error("set POSTGRES_TEST_URL to an empty Postgres database (see CONTRIBUTING.md)");
   }
 
-  db = await createPostgresDatabase(url);
+  db = await createPostgresDatabaseFromPool(pool, { closePool: true });
   service = new MessageLayer(db, { bus: new InProcessEventBus() });
   elsewhere = new MessageLayer(db, { bus: new InProcessEventBus() });
 });
@@ -65,8 +67,14 @@ const DEPUTY_GRANTS = [
   ["channel", "command:invoke"],
 ] as const;
 
-const append = async (by: Principal, channel: string, key: string, part: MessagePart) =>
-  service.appendMessage(by, {
+const append = async (
+  by: Principal,
+  channel: string,
+  key: string,
+  part: MessagePart,
+  server = service,
+) =>
+  server.appendMessage(by, {
     streamId: channel,
     streamType: "channel",
     parts: [part],
@@ -298,7 +306,59 @@ const cases: readonly Case[] = [
   },
 ];
 
+// Each server queues its own writes before Postgres sees them, so three calls need three servers.
+const raceRetry = async (world: World, withdraw: () => Promise<unknown>) => {
+  const { admin, deputy, channel } = world;
+  const third = new MessageLayer(db, { bus: new InProcessEventBus() });
+
+  try {
+    const [first, , retry] = await race<unknown>(pool, {
+      hold: async (client) =>
+        client.query("SELECT 1 FROM organizations WHERE id=$1 FOR NO KEY UPDATE", [admin.orgId]),
+      calls: [
+        async () => append(deputy, channel, "queued", text),
+        withdraw,
+        async () => settledResult(append(deputy, channel, "queued", text, third)),
+      ],
+    });
+
+    const messages = await service.listMessages(admin, channel);
+    const receipt = { messageId: messages.find((m) => m.streamSeq === 3)?.id, streamSeq: 3 };
+    const audit = await service.auditRows(admin.orgId);
+
+    expect(messages).toHaveLength(3);
+    expect(first).toStrictEqual({ ...receipt, idempotent: false });
+    expect(audit.filter((event) => event.eventType === "message.appended")).toHaveLength(3);
+    await expect(service.verifyAuditChain(admin.orgId)).resolves.toMatchObject({ valid: true });
+
+    return { receipt, retry };
+  } finally {
+    await third.dispose();
+  }
+};
+
 describe("a write queued behind the withdrawal of what it relied on", () => {
+  it("returns the original receipt after the author's grant is revoked", async () => {
+    const world = await createWorld();
+    const { receipt, retry } = await raceRetry(world, async () => revokeDeputy(world));
+
+    expect(retry).toStrictEqual({ ...receipt, idempotent: true });
+    await expect(append(world.deputy, world.channel, "new", text)).rejects.toBeInstanceOf(
+      PermissionError,
+    );
+  });
+
+  it("denies a retry after the author leaves the private channel", async () => {
+    const world = await createWorld();
+    const { admin, channel, deputy } = world;
+
+    const { retry } = await raceRetry(world, async () =>
+      elsewhere.removeChannelMember(admin, channel, deputy.actorId),
+    );
+
+    expect(retry).toBeInstanceOf(PermissionError);
+  });
+
   test.each(cases)("$name", async ({ withdraw, write, refusal }) => {
     const world = await createWorld();
 

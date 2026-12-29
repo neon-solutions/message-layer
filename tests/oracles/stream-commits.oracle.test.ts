@@ -39,6 +39,7 @@ import {
   openServers,
   outcomesAt,
   reachedStates,
+  requestPairs,
   settledAt,
 } from "./stream-commits.js";
 import type { SettledStream, StreamServers } from "./stream-commits.js";
@@ -143,6 +144,7 @@ oracleProperty({
     fixedSeeds: [7, 2026],
     states: declaredStates,
     constructed: constructedHistories,
+    fixed: requestPairs,
     bases: 1,
   },
   model: initialState,

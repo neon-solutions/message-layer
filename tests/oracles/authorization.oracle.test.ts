@@ -3,9 +3,10 @@ import type { Arbitrary } from "fast-check";
 import { differs, oracleProperty, pass } from "@tanstack/oracles";
 import type { Observation } from "@tanstack/oracles";
 import { Result, Schema } from "effect";
+import { afterAll } from "vitest";
 import { createServiceHarness } from "../helpers/harness.js";
-import { PermissionError } from "../../src/index.js";
-import type { MessageLayer, Principal } from "../../src/index.js";
+import { PermissionError, ValidationError } from "../../src/index.js";
+import type { DomainEvent, JsonObject, MessageLayer, Principal } from "../../src/index.js";
 
 type AuthStep =
   | {
@@ -17,6 +18,7 @@ type AuthStep =
     }
   | { kind: "append"; key: string }
   | { kind: "checkGrant" }
+  | { kind: "decide"; approve: boolean; maxUses: number | null; expiry: "past" | "future" | "none" }
   | { kind: "revokeAll" }
   | { kind: "openAndConcurrentResolve" };
 
@@ -24,7 +26,22 @@ type AuthHistory = {
   steps: readonly AuthStep[];
 };
 
+const DecisionSchema = Schema.Struct({
+  step: Schema.Finite,
+  kind: Schema.Literal("decide"),
+  initial: Schema.String,
+  invalidLimit: Schema.String,
+  afterInvalid: Schema.String,
+  result: Schema.String,
+  secondDecision: Schema.String,
+  stored: Schema.String,
+  linked: Schema.Boolean,
+  effective: Schema.Boolean,
+  events: Schema.Array(Schema.String),
+});
+
 type AuthStepObs =
+  | typeof DecisionSchema.Type
   | { step: number; kind: "grant"; outcome: "ok" | "denied" }
   | { step: number; kind: "append"; outcome: "ok" | "idempotent" | "denied"; seq?: number }
   | { step: number; kind: "checkGrant"; hasGrant: boolean }
@@ -33,6 +50,7 @@ type AuthStepObs =
 
 const AuthStepObsArraySchema = Schema.Array(
   Schema.Union([
+    DecisionSchema,
     Schema.Struct({ step: Schema.Finite, kind: Schema.Literal("grant"), outcome: Schema.Literals(["ok", "denied"]) }),
     Schema.Struct({
       step: Schema.Finite,
@@ -52,6 +70,15 @@ const AuthStepObsArraySchema = Schema.Array(
 );
 
 const authStepArb: Arbitrary<AuthStep> = oneof(
+  {
+    weight: 2,
+    arbitrary: record({
+      kind: constant("decide" as const),
+      approve: constantFrom(true, false),
+      maxUses: constantFrom(null, 1, 2),
+      expiry: constantFrom("past" as const, "future" as const, "none" as const),
+    }),
+  },
   {
     weight: 3,
     arbitrary: record({
@@ -99,6 +126,34 @@ const isUsable = (grant: ModelGrant): boolean => {
   }
 
   return true;
+};
+
+const modelDecision = (
+  grants: ModelGrant[],
+  step: Extract<AuthStep, { kind: "decide" }>,
+  index: number,
+): AuthStepObs => {
+  const status = step.approve ? "approved" : "denied";
+
+  if (step.approve) {
+    grants.push({ active: true, maxUses: step.maxUses, usesCount: 0, expired: step.expiry === "past" });
+  }
+
+  return {
+    step: index,
+    kind: "decide",
+    initial: "open",
+    invalidLimit: "validation",
+    afterInvalid: "open",
+    result: status,
+    secondDecision: "validation",
+    stored: status,
+    linked: true,
+    effective: step.approve && step.expiry !== "past",
+    events: step.approve
+      ? ["permission_request.created", "grant.created", "permission_request.resolved"]
+      : ["permission_request.created", "permission_request.resolved"],
+  };
 };
 
 const runAuthModel = (plan: AuthHistory): readonly AuthStepObs[] => {
@@ -174,6 +229,11 @@ const runAuthModel = (plan: AuthHistory): readonly AuthStepObs[] => {
         }
 
         out.push({ step: i, kind: "revokeAll", count });
+        break;
+      }
+
+      case "decide": {
+        out.push(modelDecision(grants, step, i));
         break;
       }
 
@@ -329,12 +389,140 @@ const executeConcurrentResolveStep = async (
   };
 };
 
+const approvalTimes = {
+  past: { input: "2000-01-01T01:00:00+02:00", utc: "1999-12-31T23:00:00.000Z" },
+  future: { input: "2099-01-01T23:00:00-02:00", utc: "2099-01-02T01:00:00.000Z" },
+  none: { input: null, utc: null },
+};
+
+const attemptDecision = async (resolve: () => Promise<{ status: string }>): Promise<string> => {
+  try {
+    const result = await resolve();
+
+    return result.status;
+  } catch (error) {
+    if (error instanceof ValidationError) {
+      return "validation";
+    }
+
+    throw error;
+  }
+};
+
+const includesFields = (
+  actual: JsonObject | undefined,
+  fields: Readonly<Record<string, string | number | null>>,
+): boolean => actual !== undefined && Object.entries(fields).every(([key, value]) => actual[key] === value);
+
+const executeDecision = async (
+  ctx: AuthDriverContext,
+  step: Extract<AuthStep, { kind: "decide" }>,
+  index: number,
+): Promise<AuthStepObs> => {
+  const { service, adminA, agentA, channelId } = ctx;
+  const events: DomainEvent[] = [];
+
+  const stop = service.bus.subscribe((event) => {
+    events.push(event);
+  }, { orgId: ctx.orgA });
+
+  try {
+    const requestId = await service.createPermissionRequest(
+      agentA, "message:append", "channel", channelId, { purpose: index },
+    );
+
+    const readStatus = async () => {
+      const request = await service.getPermissionRequest(agentA, requestId);
+      const open = await service.listOpenPermissionRequests(adminA, agentA.actorId);
+
+      if (request === null || request.context.purpose !== index) {
+        return "missing request or context";
+      }
+
+      if (request.status === "open") {
+        return open.length === 1 && open[0]?.requestId === requestId && request.grantId === null &&
+          request.resolvedAt === null ? "open" : "inconsistent open request";
+      }
+
+      return open.length === 0 && request.resolvedAt !== null ? request.status : "inconsistent resolution";
+    };
+
+    const initial = await readStatus();
+
+    const invalidLimit = await attemptDecision(async () =>
+      service.resolvePermissionRequest(adminA, requestId, true, { maxUses: 0 }),
+    );
+
+    const afterInvalid = await readStatus();
+    const time = approvalTimes[step.expiry];
+
+    const result = await service.resolvePermissionRequest(adminA, requestId, step.approve, {
+      expiresAt: time.input,
+      maxUses: step.maxUses,
+    });
+
+    const secondDecision = await attemptDecision(async () =>
+      service.resolvePermissionRequest(adminA, requestId, !step.approve),
+    );
+
+    const stored = await readStatus();
+    const request = await service.getPermissionRequest(agentA, requestId);
+    const effective = await service.listActorEffectiveGrants(adminA, agentA.actorId);
+
+    const issued = effective.find(({ grantId }) => grantId === result.grantId);
+
+    const created = events.find(({ type }) => type === "permission_request.created")?.payload;
+    const grant = events.find(({ type }) => type === "grant.created")?.payload;
+    const resolved = events.find(({ type }) => type === "permission_request.resolved")?.payload;
+
+    const limits = { expiresAt: time.utc, maxUses: step.maxUses };
+    const resource = { actorId: agentA.actorId, resourceType: "channel", resourceId: channelId };
+    const issuedGrant = { ...limits, ...resource, capability: "message:append", grantId: result.grantId };
+
+    const linked = request?.grantId === result.grantId &&
+      includesFields(created, { ...resource, requestId, action: "message:append" }) &&
+      includesFields(resolved, {
+        ...limits, requestId, resolverActorId: adminA.actorId, status: result.status, grantId: result.grantId,
+      });
+
+    const matchesGrant = step.approve
+      ? result.grantId !== null && includesFields(grant, issuedGrant)
+      : result.grantId === null && grant === undefined;
+
+    const matchesListing = issued === undefined || includesFields(issued, {
+      ...issuedGrant, usesCount: 0, remainingUses: step.maxUses,
+    });
+
+    ctx.markReach(step.approve ? "request-approved" : "request-denied");
+
+    return {
+      step: index,
+      kind: "decide",
+      initial,
+      invalidLimit,
+      afterInvalid,
+      result: result.status,
+      secondDecision,
+      stored,
+      linked: linked && matchesGrant && matchesListing,
+      effective: issued !== undefined,
+      events: events.map(({ type }) => type),
+    };
+  } finally {
+    stop();
+  }
+};
+
 const executeAuthStep = async (
   ctx: AuthDriverContext,
   step: AuthStep,
   stepIndex: number,
 ): Promise<AuthStepObs> => {
   switch (step.kind) {
+    case "decide": {
+      return executeDecision(ctx, step, stepIndex);
+    }
+
     case "grant": {
       return executeGrantStep(ctx, step, stepIndex);
     }
@@ -386,11 +574,21 @@ const corruptAuthOutcomes = (trace: readonly Observation[]): Observation[] =>
     return { ...obs, value: updated };
   });
 
+// A fresh pair of orgs isolates each history on the same PGlite instance.
+let harness: ReturnType<typeof createServiceHarness> | undefined = undefined;
+
+afterAll(async () => {
+  const world = await harness;
+
+  await world?.service.dispose();
+  await world?.close();
+});
+
 oracleProperty({
   id: "ml-grants-and-permissions",
   law: {
     statement:
-      "For every grant, message append, idempotent retry, checkGrant, revokeAll, and concurrent permission resolution sequence: cross-org grantees are rejected; expiresAt honors timezone offsets; idempotent retries succeed without consuming a grant even after a maxUses=1 grant is exhausted; checkGrant returns false once exhausted; and concurrent permission request resolution succeeds at most once and mints at most one grant.",
+      "For every grant, message append, idempotent retry, checkGrant, revokeAll, and concurrent permission resolution sequence: cross-org grantees are rejected; expiresAt honors timezone offsets; idempotent retries succeed without consuming a grant even after a maxUses=1 grant is exhausted; checkGrant returns false once exhausted; invalid limits leave the request open, only approval emits a linked grant, and concurrent permission request resolution succeeds at most once and mints at most one grant.",
     authority: "docs/spec/authorization.md, docs/spec/errors.md",
     limits: "In-process PGlite driver; covers core grant lifecycle, expiry, exhaustion, idempotency, and concurrent resolution.",
   },
@@ -405,8 +603,42 @@ oracleProperty({
       "timezone-offset-expiry",
       "cross-org-grantee",
       "concurrent-permission-resolution",
+      "request-approved",
+      "request-denied",
     ],
     constructed: [
+      {
+        name: "a denied request stays closed and a new approval pays for two messages",
+        enters: ["request-approved", "request-denied"],
+        build: () => ({
+          steps: [
+            { kind: "decide", approve: false, maxUses: null, expiry: "none" },
+            { kind: "append", key: "k1" },
+            { kind: "decide", approve: true, maxUses: 2, expiry: "future" },
+            { kind: "append", key: "k1" },
+            { kind: "append", key: "k1" },
+            { kind: "checkGrant" },
+            { kind: "append", key: "k2" },
+            { kind: "checkGrant" },
+          ],
+        }),
+      },
+      {
+        name: "an expired approval stays recorded through bulk revocation",
+        enters: ["request-approved"],
+        build: () => ({
+          steps: [
+            { kind: "decide", approve: true, maxUses: 1, expiry: "past" },
+            { kind: "checkGrant" },
+            { kind: "append", key: "k1" },
+            { kind: "decide", approve: true, maxUses: null, expiry: "none" },
+            { kind: "append", key: "k1" },
+            { kind: "revokeAll" },
+            { kind: "revokeAll" },
+            { kind: "append", key: "k2" },
+          ],
+        }),
+      },
       {
         name: "idempotent replay succeeds after single-use grant is exhausted",
         enters: ["idempotent-replay-after-single-use-grant", "check-grant-after-exhaustion"],
@@ -450,59 +682,57 @@ oracleProperty({
   },
   model: (plan) => runAuthModel(plan),
   driver: async (plan, observe) => {
-    const { service, close } = await createServiceHarness();
+    harness ??= createServiceHarness();
 
-    try {
-      const orgA = await service.createOrg("OrgA");
-      const orgB = await service.createOrg("OrgB");
-      const adminAId = await service.createActor(orgA, "human", "adminA");
-      const agentAId = await service.createActor(orgA, "agent", "agentA");
-      const agentBId = await service.createActor(orgB, "agent", "agentB");
+    const { service } = await harness;
 
-      const adminA: Principal = {
-        actorId: adminAId,
-        orgId: orgA,
-        scopes: ["grant:create", "channel:create", "channel:admin", "message:append"],
-        provider: "oracle",
-      };
+    const orgA = await service.createOrg("OrgA");
+    const orgB = await service.createOrg("OrgB");
+    const adminAId = await service.createActor(orgA, "human", "adminA");
+    const agentAId = await service.createActor(orgA, "agent", "agentA");
+    const agentBId = await service.createActor(orgB, "agent", "agentB");
 
-      const agentA: Principal = {
-        actorId: agentAId,
-        orgId: orgA,
-        scopes: [],
-        provider: "oracle",
-      };
+    const adminA: Principal = {
+      actorId: adminAId,
+      orgId: orgA,
+      scopes: ["grant:create", "channel:create", "channel:admin", "message:append"],
+      provider: "oracle",
+    };
 
-      const channelId = await service.createChannel(adminA, "work", "public");
+    const agentA: Principal = {
+      actorId: agentAId,
+      orgId: orgA,
+      scopes: [],
+      provider: "oracle",
+    };
 
-      const ctx: AuthDriverContext = {
-        service,
-        orgA,
-        adminA,
-        agentA,
-        agentAId,
-        agentBId,
-        channelId,
-        markReach: (state) => {
-          observe("reach", state);
-        },
-        singleUseSpent: false,
-      };
+    const channelId = await service.createChannel(adminA, "work", "public");
 
-      const observed: AuthStepObs[] = [];
+    const ctx: AuthDriverContext = {
+      service,
+      orgA,
+      adminA,
+      agentA,
+      agentAId,
+      agentBId,
+      channelId,
+      markReach: (state) => {
+        observe("reach", state);
+      },
+      singleUseSpent: false,
+    };
 
-      for (let i = 0; i < plan.steps.length; i += 1) {
-        const step = plan.steps.at(i);
+    const observed: AuthStepObs[] = [];
 
-        if (step !== undefined) {
-          observed.push(await executeAuthStep(ctx, step, i));
-        }
+    for (let i = 0; i < plan.steps.length; i += 1) {
+      const step = plan.steps.at(i);
+
+      if (step !== undefined) {
+        observed.push(await executeAuthStep(ctx, step, i));
       }
-
-      observe("outcomes", observed);
-    } finally {
-      await close();
     }
+
+    observe("outcomes", observed);
   },
   check: (_plan, observations, expected) => {
     const actual = observations.find((o) => o.checkpoint === "outcomes")?.value;
@@ -510,6 +740,32 @@ oracleProperty({
     return differs("outcomes", "ml-grants-and-permissions", actual, expected) ?? pass;
   },
   calibrations: [
+    {
+      name: "rejects a grant event on denial",
+      law: "ml-grants-and-permissions",
+      history: { constructed: "a denied request stays closed and a new approval pays for two messages" },
+      corrupt: (trace) => trace.map((obs) => {
+        if (obs.checkpoint !== "outcomes") {
+          return obs;
+        }
+
+        const steps = Schema.decodeUnknownResult(AuthStepObsArraySchema)(obs.value);
+
+        if (Result.isFailure(steps)) {
+          return obs;
+        }
+
+        const first = steps.success.at(0);
+
+        if (first?.kind !== "decide") {
+          return obs;
+        }
+
+        const denied = { ...first, events: [...first.events, "grant.created"] };
+
+        return { ...obs, value: [denied, ...steps.success.slice(1)] };
+      }),
+    },
     {
       name: "rejects exhausted grant still reporting hasGrant=true",
       law: "ml-grants-and-permissions",

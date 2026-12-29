@@ -1248,6 +1248,28 @@ const grant = (
 
 const twice = (op: WriteOp): readonly WriteOp[] => [op, op];
 
+// Every ordered pair on one channel with a single remaining use. Retrying k0 afterwards
+// distinguishes a consumed grant from a delivered message and from a deleted stream.
+const writes = [
+  append("bot", 0, "k0"),
+  append("bot", 0, "k1", true),
+  { kind: "revokeAll" },
+  { kind: "editSeed", stream: 0, by: "bot" },
+  { kind: "redactSeed", stream: 0 },
+  { kind: "deleteChannel", stream: 0 },
+] satisfies WriteOp[];
+
+const describeWrite = (op: WriteOp): string => op.kind === "append" ? op.key : op.kind;
+
+export const writePairs = writes.flatMap((left) =>
+  writes.map((right) => ({
+    name: `one use: ${describeWrite(left)} and ${describeWrite(right)} then retry k0`,
+    history: {
+      rounds: [[grant(1, 0)], [left, right], [append("bot", 0, "k0")]],
+    } satisfies WriteHistory,
+  })),
+);
+
 export const constructedHistories = [
   {
     name: "four appends contend for one use across two channels",

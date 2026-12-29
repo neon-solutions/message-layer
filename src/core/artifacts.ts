@@ -2,6 +2,7 @@ import { Context, Effect, Layer } from "effect";
 import type { DbClient } from "../db.js";
 import { deriveStorageKey } from "../storage.js";
 import {
+  ARTIFACT_COLUMNS,
   ArtifactRowSchema,
   loadArtifactRow,
   mapArtifactRow,
@@ -271,8 +272,7 @@ const listArtifactsOp = (deps: ArtifactDeps) =>
     const includeDeleted = options.includeDeleted === true;
 
     const rows = yield* deps.db.queryRows(
-      `SELECT id,org_id,stream_id,stream_type,storage_kind,storage_key,filename,content_type,size,sha256,
-              created_by_actor_id,created_at,deleted,deleted_at,deleted_by_actor_id
+      `SELECT ${ARTIFACT_COLUMNS}
        FROM artifacts WHERE org_id=? AND stream_id=? ${includeDeleted ? "" : "AND deleted=0"}
        ORDER BY created_at ASC`,
       [principal.orgId, streamId],
