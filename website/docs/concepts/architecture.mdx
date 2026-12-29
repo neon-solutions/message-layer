@@ -66,7 +66,7 @@ Binary artifacts stay outside SQL rows. Core stores metadata (`filename`, `conte
 
 Internally, core services (`OrgService`, `ChannelService`, `MessageService`, `GrantService`, `PermissionRequestService`, `CommandService`, `ArtifactService`, `AuditService`, `ClientService`, `PrivacyService`) are composed with Effect v4 `Context.Service` layers and `effect/Schema` decoding at every HTTP and SQL boundary.
 
-At the package boundary, `MessageLayer` and `MessageLayerClient` expose standard TypeScript `Promise` APIs so consumers do not need Effect in their application code. If you already use Effect v4, you can compose `buildMessageLayerLive` and the individual service tags directly from `message-layer`.
+At the package boundary, `MessageLayer` and `MessageLayerClient` expose standard TypeScript `Promise` APIs so consumers do not need Effect in their application code. If you already use Effect v4, [`message-layer/sdk/effect`](/sdk/effect) has the client as an Effect service, and you can compose `buildMessageLayerLive` and the individual service tags directly from `message-layer`.
 
 ## Trade-offs to keep in mind
 

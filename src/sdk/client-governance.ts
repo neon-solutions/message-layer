@@ -1,5 +1,6 @@
-import { setTimeout as delay } from "node:timers/promises";
-import { Predicate, Schema } from "effect";
+import { Clock, Duration, Effect, Predicate, Schedule, Schema } from "effect";
+import { Base64 } from "effect/encoding";
+import { pageQuery } from "./client-query.js";
 import {
   ArtifactRecordSchema,
   AuditRowSchema,
@@ -9,7 +10,6 @@ import {
   RegisteredCommandSchema,
   ResolvePermissionRequestResultSchema,
 } from "./schemas.js";
-import { MessageLayerHttpError } from "./transport.js";
 import type { SdkTransport } from "./transport.js";
 import type {
   ArtifactRecord,
@@ -24,8 +24,14 @@ import type {
   RegisteredCommand,
   ResolveOptions,
   ResolvePermissionRequestResult,
-  WaitForPermissionResolutionOptions,
 } from "./types.js";
+
+export type WaitForPermissionResolutionOptions = {
+  /** How long to wait for an answer. Default 5 minutes. */
+  readonly timeout?: Duration.Input | undefined;
+  /** Default 2 seconds. */
+  readonly pollInterval?: Duration.Input | undefined;
+};
 
 const GrantIdResponseSchema = Schema.Struct({ grantId: Schema.String });
 const HasGrantResponseSchema = Schema.Struct({ hasGrant: Schema.Boolean });
@@ -44,251 +50,213 @@ const ArtifactsResponseSchema = Schema.Struct({ artifacts: Schema.Array(Artifact
 const AuditRowsResponseSchema = Schema.Struct({ rows: Schema.Array(AuditRowSchema) });
 const VersionsResponseSchema = Schema.Struct({ versions: Schema.Array(MessageVersionSchema) });
 
-export const createGrantOp = async (
-  transport: SdkTransport,
-  input: CreateGrantInput,
-): Promise<{ grantId: string }> =>
-  transport.requestJson("/v1/grants", GrantIdResponseSchema, {
-    method: "POST",
-    body: input,
-  });
+export const buildGrantOperations = <E>(transport: SdkTransport<E>) => ({
+  createGrant: (input: CreateGrantInput) =>
+    transport
+      .requestJson("/v1/grants", GrantIdResponseSchema, { method: "POST", body: input })
+      .pipe(
+        Effect.withSpan("message_layer.create_grant", {
+          attributes: { actorId: input.actorId, capability: input.capability },
+        }),
+      ),
 
-export const revokeGrantOp = async (transport: SdkTransport, grantId: string): Promise<void> =>
-  transport.requestVoid(`/v1/grants/${grantId}/revoke`, { method: "POST" });
+  revokeGrant: (grantId: string) =>
+    transport
+      .requestVoid(`/v1/grants/${grantId}/revoke`, { method: "POST" })
+      .pipe(Effect.withSpan("message_layer.revoke_grant", { attributes: { grantId } })),
 
-export const checkCapabilityOp = async (
-  transport: SdkTransport,
-  actorId: string,
-  capability: string,
-): Promise<boolean> => {
-  const result = await transport.requestJson(
-    `/v1/grants/check?actorId=${encodeURIComponent(actorId)}&capability=${encodeURIComponent(capability)}`,
-    HasGrantResponseSchema,
-  );
+  checkCapability: (actorId: string, capability: string) =>
+    transport
+      .requestJson(
+        `/v1/grants/check?actorId=${encodeURIComponent(actorId)}&capability=${encodeURIComponent(capability)}`,
+        HasGrantResponseSchema,
+      )
+      .pipe(
+        Effect.map((result) => result.hasGrant),
+        Effect.withSpan("message_layer.check_capability", { attributes: { actorId, capability } }),
+      ),
+});
 
-  return result.hasGrant;
-};
-
-export const createPermissionRequestOp = async (
-  transport: SdkTransport,
-  input: CreatePermissionRequestInput,
-): Promise<{ requestId: string }> =>
-  transport.requestJson("/v1/permission-requests", RequestIdResponseSchema, {
-    method: "POST",
-    body: {
-      action: input.action,
-      resourceType: input.resourceType,
-      resourceId: input.resourceId,
-      context: input.context ?? {},
-    },
-  });
-
-export const listPermissionRequestsOp = async (
-  transport: SdkTransport,
-  actorId?: string,
-): Promise<PermissionRequest[]> => {
-  const query =
-    actorId !== undefined && actorId.length > 0 ? `?actorId=${encodeURIComponent(actorId)}` : "";
-
-  const result = await transport.requestJson(
-    `/v1/permission-requests${query}`,
-    RequestsResponseSchema,
-  );
-
-  return [...result.requests];
-};
-
-export const getPermissionRequestOp = async (
-  transport: SdkTransport,
-  requestId: string,
-): Promise<PermissionRequestRecord | null> => {
-  try {
-    const result = await transport.requestJson(
-      `/v1/permission-requests/${requestId}`,
-      RequestRecordResponseSchema,
+export const buildPermissionRequestOperations = <E>(transport: SdkTransport<E>) => {
+  const getPermissionRequest = (requestId: string) =>
+    transport.findJson(`/v1/permission-requests/${requestId}`, RequestRecordResponseSchema).pipe(
+      Effect.map((result): PermissionRequestRecord | null => result?.request ?? null),
+      Effect.withSpan("message_layer.get_permission_request", { attributes: { requestId } }),
     );
 
-    return result.request;
-  } catch (error) {
-    if (error instanceof MessageLayerHttpError && error.status === 404) {
-      return null;
-    }
+  return {
+    createPermissionRequest: (input: CreatePermissionRequestInput) =>
+      transport
+        .requestJson("/v1/permission-requests", RequestIdResponseSchema, {
+          method: "POST",
+          body: {
+            action: input.action,
+            resourceType: input.resourceType,
+            resourceId: input.resourceId,
+            context: input.context ?? {},
+          },
+        })
+        .pipe(
+          Effect.withSpan("message_layer.create_permission_request", {
+            attributes: { action: input.action, resourceType: input.resourceType },
+          }),
+        ),
 
-    throw error;
-  }
-};
+    listPermissionRequests: (actorId?: string) => {
+      const query =
+        actorId !== undefined && actorId.length > 0
+          ? `?actorId=${encodeURIComponent(actorId)}`
+          : "";
 
-export const resolvePermissionRequestOp = async (
-  transport: SdkTransport,
-  requestId: string,
-  approve: boolean,
-  options?: ResolveOptions,
-): Promise<ResolvePermissionRequestResult> =>
-  transport.requestJson(
-    `/v1/permission-requests/${requestId}/resolve`,
-    ResolvePermissionRequestResultSchema,
-    {
-      method: "POST",
-      body: {
-        approve,
-        notes: options?.notes ?? (approve ? "approved" : "denied"),
-        expiresAt: options?.expiresAt ?? null,
-        maxUses: options?.maxUses ?? null,
+      return transport.requestJson(`/v1/permission-requests${query}`, RequestsResponseSchema).pipe(
+        Effect.map((result): PermissionRequest[] => [...result.requests]),
+        Effect.withSpan("message_layer.list_permission_requests"),
+      );
+    },
+
+    /** Null when the request does not exist. */
+    getPermissionRequest,
+
+    resolvePermissionRequest: (requestId: string, approve: boolean, options?: ResolveOptions) =>
+      transport
+        .requestJson(
+          `/v1/permission-requests/${requestId}/resolve`,
+          ResolvePermissionRequestResultSchema,
+          {
+            method: "POST",
+            body: {
+              approve,
+              notes: options?.notes ?? (approve ? "approved" : "denied"),
+              expiresAt: options?.expiresAt ?? null,
+              maxUses: options?.maxUses ?? null,
+            },
+          },
+        )
+        .pipe(
+          Effect.map((result): ResolvePermissionRequestResult => result),
+          Effect.withSpan("message_layer.resolve_permission_request", {
+            attributes: { requestId, approve },
+          }),
+        ),
+
+    /**
+     * Asks until somebody answers. It returns `open` when nobody did within `timeout`, and `denied`
+     * for a request that does not exist.
+     */
+    waitForPermissionResolution: Effect.fn("message_layer.wait_for_permission_resolution")(
+      function* (requestId: string, options: WaitForPermissionResolutionOptions = {}) {
+        const start = yield* Clock.currentTimeMillis;
+        const deadline = start + Duration.toMillis(options.timeout ?? "5 minutes");
+
+        return yield* getPermissionRequest(requestId).pipe(
+          Effect.map((request) => request?.status ?? "denied"),
+          Effect.repeat({
+            while: (status) =>
+              Effect.map(Clock.currentTimeMillis, (now) => status === "open" && now < deadline),
+            schedule: Schedule.spaced(options.pollInterval ?? "2 seconds"),
+          }),
+        );
       },
-    },
-  );
-
-export const waitForPermissionResolutionOp = async (
-  transport: SdkTransport,
-  requestId: string,
-  options?: WaitForPermissionResolutionOptions,
-): Promise<"open" | "approved" | "denied"> => {
-  const timeoutMs = options?.timeoutMs ?? 300_000;
-  const pollIntervalMs = options?.pollIntervalMs ?? 2000;
-  const deadline = Date.now() + timeoutMs;
-
-  const poll = async (): Promise<"open" | "approved" | "denied"> => {
-    if (options?.signal?.aborted === true) {
-      throw new Error("waitForPermissionResolution aborted");
-    }
-
-    const request = await getPermissionRequestOp(transport, requestId);
-
-    if (request === null) {
-      return "denied";
-    }
-
-    if (request.status === "approved" || request.status === "denied") {
-      return request.status;
-    }
-
-    if (Date.now() >= deadline) {
-      return "open";
-    }
-
-    try {
-      await delay(pollIntervalMs, undefined, { signal: options?.signal });
-    } catch {
-      throw new Error("waitForPermissionResolution aborted");
-    }
-
-    return poll();
+    ),
   };
-
-  return poll();
 };
 
-export const registerCommandOp = async (
-  transport: SdkTransport,
-  input: RegisterCommandInput,
-): Promise<{ commandId: string; requestId: string }> =>
-  transport.requestJson("/v1/commands", RegisterCommandResponseSchema, {
-    method: "POST",
-    body: {
-      name: input.name,
-      description: input.description,
-      argsSchema: input.argsSchema ?? {},
-      channelId: input.channelId ?? null,
-    },
-  });
+export const buildCommandOperations = <E>(transport: SdkTransport<E>) => ({
+  registerCommand: (input: RegisterCommandInput) =>
+    transport
+      .requestJson("/v1/commands", RegisterCommandResponseSchema, {
+        method: "POST",
+        body: {
+          name: input.name,
+          description: input.description,
+          argsSchema: input.argsSchema ?? {},
+          channelId: input.channelId ?? null,
+        },
+      })
+      .pipe(
+        Effect.withSpan("message_layer.register_command", { attributes: { name: input.name } }),
+      ),
 
-export const listCommandsOp = async (
-  transport: SdkTransport,
-  channelId?: string | null,
-): Promise<RegisteredCommand[]> => {
-  const query =
-    channelId !== undefined && channelId !== null && channelId.length > 0
-      ? `?channelId=${encodeURIComponent(channelId)}`
-      : "";
+  listCommands: (channelId?: string | null) => {
+    const query =
+      channelId !== undefined && channelId !== null && channelId.length > 0
+        ? `?channelId=${encodeURIComponent(channelId)}`
+        : "";
 
-  const result = await transport.requestJson(`/v1/commands${query}`, CommandsResponseSchema);
+    return transport.requestJson(`/v1/commands${query}`, CommandsResponseSchema).pipe(
+      Effect.map((result): RegisteredCommand[] => [...result.commands]),
+      Effect.withSpan("message_layer.list_commands"),
+    );
+  },
 
-  return [...result.commands];
-};
+  deleteCommand: (commandId: string) =>
+    transport
+      .requestVoid(`/v1/commands/${commandId}`, { method: "DELETE" })
+      .pipe(Effect.withSpan("message_layer.delete_command", { attributes: { commandId } })),
+});
 
-export const deleteCommandOp = async (transport: SdkTransport, commandId: string): Promise<void> =>
-  transport.requestVoid(`/v1/commands/${commandId}`, { method: "DELETE" });
+export const buildRecordOperations = <E>(transport: SdkTransport<E>) => ({
+  registerArtifact: (input: RegisterArtifactInput) =>
+    transport
+      .requestJson("/v1/artifacts", ArtifactResponseSchema, {
+        method: "POST",
+        body: {
+          streamId: input.streamId,
+          streamType: input.streamType,
+          filename: input.filename,
+          contentType: input.contentType,
+          contentBase64: Predicate.isString(input.content)
+            ? input.content
+            : Base64.encode(input.content),
+          sha256: input.sha256,
+        },
+      })
+      .pipe(
+        Effect.map((result): ArtifactRecord => result.artifact),
+        Effect.withSpan("message_layer.register_artifact", {
+          attributes: { streamId: input.streamId, contentType: input.contentType },
+        }),
+      ),
 
-export const registerArtifactOp = async (
-  transport: SdkTransport,
-  input: RegisterArtifactInput,
-): Promise<ArtifactRecord> => {
-  const contentBase64 = Predicate.isString(input.content)
-    ? input.content
-    : Buffer.from(input.content).toString("base64");
+  listStreamArtifacts: (streamId: string) =>
+    transport.requestJson(`/v1/streams/${streamId}/artifacts`, ArtifactsResponseSchema).pipe(
+      Effect.map((result): ArtifactRecord[] => [...result.artifacts]),
+      Effect.withSpan("message_layer.list_stream_artifacts", { attributes: { streamId } }),
+    ),
 
-  const result = await transport.requestJson("/v1/artifacts", ArtifactResponseSchema, {
-    method: "POST",
-    body: {
-      streamId: input.streamId,
-      streamType: input.streamType,
-      filename: input.filename,
-      contentType: input.contentType,
-      contentBase64,
-      sha256: input.sha256,
-    },
-  });
+  fetchAuditRows: (options?: { readonly actorId?: string; readonly limit?: number }) => {
+    const params = new URLSearchParams();
 
-  return result.artifact;
-};
+    if (options?.actorId !== undefined && options.actorId.length > 0) {
+      params.set("actorId", options.actorId);
+    }
 
-export const listStreamArtifactsOp = async (
-  transport: SdkTransport,
-  streamId: string,
-): Promise<ArtifactRecord[]> => {
-  const result = await transport.requestJson(
-    `/v1/streams/${streamId}/artifacts`,
-    ArtifactsResponseSchema,
-  );
+    if (options?.limit !== undefined && options.limit > 0) {
+      params.set("limit", String(options.limit));
+    }
 
-  return [...result.artifacts];
-};
+    const qs = params.toString();
 
-export const fetchAuditRowsOp = async (
-  transport: SdkTransport,
-  options?: { readonly actorId?: string; readonly limit?: number },
-): Promise<AuditRow[]> => {
-  const params = new URLSearchParams();
+    return transport
+      .requestJson(`/v1/audit/rows${qs.length > 0 ? `?${qs}` : ""}`, AuditRowsResponseSchema)
+      .pipe(
+        Effect.map((result): AuditRow[] => [...result.rows]),
+        Effect.withSpan("message_layer.fetch_audit_rows"),
+      );
+  },
 
-  if (options?.actorId !== undefined && options.actorId.length > 0) {
-    params.set("actorId", options.actorId);
-  }
-
-  if (options?.limit !== undefined && options.limit > 0) {
-    params.set("limit", String(options.limit));
-  }
-
-  const qs = params.toString();
-
-  const result = await transport.requestJson(
-    `/v1/audit/rows${qs.length > 0 ? `?${qs}` : ""}`,
-    AuditRowsResponseSchema,
-  );
-
-  return [...result.rows];
-};
-
-export const fetchMessageVersionsOp = async (
-  transport: SdkTransport,
-  messageId: string,
-  options?: { readonly afterSeq?: number; readonly limit?: number },
-): Promise<MessageVersion[]> => {
-  const params = new URLSearchParams();
-
-  if (options?.afterSeq !== undefined) {
-    params.set("afterSeq", String(options.afterSeq));
-  }
-
-  if (options?.limit !== undefined) {
-    params.set("limit", String(options.limit));
-  }
-
-  const qs = params.toString();
-
-  const result = await transport.requestJson(
-    `/v1/audit/messages/${messageId}/versions${qs.length > 0 ? `?${qs}` : ""}`,
-    VersionsResponseSchema,
-  );
-
-  return [...result.versions];
-};
+  /** What the message said before each edit, oldest first. */
+  fetchMessageVersions: (
+    messageId: string,
+    options: { readonly afterSeq?: number; readonly limit?: number } = {},
+  ) =>
+    transport
+      .requestJson(
+        `/v1/audit/messages/${messageId}/versions${pageQuery(options)}`,
+        VersionsResponseSchema,
+      )
+      .pipe(
+        Effect.map((result): MessageVersion[] => [...result.versions]),
+        Effect.withSpan("message_layer.fetch_message_versions", { attributes: { messageId } }),
+      ),
+});

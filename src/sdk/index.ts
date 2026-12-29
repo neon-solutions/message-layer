@@ -1,59 +1,10 @@
-import {
-  checkCapabilityOp,
-  createGrantOp,
-  createPermissionRequestOp,
-  deleteCommandOp,
-  fetchAuditRowsOp,
-  fetchMessageVersionsOp,
-  getPermissionRequestOp,
-  listCommandsOp,
-  listPermissionRequestsOp,
-  listStreamArtifactsOp,
-  registerArtifactOp,
-  registerCommandOp,
-  resolvePermissionRequestOp,
-  revokeGrantOp,
-  waitForPermissionResolutionOp,
-} from "./client-governance.js";
-import {
-  createWebhookSubscriptionOp,
-  getMemoryUnit,
-  listMemoryUnits,
-  listPromotedMemoryUnits,
-  listWebhookSubscriptionsOp,
-  promoteMemoryUnit,
-  searchEntities,
-  searchMemoryUnits,
-  setWebhookSubscriptionEnabledOp,
-  suggestEntities,
-} from "./client-plugins.js";
-import { getUnreadSummaryOp, queryMessagesOp } from "./client-query.js";
-import {
-  addChannelMemberOp,
-  appendMessageOp,
-  createActorOp,
-  createChannelOp,
-  createOrgOp,
-  createThreadOp,
-  deleteChannelOp,
-  deleteOrgOp,
-  getCursorOp,
-  listActorGrantsOp,
-  listActorsOp,
-  listChannelMembersOp,
-  listChannelsOp,
-  listMembersOp,
-  listMessagesOp,
-  listStreamEventsOp,
-  listThreadsOp,
-  editMessageOp,
-  redactMessageOp,
-  removeChannelMemberOp,
-  revokeAllGrantsForActorOp,
-  updateCursorOp,
-} from "./client-streams.js";
-import { SdkTransport } from "./transport.js";
-import type { SubscribeOptions } from "./transport.js";
+import { Effect, ManagedRuntime, Redacted, Result } from "effect";
+import type { Operations } from "./operations.js";
+import { PromiseOperations, toPromiseError } from "./promise.js";
+import type { PromiseClientFailure, RefusedRequest } from "./promise.js";
+import { buildConnection } from "./transport.js";
+import { openSubscription, webSocketUrl } from "./websocket.js";
+import type { SubscribeOptions } from "./websocket.js";
 import type {
   Actor,
   AppendMessageInput,
@@ -73,6 +24,7 @@ import type {
   OrgMember,
   PermissionRequest,
   PermissionRequestRecord,
+  Principal,
   QueryMessagesOptions,
   QueryMessagesResult,
   RegisterArtifactInput,
@@ -144,25 +96,66 @@ export type {
   WebhookSubscriptionInput,
 } from "./types.js";
 
-export { MessageLayerHttpError } from "./transport.js";
+export { MessageLayerHttpError } from "./promise.js";
 
 export { parseWebhookDeliveryEnvelope, verifyWebhookSignature } from "./webhooks.js";
 
 export class MessageLayerClient {
-  private readonly transport: SdkTransport;
+  /** Nothing in it has to be closed. */
+  private readonly runtime: ManagedRuntime.ManagedRuntime<PromiseOperations, never>;
+  private readonly socket: {
+    readonly baseUrl: string;
+    readonly principal: Principal | undefined;
+    readonly params: Readonly<Record<string, string>>;
+  };
 
   constructor(options: MessageLayerClientOptions) {
-    this.transport = new SdkTransport(options);
+    const connection = buildConnection({
+      ...options,
+      apiKey: options.apiKey === undefined ? undefined : Redacted.make(options.apiKey),
+    });
+
+    this.runtime = ManagedRuntime.make(PromiseOperations.layer(connection, options.fetch));
+
+    this.socket = {
+      baseUrl: connection.baseUrl,
+      principal: connection.principal,
+      params:
+        connection.apiKey === undefined
+          ? {}
+          : { [connection.apiKeyHeader]: Redacted.value(connection.apiKey) },
+    };
+  }
+
+  private async run<A>(
+    use: (operations: Operations<RefusedRequest>) => Effect.Effect<A, PromiseClientFailure>,
+    signal?: AbortSignal,
+  ): Promise<A> {
+    const result = await this.runtime.runPromise(
+      PromiseOperations.pipe(
+        Effect.flatMap(use),
+        Effect.result,
+        // Nobody reads these spans, and a browser may refuse to send their headers.
+        Effect.withTracerEnabled(false),
+      ),
+      { signal },
+    );
+
+    if (Result.isFailure(result)) {
+      throw toPromiseError(result.failure);
+    }
+
+    return result.success;
   }
 
   /** Unauthenticated — no principal required. */
   async createOrg(name: string): Promise<{ orgId: string }> {
-    return createOrgOp(this.transport, name);
+    return this.run((sdk) => sdk.createOrg(name));
   }
 
   /** Requires `org:admin`. */
   async deleteOrg(orgId: string): Promise<void> {
-    await deleteOrgOp(this.transport, orgId);
+    await this.run((sdk) => sdk.deleteOrg(orgId));
   }
 
   /** Unauthenticated — no principal required. */
@@ -171,57 +164,57 @@ export class MessageLayerClient {
     readonly displayName: string;
     readonly actorType: "human" | "agent" | "app";
   }): Promise<{ actorId: string }> {
-    return createActorOp(this.transport, input);
+    return this.run((sdk) => sdk.createActor(input));
   }
 
   async listActors(): Promise<Actor[]> {
-    return listActorsOp(this.transport);
+    return this.run((sdk) => sdk.listActors());
   }
 
   async revokeAllGrantsForActor(
     actorId: string,
     reason?: string,
   ): Promise<{ revokedGrantIds: string[] }> {
-    return revokeAllGrantsForActorOp(this.transport, actorId, reason);
+    return this.run((sdk) => sdk.revokeAllGrantsForActor(actorId, reason));
   }
 
   async listActorGrants(actorId: string): Promise<GrantRecord[]> {
-    return listActorGrantsOp(this.transport, actorId);
+    return this.run((sdk) => sdk.listActorGrants(actorId));
   }
 
   async listMembers(): Promise<OrgMember[]> {
-    return listMembersOp(this.transport);
+    return this.run((sdk) => sdk.listMembers());
   }
 
   async listChannels(): Promise<Channel[]> {
-    return listChannelsOp(this.transport);
+    return this.run((sdk) => sdk.listChannels());
   }
 
   async createChannel(
     name: string,
     visibility: "public" | "private" = "public",
   ): Promise<{ channelId: string }> {
-    return createChannelOp(this.transport, name, visibility);
+    return this.run((sdk) => sdk.createChannel(name, visibility));
   }
 
   async deleteChannel(channelId: string): Promise<void> {
-    await deleteChannelOp(this.transport, channelId);
+    await this.run((sdk) => sdk.deleteChannel(channelId));
   }
 
   async addChannelMember(channelId: string, actorId: string, role = "member"): Promise<void> {
-    await addChannelMemberOp(this.transport, channelId, actorId, role);
+    await this.run((sdk) => sdk.addChannelMember(channelId, actorId, role));
   }
 
   async removeChannelMember(channelId: string, actorId: string): Promise<void> {
-    await removeChannelMemberOp(this.transport, channelId, actorId);
+    await this.run((sdk) => sdk.removeChannelMember(channelId, actorId));
   }
 
   async listChannelMembers(channelId: string): Promise<ChannelMember[]> {
-    return listChannelMembersOp(this.transport, channelId);
+    return this.run((sdk) => sdk.listChannelMembers(channelId));
   }
 
   async listThreads(channelId: string): Promise<Thread[]> {
-    return listThreadsOp(this.transport, channelId);
+    return this.run((sdk) => sdk.listThreads(channelId));
   }
 
   async createThread(
@@ -229,41 +222,41 @@ export class MessageLayerClient {
     parentMessageId: string,
     visibility: "public" | "private" = "public",
   ): Promise<{ threadId: string }> {
-    return createThreadOp(this.transport, channelId, parentMessageId, visibility);
+    return this.run((sdk) => sdk.createThread(channelId, parentMessageId, visibility));
   }
 
   async appendMessage(input: AppendMessageInput): Promise<AppendMessageResult> {
-    return appendMessageOp(this.transport, input);
+    return this.run((sdk) => sdk.appendMessage(input));
   }
 
   async listMessages(
     streamId: string,
     options?: { readonly afterSeq?: number; readonly limit?: number },
   ): Promise<MessageRecord[]> {
-    return listMessagesOp(this.transport, streamId, options);
+    return this.run((sdk) => sdk.listMessages(streamId, options));
   }
 
   async queryMessages(options?: QueryMessagesOptions): Promise<QueryMessagesResult> {
-    return queryMessagesOp(this.transport, options);
+    return this.run((sdk) => sdk.queryMessages(options));
   }
 
   async getUnreadSummary(options?: UnreadSummaryOptions): Promise<UnreadSummaryResult> {
-    return getUnreadSummaryOp(this.transport, options);
+    return this.run((sdk) => sdk.getUnreadSummary(options));
   }
 
   async listStreamEvents(
     streamId: string,
     options?: { readonly fromSeq?: number },
   ): Promise<StreamEvent[]> {
-    return listStreamEventsOp(this.transport, streamId, options);
+    return this.run((sdk) => sdk.listStreamEvents(streamId, options));
   }
 
   async editMessage(messageId: string, parts: AppendMessageInput["parts"]): Promise<void> {
-    await editMessageOp(this.transport, messageId, parts);
+    await this.run((sdk) => sdk.editMessage(messageId, parts));
   }
 
   async redactMessage(messageId: string, reason?: string): Promise<void> {
-    await redactMessageOp(this.transport, messageId, reason);
+    await this.run((sdk) => sdk.redactMessage(messageId, reason));
   }
 
   async updateCursor(
@@ -271,39 +264,39 @@ export class MessageLayerClient {
     lastSeenSeq: number,
     lastAckSeq = lastSeenSeq,
   ): Promise<void> {
-    await updateCursorOp(this.transport, streamId, lastSeenSeq, lastAckSeq);
+    await this.run((sdk) => sdk.updateCursor(streamId, lastSeenSeq, lastAckSeq));
   }
 
   async getCursor(
     streamId: string,
   ): Promise<{ lastSeenSeq: number; lastAckSeq: number; updatedAt: string } | null> {
-    return getCursorOp(this.transport, streamId);
+    return this.run((sdk) => sdk.getCursor(streamId));
   }
 
   async createGrant(input: CreateGrantInput): Promise<{ grantId: string }> {
-    return createGrantOp(this.transport, input);
+    return this.run((sdk) => sdk.createGrant(input));
   }
 
   async revokeGrant(grantId: string): Promise<void> {
-    await revokeGrantOp(this.transport, grantId);
+    await this.run((sdk) => sdk.revokeGrant(grantId));
   }
 
   async checkCapability(actorId: string, capability: string): Promise<boolean> {
-    return checkCapabilityOp(this.transport, actorId, capability);
+    return this.run((sdk) => sdk.checkCapability(actorId, capability));
   }
 
   async createPermissionRequest(
     input: CreatePermissionRequestInput,
   ): Promise<{ requestId: string }> {
-    return createPermissionRequestOp(this.transport, input);
+    return this.run((sdk) => sdk.createPermissionRequest(input));
   }
 
   async listPermissionRequests(actorId?: string): Promise<PermissionRequest[]> {
-    return listPermissionRequestsOp(this.transport, actorId);
+    return this.run((sdk) => sdk.listPermissionRequests(actorId));
   }
 
   async getPermissionRequest(requestId: string): Promise<PermissionRequestRecord | null> {
-    return getPermissionRequestOp(this.transport, requestId);
+    return this.run((sdk) => sdk.getPermissionRequest(requestId));
   }
 
   async resolvePermissionRequest(
@@ -311,43 +304,59 @@ export class MessageLayerClient {
     approve: boolean,
     options?: ResolveOptions,
   ): Promise<ResolvePermissionRequestResult> {
-    return resolvePermissionRequestOp(this.transport, requestId, approve, options);
+    return this.run((sdk) => sdk.resolvePermissionRequest(requestId, approve, options));
   }
 
   async waitForPermissionResolution(
     requestId: string,
     options?: WaitForPermissionResolutionOptions,
   ): Promise<"open" | "approved" | "denied"> {
-    return waitForPermissionResolutionOp(this.transport, requestId, options);
+    const { signal, timeoutMs, pollIntervalMs } = options ?? {};
+
+    const resolution = this.run(
+      (sdk) => sdk.waitForPermissionResolution(requestId, {
+        timeout: timeoutMs,
+        pollInterval: pollIntervalMs,
+      }),
+      signal,
+    );
+
+    try {
+      return await resolution;
+    } catch (error) {
+      throw signal?.aborted === true
+        ? new Error("waitForPermissionResolution aborted", { cause: error })
+        : error;
+    }
   }
 
   async registerCommand(
     input: RegisterCommandInput,
   ): Promise<{ commandId: string; requestId: string }> {
-    return registerCommandOp(this.transport, input);
+    return this.run((sdk) => sdk.registerCommand(input));
   }
 
   async listCommands(channelId?: string | null): Promise<RegisteredCommand[]> {
-    return listCommandsOp(this.transport, channelId);
+    return this.run((sdk) => sdk.listCommands(channelId));
   }
 
   async deleteCommand(commandId: string): Promise<void> {
-    await deleteCommandOp(this.transport, commandId);
+    await this.run((sdk) => sdk.deleteCommand(commandId));
   }
 
   async registerArtifact(input: RegisterArtifactInput): Promise<ArtifactRecord> {
-    return registerArtifactOp(this.transport, input);
+    return this.run((sdk) => sdk.registerArtifact(input));
   }
 
   async listStreamArtifacts(streamId: string): Promise<ArtifactRecord[]> {
-    return listStreamArtifactsOp(this.transport, streamId);
+    return this.run((sdk) => sdk.listStreamArtifacts(streamId));
   }
 
   async fetchAuditRows(options?: {
     readonly actorId?: string;
     readonly limit?: number;
   }): Promise<AuditRow[]> {
-    return fetchAuditRowsOp(this.transport, options);
+    return this.run((sdk) => sdk.fetchAuditRows(options));
   }
 
   /** What the message said before each edit, oldest first. */
@@ -355,30 +364,30 @@ export class MessageLayerClient {
     messageId: string,
     options?: { readonly afterSeq?: number; readonly limit?: number },
   ): Promise<MessageVersion[]> {
-    return fetchMessageVersionsOp(this.transport, messageId, options);
+    return this.run((sdk) => sdk.fetchMessageVersions(messageId, options));
   }
 
   async listMemory(streamId: string): Promise<MemoryUnit[]> {
-    return listMemoryUnits(this.transport, streamId);
+    return this.run((sdk) => sdk.listMemory(streamId));
   }
 
   async listPromotedMemory(): Promise<MemoryUnit[]> {
-    return listPromotedMemoryUnits(this.transport);
+    return this.run((sdk) => sdk.listPromotedMemory());
   }
 
   async searchMemory(
     query: string,
     options?: { readonly streamId?: string; readonly limit?: number },
   ): Promise<{ query: string; hits: MemoryHit[]; degraded: boolean }> {
-    return searchMemoryUnits(this.transport, query, options);
+    return this.run((sdk) => sdk.searchMemory(query, options));
   }
 
   async getMemory(memoryId: string): Promise<MemoryUnit> {
-    return getMemoryUnit(this.transport, memoryId);
+    return this.run((sdk) => sdk.getMemory(memoryId));
   }
 
   async promoteMemory(memoryId: string, summary?: string): Promise<MemoryUnit> {
-    return promoteMemoryUnit(this.transport, memoryId, summary);
+    return this.run((sdk) => sdk.promoteMemory(memoryId, summary));
   }
 
   async search(
@@ -390,31 +399,35 @@ export class MessageLayerClient {
       readonly limit?: number;
     },
   ): Promise<{ query: string; hits: SearchHit[]; degraded: boolean }> {
-    return searchEntities(this.transport, query, options);
+    return this.run((sdk) => sdk.search(query, options));
   }
 
   async searchSuggest(
     query: string,
     options?: { readonly limit?: number },
   ): Promise<{ query: string; suggestions: SearchSuggestion[] }> {
-    return suggestEntities(this.transport, query, options);
+    return this.run((sdk) => sdk.searchSuggest(query, options));
   }
 
   async listWebhookSubscriptions(): Promise<WebhookSubscription[]> {
-    return listWebhookSubscriptionsOp(this.transport);
+    return this.run((sdk) => sdk.listWebhookSubscriptions());
   }
 
   async createWebhookSubscription(
     input: WebhookSubscriptionInput,
   ): Promise<{ subscriptionId: string }> {
-    return createWebhookSubscriptionOp(this.transport, input);
+    const secret = input.secret === undefined ? undefined : Redacted.make(input.secret);
+
+    return this.run((sdk) => sdk.createWebhookSubscription({ ...input, secret }));
   }
 
   async setWebhookSubscriptionEnabled(subscriptionId: string, enabled: boolean): Promise<void> {
-    await setWebhookSubscriptionEnabledOp(this.transport, subscriptionId, enabled);
+    await this.run((sdk) => sdk.setWebhookSubscriptionEnabled(subscriptionId, enabled));
   }
 
   subscribe(streamId: string, options: SubscribeOptions): WebSocketHandle {
-    return this.transport.subscribe(streamId, options);
+    const { baseUrl, principal, params } = this.socket;
+
+    return openSubscription(webSocketUrl(baseUrl, principal, params), streamId, options);
   }
 }

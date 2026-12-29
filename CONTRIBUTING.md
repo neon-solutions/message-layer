@@ -89,7 +89,7 @@ src/
   config.ts             Env → ServerConfig parsing
   server-runtime.ts     startServer() — composes DB, service, HTTP, WS, plugins
   server.ts             CLI entry point
-  sdk/                  HTTP client SDK (exported as message-layer/sdk)
+  sdk/                  HTTP client SDK: index.ts is message-layer/sdk, effect.ts is message-layer/sdk/effect
   agent-kernel/         Pi coding-agent integration (exported as message-layer/agent-kernel)
 
 tests/
@@ -147,6 +147,7 @@ website/                Blume documentation site (guides, SDK, API reference and
 
 If you add a new HTTP endpoint that should be accessible from the SDK:
 
-1. Add the method to `MessageLayerClient` in `src/sdk/index.ts`.
-2. Export any new public types from the same file.
-3. Document the method in `website/docs/sdk/` and rebuild: `pnpm run build`.
+1. Add the operation to the matching `build*Operations` in `src/sdk/client-*.ts`. The Effect client in `src/sdk/effect.ts` has it from there.
+2. Add the Promise method to `MessageLayerClient` in `src/sdk/index.ts`.
+3. Export any new public types from `src/sdk/index.ts`.
+4. Document the method in `website/docs/sdk/` and rebuild: `pnpm run build`.
