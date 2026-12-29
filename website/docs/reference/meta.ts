@@ -11,5 +11,6 @@ export default defineMeta({
     "artifacts-and-audit",
     "websocket",
     "mcp",
+    "cli",
   ],
 });

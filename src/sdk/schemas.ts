@@ -282,6 +282,8 @@ export const AppendMessageWireResponseSchema = Schema.Struct({
 
 export const WebSocketEventSchema = Schema.Struct({
   type: Schema.String,
+  orgId: Schema.String,
+  streamId: NullableString,
   payload: JsonRecordSchema,
   streamSeq: NullableFinite,
   createdAt: Schema.String,

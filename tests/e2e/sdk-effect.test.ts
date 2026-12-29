@@ -461,7 +461,14 @@ describe("subscriptions of the Effect client", () => {
   const eventFrame = (streamSeq: number) =>
     JSON.stringify({
       type: "event",
-      event: { type: "message.appended", payload: {}, streamSeq, createdAt: "now" },
+      event: {
+        type: "message.appended",
+        orgId: "org",
+        streamId: "chn",
+        payload: {},
+        streamSeq,
+        createdAt: "now",
+      },
     });
 
   const collect = (channelId: string, options?: { readonly fromSeq: number }) =>

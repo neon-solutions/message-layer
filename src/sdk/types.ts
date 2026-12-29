@@ -276,6 +276,8 @@ export type RegisterArtifactInput = {
 
 export type WebSocketEvent = {
   readonly type: string;
+  readonly orgId: string;
+  readonly streamId: string | null;
   readonly payload: JsonObject;
   readonly streamSeq: number | null;
   readonly createdAt: string;
