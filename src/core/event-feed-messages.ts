@@ -147,8 +147,8 @@ const TextPartRowSchema = Schema.Struct({
 });
 
 const toPreview = (text: string): string =>
-  // The cut can leave half of an emoji.
-  text.slice(0, FEED_PREVIEW_LENGTH).toWellFormed();
+  // Without the half of an emoji that the cut can leave.
+  text.slice(0, FEED_PREVIEW_LENGTH).replace(/\p{Surrogate}$/u, "").toWellFormed();
 
 const readPreviews = Effect.fn("event_feed.read_previews")(function* (
   tx: SqlReader,

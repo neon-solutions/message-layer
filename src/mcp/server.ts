@@ -1,10 +1,11 @@
 import { EVENTS_EXTENSION_ID } from "@modelcontextprotocol/server/ext/events";
-import { Context, Layer } from "effect";
+import { Context, Effect, Layer } from "effect";
 import { McpProtocol, McpServer } from "effect/ai";
-import { HttpRouter } from "effect/http";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import type { MessageLayer } from "../core/facade.js";
 import type { Principal } from "../core/schemas.js";
 import { createMcpEventsHandler } from "./events.js";
+import type { McpEventsHandler } from "./events.js";
 import { MessageLayerMcpHandlersLayer } from "./handlers.js";
 import { CurrentPrincipal } from "./principal.js";
 import { MessageLayerMcpToolkit } from "./tools.js";
@@ -51,11 +52,26 @@ const unauthorizedResponse = (wwwAuthenticate: string | undefined): Response => 
   );
 };
 
-const isAllowedOrigin = (request: Request, allowedOrigins: readonly string[]): boolean => {
-  const origin = request.headers.get("origin");
+const buildEventsRoute = (
+  events: McpEventsHandler,
+  path: HttpRouter.PathInput,
+  allowedOrigins: readonly string[],
+) =>
+  HttpRouter.add("POST", path, (request) =>
+    Effect.gen(function* () {
+      const { origin } = request.headers;
 
-  return origin === null || allowedOrigins.includes(origin);
-};
+      if (origin !== undefined && !allowedOrigins.includes(origin)) {
+        return HttpServerResponse.empty({ status: 403 });
+      }
+
+      const principal = yield* CurrentPrincipal;
+      const webRequest = yield* Effect.orDie(HttpServerRequest.toWeb(request));
+      const response = yield* Effect.promise(async () => events.fetch(webRequest, principal));
+
+      return HttpServerResponse.raw(response);
+    }),
+  );
 
 type ServerInfo = {
   readonly name: string;
@@ -103,8 +119,14 @@ export const createMessageLayerMcpHandler = (
   const path = options.path ?? "/mcp";
   const name = options.name ?? "message-layer";
   const version = options.version ?? "0.1.0";
-  const serverLayer = buildServerLayer(service, options, { name, version, path });
   const events = createMcpEventsHandler(service, { name, version });
+
+  const serverLayer = buildServerLayer(service, options, { name, version, path });
+
+  const eventsRoute = HttpRouter.toWebHandler(
+    buildEventsRoute(events, path, options.allowedOrigins ?? []),
+    { disableLogger: true },
+  );
 
   const { handler, dispose } = HttpRouter.toWebHandler(serverLayer, {
     disableLogger: true,
@@ -117,13 +139,10 @@ export const createMessageLayerMcpHandler = (
       return unauthorizedResponse(options.wwwAuthenticate);
     }
 
-    if (request.headers.get("mcp-method")?.startsWith("events/") === true) {
-      return isAllowedOrigin(request, options.allowedOrigins ?? [])
-        ? events.fetch(request, principal)
-        : new Response(null, { status: 403 });
-    }
+    const isEventsMethod = request.headers.get("mcp-method")?.startsWith("events/") ?? false;
+    const handle = isEventsMethod ? eventsRoute.handler : handler;
 
-    return handler(request, Context.make(CurrentPrincipal, principal));
+    return handle(request, Context.make(CurrentPrincipal, principal));
   };
 
   return {
@@ -131,6 +150,7 @@ export const createMessageLayerMcpHandler = (
     fetch,
     dispose: async () => {
       await events.close();
+      await eventsRoute.dispose();
       await dispose();
     },
   };

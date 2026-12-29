@@ -185,7 +185,9 @@ const makeCheck = <Args extends FeedArguments, Data>(
     args: Args,
     cursor: string | null,
   ): Promise<EventResult<Data>> => {
-    const waits = ctx.mode === "push" && started.has(ctx.signal);
+    // The SDK drops events older than `maxAgeMs` as of the end of a read, so one that waited could
+    // return an event that has become too old meanwhile.
+    const waits = ctx.mode === "push" && ctx.maxAgeMs === undefined && started.has(ctx.signal);
 
     started.add(ctx.signal);
 

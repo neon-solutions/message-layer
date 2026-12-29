@@ -11,7 +11,7 @@ import type { Principal } from "../src/index.js";
 import { InProcessEventBus } from "../src/event-bus.js";
 import type { MessagePart } from "../src/core/schemas.js";
 import { createMessageLayerMcpHandler } from "../src/mcp/index.js";
-import type { MessageLayerMcpHandler } from "../src/mcp/index.js";
+import type { MessageLayerMcpHandler, MessageLayerMcpOptions } from "../src/mcp/index.js";
 
 const EVENT_NAMES = [
   "message.appended",
@@ -33,7 +33,9 @@ afterEach(async () => {
   }
 });
 
-const setup = async (options: { readonly allowedOrigins?: string[] } = {}) => {
+const setup = async (
+  options: Pick<MessageLayerMcpOptions, "allowedOrigins" | "path"> = {},
+) => {
   const db = await createPgliteDatabase("memory://");
   const bus = new InProcessEventBus();
   const service = new MessageLayer(db, { bus });
@@ -101,6 +103,10 @@ const subscribe = async (mcp: MessageLayerMcpHandler, name: string, options: Sub
   return events.subscribe({ delivery: "push", ...options });
 };
 
+/** Resolves once every open stream waits for its next event. */
+const untilWaiting = async (bus: InProcessEventBus, listeners: number) =>
+  expect.poll(() => bus.listenerCount(), { timeout: 4000 }).toBe(listeners);
+
 const next = async (subscription: EventSubscription) => {
   const { value, done } = await subscription[Symbol.asyncIterator]().next();
 
@@ -144,9 +150,10 @@ const eventsRequest = async (
   method: string,
   params: Record<string, unknown>,
   headers: Record<string, string> = {},
+  path: string = mcp.path,
 ) => {
   const response = await mcp.fetch(
-    new Request(`http://localhost${mcp.path}`, {
+    new Request(`http://localhost${path}`, {
       method: "POST",
       headers: {
         authorization: "Bearer agent",
@@ -266,6 +273,18 @@ describe("MCP events", () => {
     }
   });
 
+  it("answers only on the path of the MCP server", async () => {
+    const { mcp } = await setup({ path: "/custom" });
+
+    const statusOf = async (path: string, method: string) =>
+      eventsRequest(mcp, method, {}, {}, path).then(({ status }) => status);
+
+    for (const method of ["events/list", "tools/list"]) {
+      await expect(statusOf("/custom", method)).resolves.toBe(200);
+      await expect(statusOf("/mcp", method)).resolves.toBe(404);
+    }
+  });
+
   it("rejects every origin without allowedOrigins", async () => {
     const { mcp } = await setup();
     const { status } = await eventsRequest(mcp, "events/list", {}, { origin: "http://localhost" });
@@ -274,7 +293,8 @@ describe("MCP events", () => {
   });
 
   it("pushes the replies in a thread as they are written", async () => {
-    const { service, mcp, alice, agent } = await setup();
+    const { bus, service, mcp, alice, agent } = await setup();
+    const idle = bus.listenerCount();
     const channelId = await service.createChannel(alice, "general", "public");
     const parentMessageId = await post(service, agent, channelId, text("Which region?"));
     const threadId = await service.createThread(alice, channelId, parentMessageId, "public");
@@ -283,8 +303,7 @@ describe("MCP events", () => {
       arguments: { streamId: threadId },
     });
 
-    // The stream is idle after its first read, so these show that a write wakes it.
-    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await untilWaiting(bus, idle + 1);
 
     const writtenAt = Date.now();
 
@@ -387,7 +406,7 @@ describe("MCP events", () => {
     const { events } = await poll(mcp, { cursor });
 
     expect(events.map((event) => event.data.preview)).toStrictEqual([
-      `${"a".repeat(279)}\uFFFD`,
+      "a".repeat(279),
       null,
       "null character \u0000 inside",
     ]);
@@ -562,11 +581,32 @@ describe("MCP events", () => {
   });
 
   it("pushes what another process wrote to the same database", async () => {
-    const { db, mcp, service, alice } = await setup();
+    const { db, bus, mcp, service, alice } = await setup();
+    const idle = bus.listenerCount();
     const otherProcess = new MessageLayer(db);
     const channelId = await service.createChannel(alice, "general", "public");
     const messages = await subscribe(mcp, "agent", { name: "message.appended" });
 
+    await untilWaiting(bus, idle + 1);
+
+    const messageId = await post(otherProcess, alice, channelId, text("From elsewhere"));
+
+    await expect(next(messages).then(({ data }) => data.messageId)).resolves.toBe(messageId);
+    await otherProcess.dispose();
+  });
+
+  it("pushes what another process wrote to a stream that skips old events", async () => {
+    const { db, mcp, service, alice } = await setup();
+    const otherProcess = new MessageLayer(db);
+    const channelId = await service.createChannel(alice, "general", "public");
+    const { cursor } = await poll(mcp, { cursor: null });
+    const messages = await subscribe(mcp, "agent", {
+      name: "message.appended",
+      cursor,
+      maxAgeMs: 100,
+    });
+
+    // Past the first read, so a later one has to find the message.
     await new Promise((resolve) => setTimeout(resolve, 1500));
 
     const messageId = await post(otherProcess, alice, channelId, text("From elsewhere"));
