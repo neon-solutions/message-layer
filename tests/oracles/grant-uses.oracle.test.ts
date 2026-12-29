@@ -651,12 +651,12 @@ const reached = (history: UsesHistory, trace: readonly Observation[]): Set<strin
 
     const payable = paid(history.grants, writeNamed(op.write), before).length > 0;
 
-    if (op.variant === "plain" && payable) {
-      states.add(pays(op.write));
-    }
-
-    if (op.variant === "plain" && !payable && usedUp(history.grants, before).length > 0) {
-      states.add("write after the last use");
+    if (op.variant === "plain") {
+      if (payable) {
+        states.add(pays(op.write));
+      } else if (usedUp(history.grants, before).length > 0) {
+        states.add("write after the last use");
+      }
     }
 
     if (op.variant === "request" && step.events.includes("request:command:invoke")) {
