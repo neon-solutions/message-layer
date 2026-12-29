@@ -1,6 +1,6 @@
 import { Console, Effect, Option, Predicate, Schema } from "effect";
 import { CliError } from "effect/cli";
-import { HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { RefusalSchema } from "../sdk/schemas.js";
 import { requestHeaders } from "../sdk/transport.js";
 import { readConnection, requirePrincipal } from "./connection.js";
@@ -62,14 +62,9 @@ export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequ
   const method = request.method ?? "GET";
   const url = `${connection.baseUrl}${request.path}${toQueryString(request.query)}`;
 
-  const headers = yield* Effect.try({
-    try: () => requestHeaders(connection, {}),
-    // Without the cause, whose message can contain the API key.
-    catch: () =>
-      userError("The principal or the API key has characters that a header can't contain."),
-  });
-
-  const plain = HttpClientRequest.make(method)(url).pipe(HttpClientRequest.setHeaders(headers));
+  const plain = HttpClientRequest.make(method)(url).pipe(
+    HttpClientRequest.setHeaders(requestHeaders(connection, {})),
+  );
 
   const prepared =
     request.body === undefined
@@ -83,6 +78,8 @@ export const requestBytes = Effect.fn("cli.request")(function* (request: ApiRequ
         bytes: new Uint8Array(body),
       })),
     ),
+    // A redirect to another host would take the API key and the principal there.
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
     Effect.mapError((cause) => userError(`Could not reach ${connection.baseUrl}.`, cause)),
   );
 

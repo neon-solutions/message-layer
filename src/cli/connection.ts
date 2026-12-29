@@ -2,7 +2,7 @@ import { Config, Effect, Option, Schema } from "effect";
 import { CliError, Flag, GlobalFlag } from "effect/cli";
 import { PrincipalSchema } from "../core/schemas.js";
 import type { Principal } from "../core/schemas.js";
-import { buildConnection } from "../sdk/transport.js";
+import { buildConnection, requestHeaders } from "../sdk/transport.js";
 import type { SdkConnection } from "../sdk/transport.js";
 
 const EXAMPLE = '{"actorId":"…","orgId":"…","scopes":["message:append"],"provider":"cli"}';
@@ -71,12 +71,24 @@ export const readConnection: Effect.Effect<
     Config.option,
   );
 
-  return buildConnection({
+  const connection = buildConnection({
     baseUrl,
     principal,
     apiKey: Option.getOrUndefined(apiKey),
     apiKeyHeader: Option.getOrUndefined(apiKeyHeader),
   });
+
+  yield* Effect.try({
+    try: () => requestHeaders(connection, {}),
+    // Without the cause, whose message can contain the API key.
+    catch: () =>
+      CliError.UserError.make({
+        cause: undefined,
+        userMessage: "The principal or the API key has characters that a header can't contain.",
+      }),
+  });
+
+  return connection;
 });
 
 export const requirePrincipal = (

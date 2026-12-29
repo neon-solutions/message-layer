@@ -47,6 +47,11 @@ const download = Command.make(
   Effect.fnUntraced(function* ({ artifactId, output }) {
     const fs = yield* FileSystem.FileSystem;
     const stdio = yield* Stdio.Stdio;
+
+    if (Option.isNone(output) && (yield* stdio.stdoutIsTerminal)) {
+      return yield* userError("Pass --output or a pipe. A file can contain control characters.");
+    }
+
     const content = yield* requestBytes({ path: path`/v1/artifacts/${artifactId}/content` });
 
     const write = Option.match(output, {

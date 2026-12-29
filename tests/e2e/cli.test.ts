@@ -46,6 +46,7 @@ type Result = {
 type RunOptions = {
   readonly as?: Principal | string | null;
   readonly env?: Record<string, string>;
+  readonly terminal?: boolean;
   readonly stdin?: string | Stream.Stream<Uint8Array, PlatformError.PlatformError>;
 };
 
@@ -124,6 +125,7 @@ const run = async (args: readonly string[], options: RunOptions = {}): Promise<R
               : Stream.succeed(new TextEncoder().encode(options.stdin ?? "")),
           stdout: () => collect(out),
           stderr: () => collect(err),
+          stdoutIsTerminal: Effect.succeed(options.terminal === true),
         }).pipe(Layer.provideMerge(NodeServices.layer)),
         FetchHttpClient.layer,
         NodeWS.layerWebSocketConstructor,
@@ -415,6 +417,10 @@ describe("commands", () => {
       out: "the notes",
     });
 
+    await expect(
+      run(["artifacts", "download", artifact.id], { terminal: true }),
+    ).resolves.toMatchObject({ ok: false, out: "", err: expect.stringContaining("--output") });
+
     const copy = join(directory, "copy.txt");
 
     await cli("artifacts", "download", artifact.id, "--output", copy);
@@ -705,10 +711,43 @@ describe("errors", () => {
   });
 
   test("a key that a header can't contain", async () => {
-    const { err } = await failure(["health"], { env: { MESSAGE_LAYER_API_KEY: "line\nbreak" } });
+    for (const command of [["health"], ["events", "watch", "chn"]]) {
+      const { out, err } = await failure(command, {
+        env: { MESSAGE_LAYER_API_KEY: "line\nbreak" },
+      });
 
-    expect(err).toContain("a header can't contain");
-    expect(err).not.toContain("break");
+      expect(out).toBe("");
+      expect(err).toContain("a header can't contain");
+      expect(err).not.toContain("break");
+    }
+  });
+
+  test("a redirect, which could take the key to another host", async () => {
+    const visited: string[] = [];
+
+    const other = createServer((request, response) => {
+      visited.push(request.url ?? "");
+      response.end("{}");
+    }).listen(0);
+
+    const portOf = (address: ReturnType<typeof other.address>) =>
+      typeof address === "object" ? address?.port : undefined;
+
+    await once(other, "listening");
+
+    const redirect = createServer((_request, response) => {
+      response
+        .writeHead(307, { location: `http://127.0.0.1:${portOf(other.address())}/stolen` })
+        .end();
+    }).listen(0);
+
+    await once(redirect, "listening");
+    await expect(
+      failure(["health", "--base-url", `http://127.0.0.1:${portOf(redirect.address())}`]),
+    ).resolves.toMatchObject({ err: expect.stringContaining("status 307") });
+    expect(visited).toStrictEqual([]);
+    redirect.close();
+    other.close();
   });
 
   test("watching a stream that does not exist", async () => {
