@@ -22,11 +22,11 @@ npm install message-layer
 ### In-process (PGlite)
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { websocketPlugin } from "message-layer/plugins/websocket";
 
 const server = await startServer({
-  plugins: [websocketPlugin()],
+  config: { ...defaultServerConfig(), plugins: [websocketPlugin()] },
 });
 // HTTP + WebSocket on http://localhost:3000
 ```
@@ -34,7 +34,7 @@ const server = await startServer({
 ### With explicit storage and plugins
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { pglite } from "message-layer/storage/pglite";
 import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth";
 import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
@@ -43,13 +43,16 @@ import { websocketPlugin } from "message-layer/plugins/websocket";
 
 const server = await startServer({
   port: 4000,
-  config: { storage: pglite("./.data/db") },
-  plugins: [
-    requestLoggingPlugin(),
-    apiKeyAuthPlugin({ strict: true }),
-    webhookPlugin(),
-    websocketPlugin(),
-  ],
+  config: {
+    ...defaultServerConfig(),
+    storage: pglite("./.data/db"),
+    plugins: [
+      requestLoggingPlugin(),
+      apiKeyAuthPlugin({ strict: true }),
+      webhookPlugin(),
+      websocketPlugin(),
+    ],
+  },
 });
 
 await server.close();
@@ -58,13 +61,16 @@ await server.close();
 ### With Postgres
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { postgres } from "message-layer/storage/postgres";
 import { websocketPlugin } from "message-layer/plugins/websocket";
 
 await startServer({
-  config: { storage: postgres(process.env.DATABASE_URL!) },
-  plugins: [websocketPlugin()],
+  config: {
+    ...defaultServerConfig(),
+    storage: postgres(process.env.DATABASE_URL!),
+    plugins: [websocketPlugin()],
+  },
 });
 ```
 
@@ -82,10 +88,11 @@ node --enable-source-maps dist/server.js
 When the server is reachable over the public internet, gate it with a shared secret:
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth";
 
 await startServer({
-  plugins: [apiKeyAuthPlugin({ strict: true })],
+  config: { ...defaultServerConfig(), plugins: [apiKeyAuthPlugin({ strict: true })] },
 });
 // Set MESSAGE_LAYER_API_KEY in the environment
 ```
@@ -162,6 +169,7 @@ const channels = await client.listChannels();
 await client.appendMessage({
   streamId: channels[0].id,
   streamType: "channel",
+  idempotencyKey: crypto.randomUUID(),
   parts: [{ type: "text", payload: { text: "Hello!" } }],
 });
 
@@ -210,7 +218,7 @@ const db = await createPgliteDatabase("memory://test");
 const service = new MessageLayer(db);
 
 const orgId = await service.createOrg("test");
-const actorId = await service.createActor(orgId, "Alice", "human");
+const actorId = await service.createActor(orgId, "human", "Alice");
 // ...all service methods available directly
 ```
 
@@ -236,6 +244,7 @@ Plugins extend message-layer with additional routes, event handlers, and schema 
 Each plugin is a standalone subpath import:
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
 import { healthMetaPlugin }     from "message-layer/plugins/health-meta";
 import { apiKeyAuthPlugin }     from "message-layer/plugins/api-key-auth";
@@ -248,13 +257,16 @@ import { durableStreamsPlugin }  from "message-layer/plugins/durable-streams";
 import { connectPlugin }        from "message-layer/plugins/connect";
 
 await startServer({
-  plugins: [
-    requestLoggingPlugin(),
-    healthMetaPlugin({ version: "1.2.0" }),
-    apiKeyAuthPlugin({ strict: true }),
-    websocketPlugin(),
-    webhookPlugin(),
-  ],
+  config: {
+    ...defaultServerConfig(),
+    plugins: [
+      requestLoggingPlugin(),
+      healthMetaPlugin({ version: "1.2.0" }),
+      apiKeyAuthPlugin({ strict: true }),
+      websocketPlugin(),
+      webhookPlugin(),
+    ],
+  },
 });
 ```
 
@@ -461,14 +473,16 @@ Every upload gets an object name of its own: `<orgId>/dss/<streamId>/chunk-<10-d
 - Adds `POST /v1/durable-streams-storage/:id/commit` — assemble + post as a single channel message
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { durableStreamsStoragePlugin } from "message-layer/plugins/durable-streams-storage";
 import { s3 } from "message-layer/storage/s3";
 
 await startServer({
   config: {
+    ...defaultServerConfig(),
     artifacts: s3({ bucket: "my-bucket", region: "us-east-1" }),
+    plugins: [durableStreamsStoragePlugin()],
   },
-  plugins: [durableStreamsStoragePlugin()],
 });
 ```
 
@@ -559,8 +573,10 @@ Invocations of unregistered commands pass through with `commandId: null`
 ## WebSocket
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { websocketPlugin } from "message-layer/plugins/websocket";
-await startServer({ plugins: [websocketPlugin()] });
+
+await startServer({ config: { ...defaultServerConfig(), plugins: [websocketPlugin()] } });
 ```
 
 Or via env: `PLUGINS=websocket`.

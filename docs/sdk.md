@@ -245,7 +245,7 @@ type AppendMessageInput = {
   streamId: string;
   streamType: "channel" | "thread";
   parts: MessagePart[];
-  idempotencyKey?: string;   // client-chosen dedupe key
+  idempotencyKey: string;    // client-chosen dedupe key
   autoRequestOnDeny?: boolean; // open a permission request instead of throwing on 403
 };
 

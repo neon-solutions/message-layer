@@ -81,10 +81,13 @@ MESSAGE_LAYER_API_KEY=your-secret PLUGINS=api-key-header-auth node dist/server.j
 Or programmatically:
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
+
 await startServer({
-  plugins: [
-    { name: "api-key-header-auth", options: { strict: true } },
-  ],
+  config: {
+    ...defaultServerConfig(),
+    plugins: [{ name: "api-key-header-auth", options: { strict: true } }],
+  },
 });
 ```
 

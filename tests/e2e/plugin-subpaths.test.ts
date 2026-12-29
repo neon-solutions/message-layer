@@ -13,8 +13,11 @@
  *   4. Storage factories return the correct descriptors and createXxx functions work
  */
 
+import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { WebSocket as NodeWebSocket } from "ws";
+
+import packageJson from "../../package.json" with { type: "json" };
 
 // ── Plugin subpath imports ─────────────────────────────────────────────────
 import { apiKeyAuthPlugin } from "../../src/plugins/api-key-auth.js";
@@ -58,6 +61,20 @@ describe("plugin factory names", () => {
     ).toBe("telegram-bridge");
     expect(webhookPlugin().name).toBe("webhooks");
     expect(websocketPlugin().name).toBe("websocket");
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe("package exports", () => {
+  test("every message-layer import in the docs is exported", () => {
+    const read = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
+    const documented = ["README.md", "docs/sdk.md", "docs/spec/plugins.md"].flatMap((path) =>
+      [...read(path).matchAll(/from "message-layer(\/[^"]+)?"/gu)].map((match) => `.${match[1] ?? ""}`),
+    );
+
+    expect(documented).toContain("./plugins/telegram-bridge");
+    expect(Object.keys(packageJson.exports)).toEqual(expect.arrayContaining(documented));
   });
 });
 

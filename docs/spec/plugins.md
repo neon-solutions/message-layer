@@ -12,7 +12,7 @@ artifacts, cursors, clients, and audit. Everything else is a plugin.
 Plugins are passed to `startServer` as an array. Each plugin is a standalone subpath import:
 
 ```typescript
-import { startServer } from "message-layer";
+import { defaultServerConfig, startServer } from "message-layer";
 import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
 import { healthMetaPlugin }     from "message-layer/plugins/health-meta";
 import { apiKeyAuthPlugin }     from "message-layer/plugins/api-key-auth";
@@ -25,16 +25,19 @@ import { searchPlugin }         from "message-layer/plugins/search";
 import { durableStreamsPlugin }  from "message-layer/plugins/durable-streams";
 
 await startServer({
-  plugins: [
-    requestLoggingPlugin({ prefix: "[app]" }),
-    healthMetaPlugin({ version: "2.0.0" }),
-    apiKeyAuthPlugin({ strict: true }),
-    telegramBridgePlugin({
-      publicBaseUrl: "https://ml.example.com",
-      webhookSecretSigningKey: process.env.TELEGRAM_WEBHOOK_SECRET_KEY!,
-    }),
-    websocketPlugin(),
-  ],
+  config: {
+    ...defaultServerConfig(),
+    plugins: [
+      requestLoggingPlugin({ prefix: "[app]" }),
+      healthMetaPlugin({ version: "2.0.0" }),
+      apiKeyAuthPlugin({ strict: true }),
+      telegramBridgePlugin({
+        publicBaseUrl: "https://ml.example.com",
+        webhookSecretSigningKey: process.env.TELEGRAM_WEBHOOK_SECRET_KEY!,
+      }),
+      websocketPlugin(),
+    ],
+  },
 });
 ```
 
@@ -398,11 +401,10 @@ Attaches a WebSocket server to the HTTP server after it is bound to a port.
 | `path` | `string` | `"/v1/ws"` | WebSocket endpoint path. |
 
 ```typescript
+import { defaultServerConfig, startServer } from "message-layer";
 import { websocketPlugin } from "message-layer/plugins/websocket";
 
-await startServer({
-  plugins: [websocketPlugin()],
-});
+await startServer({ config: { ...defaultServerConfig(), plugins: [websocketPlugin()] } });
 ```
 
 Via env: `PLUGINS=websocket`.
