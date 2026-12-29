@@ -16,7 +16,7 @@ The defaults are 1,000 existing messages, five warmups and 50 measured calls per
 - List, inbox, replay and audit report rows per second. Unread reports summaries per second with ten unseen messages.
 - Append to last reader starts before the write and waits for the write result and the matching WebSocket frame on every connection. Throughput counts completed writes. The run checks the audit chain after delivery.
 
-`bench:fanout` isolates synchronous event routing. Eight listeners per stream and two listeners across streams subscribe to the in-process bus. One stream receives the writes. Each sample averages 100 publishes in microseconds, with 50 samples after five warmups. The benchmark checks the delivery count. Use the last-reader workload for network latency.
+`bench:fanout` isolates synchronous event routing. Eight listeners per stream and two listeners across streams subscribe to the in-process bus. One stream receives the writes. The steady case keeps all listeners and the replacement case reconnects one listener during each publish. Each sample averages 100 publishes in microseconds, with 50 samples after five warmups. The benchmark checks the delivery count. Use the last-reader workload for network latency.
 
 ## Search
 

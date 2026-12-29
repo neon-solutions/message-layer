@@ -41,7 +41,7 @@ test("writing a multipart message costs one insert per batch and preserves part 
   }
 });
 
-test("ten unread messages stay cheap as the read history grows", async () => {
+test("unread counts for one stream stay bounded as history and unrelated streams grow", async () => {
   const connectionString = process.env.POSTGRES_TEST_URL;
   if (!connectionString) throw new Error("set POSTGRES_TEST_URL to an empty Postgres database");
   const pool = new Pool({ connectionString });
@@ -70,6 +70,27 @@ test("ten unread messages stay cheap as the read history grows", async () => {
         },
       });
       expect(reads[1].buffers).toBeLessThan(reads[0].buffers + 40);
+
+      await service.appendMessage(admin, {
+        streamType: "channel",
+        streamId,
+        parts: [{ type: "text", payload: { text: "unread" } }],
+        idempotencyKey: "unread",
+      });
+      const streams = await buffersRead(pool, {
+        query,
+        sizes: [100, 10_000],
+        seed: async (client, first, last) => {
+          await client.query(
+            `INSERT INTO channels(id,org_id,name,visibility,created_by_actor_id,created_at)
+             SELECT $2::text || n, $1, n::text, 'public', $3, '2026-01-01T00:00:00Z'
+             FROM generate_series($4::int, $5::int) AS n`,
+            [orgId, streamId, admin.actorId, first, last],
+          );
+          expect((await client.query(query)).rows).toMatchObject([{ stream_id: streamId, unread_count: 1 }]);
+        },
+      });
+      expect(streams[1].buffers).toBeLessThan(streams[0].buffers + 40);
     } finally {
       await service.dispose();
     }

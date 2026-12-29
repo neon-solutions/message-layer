@@ -39,6 +39,11 @@ type Subscription = {
   readonly order: number;
 };
 
+type Delivery = {
+  readonly streamId: string | null;
+  readonly queue: Subscription[];
+};
+
 /**
  * In-process pub/sub bus. Listener errors are isolated and logged so a misbehaving
  * subscriber (e.g. a plugin hook) never disrupts domain mutations or other listeners.
@@ -46,6 +51,7 @@ type Subscription = {
 export class InProcessEventBus implements EventBus {
   private readonly listeners = new Set<Subscription>();
   private readonly byStream = new Map<string | null | undefined, Set<Subscription>>();
+  private readonly deliveries: Delivery[] = [];
   private nextOrder = 0;
   private readonly logger: (message: string) => void;
 
@@ -64,29 +70,25 @@ export class InProcessEventBus implements EventBus {
   }
 
   private *mergeListeners(
+    streamId: string | null,
     plugins: ReadonlySet<Subscription> | undefined,
     local: ReadonlySet<Subscription> | undefined,
   ): Iterable<Subscription> {
-    const next = this.nextOrder;
-
-    // Plugins and stream listeners run in registration order. A callback may
-    // unsubscribe another listener or register a new one during this publish.
     const globalListeners = plugins ?? [];
     const streamListeners = local ?? [];
-    const current = [...globalListeners, ...streamListeners].toSorted((a, b) => a.order - b.order);
+    const queue = [...globalListeners, ...streamListeners].toSorted((a, b) => a.order - b.order);
 
-    for (const entry of current) {
-      if (this.listeners.has(entry)) {
-        yield entry;
-      }
-    }
+    // A listener may publish recursively. Each active delivery gets its own queue.
+    this.deliveries.push({ streamId, queue });
 
-    if (this.nextOrder !== next) {
-      for (const entry of this.listeners) {
-        if (entry.order >= next) {
+    try {
+      for (const entry of queue) {
+        if (this.listeners.has(entry)) {
           yield entry;
         }
       }
+    } finally {
+      this.deliveries.pop();
     }
   }
 
@@ -98,7 +100,7 @@ export class InProcessEventBus implements EventBus {
     const listeners =
       (plugins?.size ?? 0) + (local?.size ?? 0) >= this.listeners.size / 2
         ? this.listeners
-        : this.mergeListeners(plugins, local);
+        : this.mergeListeners(event.streamId, plugins, local);
 
     for (const entry of listeners) {
       if (!matchesFilter(entry.filter, event)) {
@@ -128,6 +130,13 @@ export class InProcessEventBus implements EventBus {
     this.listeners.add(entry);
     bucket.add(entry);
     this.byStream.set(key, bucket);
+
+    // Match live Set iteration for subscriptions added by a callback.
+    for (const delivery of this.deliveries) {
+      if (key === undefined || key === delivery.streamId) {
+        delivery.queue.push(entry);
+      }
+    }
 
     return () => {
       if (this.listeners.delete(entry)) {
