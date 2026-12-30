@@ -1,30 +1,57 @@
 ---
 title: Artifacts and audit
-description: Upload, inspect, download and soft-delete binary artifacts, and export or verify the per-org audit hash chain.
+description: Upload files to a channel or thread, download and delete them, read earlier versions of a message, and verify the audit log.
 ---
 
-## Artifacts
+An artifact is a file in a channel or a thread. Whoever can read the stream can read its files.
 
-Artifacts are binary payloads scoped to a channel or thread. Metadata lives in Postgres while raw bytes live in the configured `StorageAdapter` (`local-fs`, `memory` or `s3`). Every artifact inherits the privacy boundary of its owning stream.
+## Upload a file
 
-### `POST /v1/artifacts`
+`POST /v1/artifacts`
 
-Registers an artifact on a stream. Requires read access to the stream plus `artifact:register` or `message:append`.
+Needs read access to the stream and `artifact:register` or `message:append` on it.
 
-**Request body**
+<CodeGroup>
+
+```bash CLI
+npx message-layer artifacts upload chn_01 report.txt --content-type text/plain
+```
+
+```ts SDK
+const artifact = await client.registerArtifact({
+  streamId: "chn_01",
+  streamType: "channel",
+  filename: "report.txt",
+  contentType: "text/plain",
+  content: await readFile("report.txt"),
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/artifacts" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{
+    "streamId": "chn_01",
+    "streamType": "channel",
+    "filename": "report.txt",
+    "contentType": "text/plain",
+    "contentBase64": "QWxsIHRlc3RzIG9rCg=="
+  }'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `streamId` | `string` | yes | Owning channel or thread ID |
-| `streamType` | `"channel" \| "thread"` | yes | Stream kind |
-| `filename` | `string` | yes | Original filename (sanitized into `Content-Disposition` on download) |
-| `contentType` | `string` | yes | MIME type |
-| `contentBase64` | `string` | yes | Strict base64-encoded bytes (decoded length must be `> 0` and `<= ARTIFACTS_MAX_BYTES`, default 10 MB) |
-| `sha256` | `string` | no | Optional hex digest checked against the server-computed SHA-256 |
+| `streamId` | `string` | yes | A channel or a thread |
+| `streamType` | `"channel" \| "thread"` | yes | Which of the two it is |
+| `filename` | `string` | yes | The name for downloads |
+| `contentType` | `string` | yes | The media type |
+| `contentBase64` | `string` | yes | The file in base64, at most 10 MB decoded unless the server sets `ARTIFACTS_MAX_BYTES`. The SDK takes bytes as `content` |
+| `sha256` | `string` | no | The upload fails unless the file has this hash |
 
-**Response `200`**
-
-```json
+```json Response
 {
   "artifact": {
     "id": "art_01",
@@ -33,8 +60,8 @@ Registers an artifact on a stream. Requires read access to the stream plus `arti
     "streamType": "channel",
     "filename": "report.txt",
     "contentType": "text/plain",
-    "size": 22,
-    "sha256": "10fb5269e3b173220c42cc60988de7aaceae306607b9615be49fcba199293bb7",
+    "size": 13,
+    "sha256": "d0a2ec3e1ea5cc7eac169eb66516c14c8ff76eef5c6a5b521d51a33db5160608",
     "storageKind": "local-fs",
     "createdByActorId": "act_01",
     "createdAt": "2026-06-15T18:10:00.000Z",
@@ -45,119 +72,212 @@ Registers an artifact on a stream. Requires read access to the stream plus `arti
 }
 ```
 
-### `GET /v1/artifacts/:artifactId`
+To show the file in the conversation, post a message with an `artifact` part that names its `id`.
 
-Returns `{ "artifact": ArtifactRecord }`. Requires read access to the owning stream.
+## List the files of a stream
 
-### `GET /v1/artifacts/:artifactId/content`
+`GET /v1/streams/:streamId/artifacts`
 
-Downloads raw artifact bytes. Requires read access to the owning stream. Deleted artifacts return `404`.
+Returns them in the order they were uploaded.
 
-**Response headers**
+<CodeGroup>
 
-- `Content-Type`: stored MIME type, or `application/octet-stream` when the stored text can't be sent in a header
-- `Content-Disposition`: `attachment; filename="<sanitized>"`, plus `filename*=UTF-8''<percent-encoded>` for a name with characters outside Latin-1
-- `X-Content-Type-Options`: `nosniff`
-- `x-artifact-id`, `x-artifact-size`, `x-artifact-sha256`
-
-### `GET /v1/streams/:streamId/artifacts`
-
-Lists artifacts attached to a stream in chronological order.
-
-**Query parameters**
-
-| Param | Type | Default | Description |
-| --- | --- | --- | --- |
-| `includeDeleted` | `"true" \| "false"` | `"false"` | Include soft-deleted tombstones |
-
-**Response `200`**
-
-```json
-{ "artifacts": [] }
+```bash CLI
+npx message-layer artifacts list chn_01
 ```
 
-### `DELETE /v1/artifacts/:artifactId`
+```ts SDK
+const artifacts = await client.listStreamArtifacts("chn_01");
+```
 
-Soft-deletes an artifact and emits `artifact.deleted`. Allowed for the uploader or principals with `artifact:admin` (scope or stream grant).
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/artifacts" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
 
-**Query parameters**
+</CodeGroup>
 
-| Param | Type | Default | Description |
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `reason` | `string` | `""` | Free-form reason attached to the `artifact.deleted` event |
+| `includeDeleted` | `boolean` | `false` | Also deleted files. Not available in the SDK |
 
-**Response `200`**
+The response is `{ "artifacts": [...] }` with the fields above.
 
-```json
+## Read a file's details
+
+`GET /v1/artifacts/:artifactId`
+
+Returns the same `artifact` as the upload, also for a deleted file.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer artifacts get art_01
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/artifacts/art_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+## Download a file
+
+`GET /v1/artifacts/:artifactId/content`
+
+Returns the bytes as an attachment with the stored media type. A deleted file returns `404`.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer artifacts download art_01 --output report.txt
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/artifacts/art_01/content" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -o report.txt
+```
+
+</CodeGroup>
+
+The headers `x-artifact-id`, `x-artifact-size` and `x-artifact-sha256` describe the file.
+
+## Delete a file
+
+`DELETE /v1/artifacts/:artifactId`
+
+Needs `artifact:admin`, unless you uploaded it. The details stay readable, the content doesn't.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer artifacts delete art_01 --reason "Outdated"
+```
+
+```bash HTTP
+curl -X DELETE "$MESSAGE_LAYER_BASE_URL/v1/artifacts/art_01?reason=Outdated" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `reason` | `string` | none | Kept in the audit log |
+
+```json Response
 { "ok": true }
 ```
 
-## Audit log
+## Read the audit log
 
-The audit endpoints are read-only and require the `audit:read` scope on `x-principal`.
+`GET /v1/audit/rows`
 
-### `GET /v1/audit/rows`
+Returns what happened in your org, oldest first. Every audit route needs the scope `audit:read`, which a grant doesn't replace.
 
-Exports rows from the per-org hash-chained audit log.
+<CodeGroup>
 
-**Query parameters**
+```bash CLI
+npx message-layer audit rows --limit 100
+```
 
-| Param | Type | Default | Description |
+```ts SDK
+const rows = await client.fetchAuditRows({ limit: 100 });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/audit/rows?limit=100" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `actorId` | `string` | all | Filter rows by actor |
-| `limit` | `integer` | server default (max `5000`) | Maximum rows returned |
+| `actorId` | `string` | all | Only rows that involve this actor |
+| `limit` | `integer` | no limit | Only the newest rows, up to 5000. Without it, the response has the whole log |
 
-**Response `200`**
-
-```json
+```json Response
 {
   "rows": [
     {
       "id": "aud_01",
       "eventType": "message.appended",
-      "payload": { "messageId": "msg_01" },
-      "prevHash": null,
-      "eventHash": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+      "payload": { "messageId": "msg_01", "actorId": "act_01", "streamId": "chn_01" },
+      "prevHash": "77a3fceb4d3067e3bab04264e18a521da596dcc68e269fa55550f3c9e0c120da",
+      "eventHash": "6fb8bcb2fe202a896b1458eac52c9d8fff54673446f2b6a614b1bb4e154518f7",
       "createdAt": "2026-06-15T18:06:00.000Z"
     }
   ]
 }
 ```
 
-### `GET /v1/audit/messages/:messageId/versions`
+## Verify the audit log
 
-Returns what a message said before each edit, oldest first. The caller also needs read access to the message's channel or thread. `replacedAt` is the `editedAt` in the audit row of the edit that replaced the version, and `replacedSeq` is the position of that edit in the stream.
+`GET /v1/audit/verify`
 
-**Query parameters**
+Recomputes the hash of every row and reports the first one that was changed or follows a deleted one.
 
-| Param | Type | Default | Description |
+<CodeGroup>
+
+```bash CLI
+npx message-layer audit verify
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/audit/verify" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
+{ "valid": true, "firstBadIndex": null, "total": 14 }
+```
+
+If only the newest rows were deleted, the remaining ones still verify. The CLI exits with code 3 when `valid` is `false`.
+
+## List the versions of a message
+
+`GET /v1/audit/messages/:messageId/versions`
+
+Returns what a message said before each edit, oldest first. Needs the scope `audit:read` and read access to the stream.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages versions msg_01
+```
+
+```ts SDK
+const versions = await client.fetchMessageVersions("msg_01");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/audit/messages/msg_01/versions" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `afterSeq` | `integer` | `0` | The last `replacedSeq` of the page before |
-| `limit` | `integer` | `50` (max `500`) | Maximum versions returned |
+| `afterSeq` | `integer` | `0` | Only versions after this `replacedSeq`, to read the next page |
+| `limit` | `integer` | `50` | At most this many, up to 500 |
 
-**Response `200`**
-
-```json
+```json Response
 {
   "versions": [
     {
-      "parts": [{ "index": 0, "type": "text", "payload": { "text": "Deploy at 5pm" } }],
+      "parts": [{ "index": 0, "type": "text", "payload": { "text": "Build 42 is ready" } }],
       "writtenAt": "2026-06-15T18:06:00.000Z",
       "replacedAt": "2026-06-15T18:09:00.000Z",
-      "replacedSeq": 14
+      "replacedSeq": 3
     }
   ]
 }
 ```
 
-Redacting the message, or deleting its channel or org, deletes its versions. They are stored outside the hash chain, so `GET /v1/audit/verify` covers who edited what and when, but not these texts.
-
-### `GET /v1/audit/verify`
-
-Recomputes the per-org SHA-256 hash chain across all audit rows and reports the first mismatch if any row was modified or deleted out of band.
-
-**Response `200`**
-
-```json
-{ "valid": true, "firstBadIndex": null, "total": 14 }
-```
+`replacedSeq` is the position of the edit in the stream. Redacting the message deletes its versions. The audit log records who edited a message and when. It doesn't cover these texts, so verifying the log can't tell whether they were changed.

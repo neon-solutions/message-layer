@@ -1,32 +1,68 @@
 ---
 title: Channels and threads
-description: HTTP reference for creating, listing and deleting channels, managing channel members and creating or listing anchored threads.
+description: Create, list and delete channels, add and remove their members, and start threads on messages with the CLI, SDK or HTTP API.
 ---
 
-## `POST /v1/channels`
+A channel holds messages. A thread hangs off one message in a channel. Both are [streams](/concepts/streams-and-messages), so every route that takes a `streamId` accepts either ID.
 
-Creates a channel in the principal's organization. Requires `channel:create`.
+## Create a channel
 
-**Request body**
+`POST /v1/channels`
+
+Needs `channel:create`.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels create releases --visibility public
+```
+
+```ts SDK
+const { channelId } = await client.createChannel("releases", "public");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"name":"releases","visibility":"public"}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `name` | `string` | yes | Channel name |
-| `visibility` | `"private" \| "public"` | no | Defaults to `"private"` on the HTTP API |
+| `visibility` | `"private" \| "public"` | no | Who can read it. The API and the CLI default to `"private"`, the SDK to `"public"` |
 
-**Response `200`**
-
-```json
+```json Response
 { "channelId": "chn_01" }
 ```
 
-## `GET /v1/channels`
+## List channels
 
-Lists channels readable by the principal (public channels in the org plus private channels the principal is a member of).
+`GET /v1/channels`
 
-**Response `200`**
+Returns the public channels of the org and the private channels you are a member of.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels list
+```
+
+```ts SDK
+const channels = await client.listChannels();
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 {
   "channels": [
     {
@@ -40,50 +76,118 @@ Lists channels readable by the principal (public channels in the org plus privat
 }
 ```
 
-## `DELETE /v1/channels/:channelId`
+## Delete a channel
 
-Deletes a channel. Requires being the channel creator or holding `channel:admin`.
+`DELETE /v1/channels/:channelId`
 
-**Response `200`**
+Needs `channel:admin`, unless you created the channel.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels delete chn_01
+```
+
+```ts SDK
+await client.deleteChannel("chn_01");
+```
+
+```bash HTTP
+curl -X DELETE "$MESSAGE_LAYER_BASE_URL/v1/channels/chn_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 { "ok": true }
 ```
 
-## `POST /v1/channels/:channelId/members`
+## Add a member
 
-Adds an org actor to a channel. Required before an actor can read or post in a private channel. Requires being the channel creator or holding `channel:admin` (via scope or channel grant).
+`POST /v1/channels/:channelId/members`
 
-**Request body**
+Only members can read and post in a private channel. Needs `channel:admin`, unless you created the channel.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels add-member chn_01 act_02
+```
+
+```ts SDK
+await client.addChannelMember("chn_01", "act_02");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels/chn_01/members" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"actorId":"act_02"}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actorId` | `string` | yes | Actor to add (must belong to the same org) |
-| `role` | `string` | no | Defaults to `"member"` |
+| `actorId` | `string` | yes | An actor of the same org |
+| `role` | `string` | no | A label for the member. Defaults to `"member"` |
 
-**Response `200`**
-
-```json
+```json Response
 { "ok": true }
 ```
 
-## `DELETE /v1/channels/:channelId/members/:actorId`
+## Remove a member
 
-Removes a member from a channel. An actor can remove itself without `channel:admin`.
+`DELETE /v1/channels/:channelId/members/:actorId`
 
-**Response `200`**
+Needs `channel:admin`, unless you created the channel or remove yourself.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels remove-member chn_01 act_02
+```
+
+```ts SDK
+await client.removeChannelMember("chn_01", "act_02");
+```
+
+```bash HTTP
+curl -X DELETE "$MESSAGE_LAYER_BASE_URL/v1/channels/chn_01/members/act_02" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 { "ok": true }
 ```
 
-## `GET /v1/channels/:channelId/members`
+## List members
 
-Lists members of a channel. Requires read access to the channel.
+`GET /v1/channels/:channelId/members`
 
-**Response `200`**
+Needs read access to the channel.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels members chn_01
+```
+
+```ts SDK
+const members = await client.listChannelMembers("chn_01");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels/chn_01/members" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 {
   "members": [
     { "actorId": "act_01", "role": "member", "createdAt": "2026-06-15T18:01:00.000Z" }
@@ -91,31 +195,65 @@ Lists members of a channel. Requires read access to the channel.
 }
 ```
 
-## `POST /v1/threads`
+## Start a thread
 
-Creates a thread anchored to a parent message inside a channel. Requires read access to the channel and `thread:create` on the channel. Requesting `visibility: "public"` inside a `"private"` channel returns `400 VALIDATION`.
+`POST /v1/threads`
 
-**Request body**
+Needs read access to the channel and `thread:create` on it.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer threads create chn_01 msg_01 --visibility public
+```
+
+```ts SDK
+const { threadId } = await client.createThread("chn_01", "msg_01", "public");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/threads" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"channelId":"chn_01","parentMessageId":"msg_01","visibility":"public"}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `channelId` | `string` | yes | Parent channel ID |
-| `parentMessageId` | `string` | yes | Message in `channelId` the thread attaches to |
-| `visibility` | `"private" \| "public"` | no | Defaults to `"private"` on the HTTP API |
+| `channelId` | `string` | yes | The channel |
+| `parentMessageId` | `string` | yes | The message in that channel the thread belongs to |
+| `visibility` | `"private" \| "public"` | no | The API and the CLI default to `"private"`, the SDK to `"public"`. A public thread in a private channel returns `400` |
 
-**Response `200`**
-
-```json
+```json Response
 { "threadId": "thr_01" }
 ```
 
-## `GET /v1/channels/:channelId/threads`
+## List threads
 
-Lists threads in a channel readable by the principal.
+`GET /v1/channels/:channelId/threads`
 
-**Response `200`**
+Returns the threads of a channel that you can read.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer threads list chn_01
+```
+
+```ts SDK
+const threads = await client.listThreads("chn_01");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels/chn_01/threads" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 {
   "threads": [
     {

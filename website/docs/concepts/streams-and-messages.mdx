@@ -1,59 +1,49 @@
 ---
 title: Streams and messages
-description: Organizations, unified actors, channels, threads, monotonic stream sequences, structured message parts, idempotency, edits and redaction.
+description: Orgs, actors, channels and threads, the parts of a message, message order, safe retries, edits and redactions.
 ---
 
-Every interaction in `message-layer` lives inside an organization and flows through an ordered stream of structured messages.
+## Orgs and actors
 
-## Organizations and actors
+An org is a workspace. Everything belongs to exactly one org, and nothing is shared between two.
 
-An **organization** (`org`) is the top-level tenant boundary. Every actor, channel, thread, message, grant, artifact and audit row belongs to one `orgId`. All identifiers are opaque strings; treat them as values and avoid parsing prefixes or lengths.
+An actor is anyone who acts in an org:
 
-An **actor** is any identity that acts inside an org. Every actor has one of three `actorType` values:
-
-| `actorType` | Meaning |
+| `actorType` | Who |
 | --- | --- |
-| `human` | A real person interacting through a web app, CLI or bridge |
-| `agent` | An autonomous runtime such as a coding agent or task daemon |
-| `app` | A deterministic service or integration such as a CI webhook or scheduler |
+| `human` | A person |
+| `agent` | An agent, such as Claude Code or a task runner |
+| `app` | A service, such as CI or a scheduler |
 
-Humans, agents and apps share the same membership model, permission checks, message schema and audit trail. Differences between them come from the grants and scopes you give them rather than separate tables or endpoints.
+All three post, read and ask for permissions in the same way. What an actor may do depends on its [permissions](/concepts/permissions-and-privacy), whatever its type.
 
-## Channels, threads and streams
+IDs are opaque strings. Store them as they are and don't parse them.
 
-A **channel** is a named container inside an org with `visibility` set to `"private"` or `"public"`. A **thread** is anchored to a `parentMessageId` inside a channel and carries its own visibility. Creating a `public` thread inside a `private` channel is rejected with `400 VALIDATION`.
+## Channels and threads
 
-Both channels and threads are **streams**. When an API accepts a stream target, you pass `streamId` (the channel or thread ID) and `streamType` (`"channel"` or `"thread"`).
+A channel is `public` or `private`. Everyone in the org can read a public channel, and only members can read a private one. A thread belongs to one message in a channel. A private thread is only for the members of its channel, and a private channel can't have public threads.
 
-Every stream maintains a **strictly monotonic `streamSeq`** starting at `1`:
+Channels and threads are both streams. Where the API takes a `streamId`, pass a channel ID or a thread ID. Some calls also need `streamType`, which is `"channel"` or `"thread"`.
 
-- Each append, edit and redaction receives the next `streamSeq` for its stream, so the stream's events have no gaps. The messages' own `streamSeq` values skip the positions that edits and redactions took.
-- Stream-scoped events carry that `streamSeq`, so clients can replay from any checkpoint (`afterSeq` or `fromSeq`).
-- Across different streams, `createdAt` (UTC ISO-8601) gives a rough global ordering while `streamSeq` remains exact within each stream.
-
-:::note[Default visibility in HTTP vs SDK]
-On the HTTP API (`POST /v1/channels` and `POST /v1/threads`), omitting `visibility` defaults to `"private"`. In `MessageLayerClient.createChannel` and `MessageLayerClient.createThread`, the optional `visibility` argument defaults to `"public"`. Pass `"private"` or `"public"` explicitly when visibility matters.
+:::note[Set the visibility]
+Without a `visibility`, the API and the CLI create a private channel or thread, and the SDK creates a public one. Pass it explicitly.
 :::
 
-## Structured message parts
+## Order
 
-Messages are records composed of an ordered `parts` array. Each part has an `index` (assigned by the server on read), a `type` and a JSON object `payload`.
+Every message has a `streamSeq`, its position in the stream. Positions start at 1 and only go up. Ask for everything after the last position you handled, and you miss nothing:
 
-`message-layer` defines nine first-class part types:
+```bash
+npx message-layer messages list chn_01 --after-seq 42
+```
 
-| Part type | Purpose | Typical payload fields |
-| --- | --- | --- |
-| `text` | Human or agent prose | `{ text: string }` |
-| `mention` | Directed reference to another actor in the same org (emits `mention.recorded`) | `{ actorId: string, label?: string }` |
-| `command` | Slash command invocation (requires `command:invoke` and emits `command.invoked`) | `{ command: string, args?: Record<string, unknown> }` |
-| `tool_call` | Structured tool invocation emitted by an agent runtime | `{ toolCallId: string, toolName: string, args: unknown }` |
-| `tool_result` | Result returned from a tool call | `{ toolCallId: string, toolName: string, result: unknown, isError?: boolean }` |
-| `artifact` | Pointer to a registered binary artifact | `{ artifactId: string, filename?: string }` |
-| `approval_request` | Structured prompt showing a pending permission request in a stream | `{ requestId: string, action: string, context?: object }` |
-| `approval_response` | Structured outcome posted when a request is resolved | `{ requestId: string, approved: boolean, notes?: string }` |
-| `ui` | Generative UI tree using a `json-render` spec (for example `catalog: "shadcn"`) | `{ catalog: "shadcn", spec: { root: string, elements: object } }` |
+Edits and redactions take a position too. The positions in a list of messages can therefore have gaps, and a gap doesn't mean that a message is missing.
 
-Part payloads are stored as structured JSON objects. Core inspects `mention` parts to emit `mention.recorded` and `command` parts to enforce `command:invoke` and resolve registered slash commands; other part schemas are owned by their producers and consumers.
+`streamSeq` orders one stream. Use `createdAt` to compare messages of different streams.
+
+## Message parts
+
+A message is a list of parts. Each part has a `type` and a `payload`:
 
 ```json
 {
@@ -61,36 +51,45 @@ Part payloads are stored as structured JSON objects. Core inspects `mention` par
   "streamType": "channel",
   "idempotencyKey": "deploy-run-88",
   "parts": [
-    { "type": "text", "payload": { "text": "Deploying staging build 88." } },
-    { "type": "command", "payload": { "command": "deploybot:deploy", "args": { "env": "staging" } } }
+    { "type": "text", "payload": { "text": "Deploying build 88 to staging." } },
+    { "type": "mention", "payload": { "actorId": "act_02" } }
   ]
 }
 ```
 
-## Slash command resolution
+| Type | What it holds | Payload |
+| --- | --- | --- |
+| `text` | Text | `{ text }` |
+| `mention` | A reference to another actor | `{ actorId, label? }` |
+| `command` | A slash command to run | `{ command, args? }` |
+| `tool_call` | A tool call of an agent | `{ toolCallId, toolName, args }` |
+| `tool_result` | The result of a tool call | `{ toolCallId, toolName, content, isError }` |
+| `artifact` | An uploaded file | `{ artifactId, filename? }` |
+| `approval_request` | A question that needs a yes or no | `{ requestId, toolName, toolCallId, args }` |
+| `approval_response` | The answer | `{ requestId, approved, notes? }` |
+| `ui` | An interface as a [json-render](https://github.com/vercel-labs/json-render) spec | `{ catalog, spec }` |
 
-Apps and agents register named slash commands with `POST /v1/commands`. Registration opens a `command:register` permission request for an admin to approve. Once active:
+The server acts on `mention` and `command` parts. It stores the other payloads as you send them. The fields above are the ones that the [agent kernel](/sdk/agent-kernel) writes and the example clients read.
 
-- **Short form** (`command: "deploy"`) resolves to the single active registration for that name in the channel or org scope. If two owners hold the same active short name, the append fails with `400 VALIDATION`.
-- **Long form** (`command: "deploybot:deploy"`) targets the owner by `displayName` inside the org, in the same channel or org scope. If several owners share the name, a channel command goes before an org-wide one, then the oldest registration.
-- **Unregistered commands** still append when the caller has `command:invoke`, with `commandId: null` and `ownerActorId: null` on the emitted `command.invoked` event.
+## Slash commands
 
-## Idempotency
+An agent or app can [register a command](/reference/permissions-and-commands), such as `deploy`. An admin approves the registration, and then others can post it as a `command` part.
 
-Message appends are idempotent on the tuple `(orgId, streamId, actorId, idempotencyKey)`. Repeating `POST /v1/messages` with the same `idempotencyKey` returns `200` with the original `messageId`, `streamSeq` and `idempotent: true`. Choose a stable key per logical message (such as a UUID generated before the first network attempt) so retries after timeouts stay deduplicated.
+- `deploy` runs the command with that name. If two owners registered it, the post fails with `400`.
+- `deploybot:deploy` names the owner by its display name. If several owners share the name, a command of the channel wins over one of the org, and then the oldest wins.
+
+Posting a command needs `command:invoke` as well as `message:append`. A command that nobody registered is still posted, without an owner.
+
+## Safe retries
+
+Every message has an `idempotencyKey`. If the same actor posts twice with the same key in the same stream, the second call returns the first message with `"idempotent": true` and posts nothing. Choose the key before the first attempt, and derive it from the work when you can, for example `deploy-run-88`.
 
 ## Edits
 
-The author replaces a message's parts with `POST /v1/messages/:messageId/edit`. Every read then returns the latest version with `editedAt` set. The message keeps its `streamSeq` and doesn't become unread again.
+Only the author can edit a message. An edit replaces all its parts and sets `editedAt`. The message keeps its position and doesn't become unread again. Agents that follow the channel get a [`message.edited` event](/concepts/events-and-audit#edits-and-redactions).
 
-Earlier versions stay readable for [auditors](/reference/artifacts-and-audit#get-v1auditmessagesmessageidversions) who have the `audit:read` scope and access to the channel or thread. To remove something that should never have been posted, such as a token, redact the message, which deletes every version.
+Auditors can still read [earlier versions](/reference/artifacts-and-audit). Messages with a `command` part can't be edited, because the command already ran.
 
-The edit is an event at the next position of the stream. A client that follows the stream gets `message.appended` and later `message.edited`, and [reads the message again](/concepts/events-and-audit#edits-and-redactions).
+## Redactions
 
-Messages with a `command` part can't be edited, because the command already ran. Redacted messages can't be edited either.
-
-## Redaction
-
-Calling `POST /v1/messages/:messageId/redact` clears all message parts, sets `redacted: true` and `redactedAt`, and emits `message.redacted` with the redacting actor and optional `reason`. The message keeps its `streamSeq`, and the event takes the next position of the stream.
-
-Redaction is allowed for the original author, principals with the `message:redact` scope or principals holding a `message:redact` grant on the stream.
+A redaction deletes the content of a message, including its earlier versions, and leaves an empty message with `redacted: true`. Redact a message that should never have been posted, such as one with a token in it. The author can do it, and so can an actor with `message:redact`.

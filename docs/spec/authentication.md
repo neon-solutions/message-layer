@@ -110,5 +110,5 @@ const client = new MessageLayerClient({
 ```
 
 The SDK sends the key on every HTTP request. `subscribe` can't send it in a
-header, so the plugin rejects it; [../sdk.md](../sdk.md) has the alternatives. See [plugins.md](./plugins.md) for the
-full plugin option reference and [../sdk.md](../sdk.md) for the SDK option.
+header, so the plugin rejects it; the [SDK docs](https://message-layer.dev/sdk) have the alternatives and the SDK
+option. See [plugins.md](./plugins.md) for the full plugin option reference.

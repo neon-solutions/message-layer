@@ -1,46 +1,56 @@
 ---
-title: Auth, WebSocket and ops plugins
-description: Protect public servers with API keys or HS256 principal tokens, enable WebSockets and add request logging, health metadata and event logging.
+title: Auth, WebSocket and logging
+description: Protect a public server with an API key or with principal tokens, turn on WebSockets, and log requests and events.
 ---
+
+message-layer trusts the `x-principal` header, so a server that others can reach needs `api-key-header-auth`. Add `principal-token-auth` when browsers or less trusted agents connect directly.
+
+```ts server.ts
+import { defaultServerConfig, startServer } from "message-layer";
+import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth";
+import { principalTokenAuthPlugin } from "message-layer/plugins/principal-token-auth";
+import { websocketPlugin } from "message-layer/plugins/websocket";
+
+await startServer({
+  config: {
+    ...defaultServerConfig(),
+    plugins: [
+      apiKeyAuthPlugin({ strict: true }),
+      principalTokenAuthPlugin(),
+      websocketPlugin(),
+    ],
+  },
+});
+```
+
+:::warning[Keep this order]
+`principal-token-auth` has to come after `api-key-header-auth`. The later plugin sees a request first, and it adds the API key that the earlier one checks.
+:::
 
 ## `api-key-header-auth`
 
-Import: `import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth"`
-Name: `"api-key-header-auth"`
+Requires a shared secret on every route under `/v1/`, creating orgs and actors included, and on WebSocket connections. Set the secret in `MESSAGE_LAYER_API_KEY`. Callers send it in the `x-api-key` header.
 
-Guards matching path prefixes with a static shared secret, including `POST /v1/orgs` and `POST /v1/actors`.
+```bash
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
+  -H "x-api-key: $MESSAGE_LAYER_API_KEY" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `headerName` | `"x-api-key"` | Request header carrying the key |
-| `envKey` | `"MESSAGE_LAYER_API_KEY"` | Environment variable holding the expected key |
-| `protectedPrefixes` | `["/v1/"]` | URL path prefixes requiring the key |
-| `strict` | `false` | Return `503` when `envKey` is unset so misconfigured deployments fail closed |
+| `strict` | `false` | Answer `503` when the secret isn't set. Without it, such a server is open |
+| `headerName` | `"x-api-key"` | The header with the key |
+| `envKey` | `"MESSAGE_LAYER_API_KEY"` | The environment variable with the secret |
+| `protectedPrefixes` | `["/v1/"]` | The paths that need the key |
 
-```typescript
-apiKeyAuthPlugin({ strict: true, headerName: "x-api-key" })
-```
+Whoever holds the key can act as any principal, so keep it on servers and with agents that you trust with everything.
 
 ## `principal-token-auth`
 
-Import: `import { principalTokenAuthPlugin, mintPrincipalToken } from "message-layer/plugins/principal-token-auth"`
-Name: `"principal-token-auth"`
+Lets a browser or an agent act as one principal with a short-lived token. Your backend signs the token with `MESSAGE_LAYER_TOKEN_SECRET`:
 
-Verifies short-lived HS256 JWTs minted by your host application (`Authorization: Bearer <jwt>` over HTTP or `?token=<jwt>` over HTTP and WebSocket) and injects `x-principal` (and optionally `x-api-key`) downstream. Browsers authenticate without ever holding the static API key. Requests with a missing or invalid token pass through unchanged, so `principal-token-auth` only enforces authentication when paired with `api-key-header-auth` (`strict: true`).
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `envKey` | `"MESSAGE_LAYER_TOKEN_SECRET"` | Environment variable holding the HS256 signing secret |
-| `queryName` | `"token"` | Query parameter checked on HTTP and WebSocket requests |
-| `injectApiKey` | `true` | Inject `x-api-key` after verifying a token so `api-key-header-auth` accepts it |
-| `apiKeyEnvKey` | `"MESSAGE_LAYER_API_KEY"` | Env variable read when `injectApiKey` is `true` |
-| `apiKeyHeader` | `"x-api-key"` | Header name used for injected API key |
-| `protectedPrefixes` | `["/v1/"]` | Path prefixes the plugin acts on |
-| `replayWindowSeconds` | `0` (disabled) | Any value `> 0` enables in-process `jti` replay tracking, rejecting reused `jti` values until the token's `exp` elapses |
-
-### Minting tokens from trusted host code
-
-```typescript
+```ts
 import { mintPrincipalToken } from "message-layer/plugins/principal-token-auth";
 
 const token = mintPrincipalToken({
@@ -54,64 +64,117 @@ const token = mintPrincipalToken({
 });
 ```
 
-Token claims: `sub` (`actorId`), `oid` (`orgId`), `scp` (`scopes`), `pvd` (`provider`), `iat`, `exp` and `jti`.
+The browser sends it as a bearer token, or in the URL of a WebSocket:
 
-:::warning[Registration order with api-key-header-auth]
-Always register `api-key-header-auth` first and `principal-token-auth` second. Both wrap the HTTP `upgrade` event with `prependListener`, so registering `principal-token-auth` second ensures it runs first on WebSocket upgrades and injects `x-api-key` before `api-key-header-auth` checks it.
-:::
+```ts
+await fetch(`${baseUrl}/v1/channels`, {
+  headers: { authorization: `Bearer ${token}` },
+});
+
+new WebSocket(`${webSocketUrl}/v1/ws?token=${encodeURIComponent(token)}`);
+```
+
+The CLI sends one in place of the API key. An agent with a token can't change its actor or its scopes. The command still needs `MESSAGE_LAYER_PRINCIPAL` or `--principal`, but the server uses the principal from the token:
+
+```bash
+export MESSAGE_LAYER_API_KEY_HEADER=authorization
+export MESSAGE_LAYER_API_KEY="Bearer $TOKEN"
+```
+
+`events watch` can't send a token, so let such an agent [check for messages in a loop](/guides/wake-on-message).
+
+The plugin sets `x-principal` from a valid token and replaces the one the caller sent. A request without one passes through unchanged, so use it together with `api-key-header-auth`, which then refuses the request.
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `envKey` | `"MESSAGE_LAYER_TOKEN_SECRET"` | The environment variable with the signing secret |
+| `queryName` | `"token"` | The query parameter with the token |
+| `injectApiKey` | `true` | Add the API key to requests with a valid token |
+| `apiKeyEnvKey` | `"MESSAGE_LAYER_API_KEY"` | The environment variable with that key |
+| `apiKeyHeader` | `"x-api-key"` | The header for that key |
+| `protectedPrefixes` | `["/v1/"]` | The paths where tokens are read |
+| `replayWindowSeconds` | `0` | Above `0`, each token `jti` works once. Each server process keeps its own list |
+
+Tokens are HS256 JWTs with the claims `sub` (actor), `oid` (org), `scp` (scopes), `pvd` (provider), `iat`, `exp` and `jti`.
 
 ## `websocket`
 
-Import: `import { websocketPlugin } from "message-layer/plugins/websocket"`
-Name: `"websocket"`
+Serves the [WebSocket protocol](/reference/websocket), which `subscribe` of the SDK and `events watch` of the CLI use.
 
-Attaches the WebSocket upgrade server on `onServerBound`.
+```ts
+import { websocketPlugin } from "message-layer/plugins/websocket";
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `path` | `"/v1/ws"` | WebSocket upgrade path |
-
-See [WebSocket protocol](/reference/websocket) for the full frame specification.
-
-## `request-logging`
-
-Import: `import { requestLoggingPlugin } from "message-layer/plugins/request-logging"`
-Name: `"request-logging"`
-
-Logs method, path, status code and duration for every HTTP request.
-
-| Option | Default | Description |
-| --- | --- | --- |
-| `prefix` | `"[ml]"` | Log line prefix |
-
-## `health-meta`
-
-Import: `import { healthMetaPlugin } from "message-layer/plugins/health-meta"`
-Name: `"health-meta"`
-
-Adds `GET /health/meta` returning storage adapter, optional version and active plugin names:
-
-```json
-{
-  "ok": true,
-  "adapter": "postgres",
-  "version": "1.2.0",
-  "plugins": ["request-logging", "health-meta", "websocket"]
-}
+websocketPlugin();
 ```
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `includeAdapter` | `true` | Include the active `SqlDatabase` adapter name |
-| `version` | none | Optional application version string |
+| `path` | `"/v1/ws"` | Where clients connect |
 
-## `event-logger`
+## `request-logging`
 
-Import: `import { eventLoggerPlugin } from "message-layer/plugins/event-logger"`
-Name: `"event-logger"`
+Logs one line for each HTTP request, such as `[ml] POST /v1/messages -> 200 (4ms)`.
 
-Logs every `DomainEvent` emitted on the shared `EventBus`.
+```ts
+import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
+
+requestLoggingPlugin({ prefix: "[messages]" });
+```
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `prefix` | `"[event]"` | Log line prefix |
+| `prefix` | `"[ml]"` | The start of each line |
+
+## `event-logger`
+
+Logs one line for each event, such as `[event] message.appended org=org_01 streamSeq=4`.
+
+```ts
+import { eventLoggerPlugin } from "message-layer/plugins/event-logger";
+
+eventLoggerPlugin();
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `prefix` | `"[event]"` | The start of each line |
+
+## `health-meta`
+
+Adds `GET /health/meta`, which needs no authentication.
+
+```ts
+import { healthMetaPlugin } from "message-layer/plugins/health-meta";
+
+healthMetaPlugin({ version: "42" });
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `version` | none | The version of your application |
+| `includeAdapter` | `true` | Include the storage adapter |
+
+### Read the server's metadata
+
+`GET /health/meta`
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer api /health/meta
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/health/meta"
+```
+
+</CodeGroup>
+
+```json Response
+{
+  "ok": true,
+  "adapter": "postgres",
+  "version": "42",
+  "plugins": ["health-meta", "websocket"]
+}
+```

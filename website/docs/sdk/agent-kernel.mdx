@@ -1,0 +1,109 @@
+---
+title: Agent kernel
+description: Run the Pi coding agent in your own process, record its work in a channel, and approve each tool before it runs one.
+---
+
+The agent kernel runs the [Pi coding agent](https://www.npmjs.com/package/@mariozechner/pi-coding-agent) inside your program. Its messages and tool calls appear in a channel, and it asks before it uses a tool that nobody allowed.
+
+```bash
+npm install message-layer @mariozechner/pi-coding-agent@0.66.1
+```
+
+```typescript title="agent.ts"
+import { AgentKernel } from "message-layer/agent-kernel";
+
+const kernel = new AgentKernel({
+  baseUrl: "http://localhost:3000",
+  agentPrincipal: {
+    actorId: agentId,
+    orgId,
+    scopes: ["message:append", "tool:execute:read"],
+    provider: "agent-kernel",
+  },
+  adminPrincipal: {
+    actorId: aliceId,
+    orgId,
+    scopes: ["grant:create"],
+    provider: "agent-kernel",
+  },
+  streamId: channelId,
+  streamType: "channel",
+});
+```
+
+This agent may read files. For every other tool, it waits until your code answers, so check for requests until the turn is over:
+
+```typescript title="agent.ts"
+import { setTimeout as sleep } from "node:timers/promises";
+
+let running = true;
+
+const answerRequests = async () => {
+  while (running) {
+    for (const { requestId, toolName, args } of kernel.state.pendingApprovals) {
+      if (await askAlice(toolName, args)) {
+        await kernel.approve(requestId);
+      } else {
+        await kernel.deny(requestId);
+      }
+    }
+
+    await sleep(200);
+  }
+};
+
+await kernel.init();
+
+try {
+  await Promise.all([
+    kernel.prompt("Run the tests and fix what fails.").finally(() => {
+      running = false;
+    }),
+    answerRequests(),
+  ]);
+} finally {
+  kernel.dispose();
+}
+```
+
+`askAlice` stands for your own interface. It gets the name and the arguments of the tool and returns `true` or `false`.
+
+## Permissions for tools
+
+The permission for a tool is `tool:execute:<tool>`, such as `tool:execute:bash`. When the agent has it, as a scope or as a grant, the tool runs. Otherwise the kernel:
+
+1. Opens a permission request and posts it as an `approval_request` part.
+2. Pauses the turn. `kernel.state.status` is `"waiting_approval"`.
+3. Continues when you call `approve` or `deny`, and posts the answer as an `approval_response` part. A denied tool returns an error to the model.
+
+An approval creates a grant without a limit, so the agent doesn't ask again for that tool. The kernel looks only at the name of the permission: a grant that you limit to one resource or to a number of uses allows every call of the tool, and no use is counted. Answer through the kernel. It doesn't notice when someone resolves the request through the API.
+
+## Configuration
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `baseUrl` | `string` | yes | The server |
+| `agentPrincipal` | `KernelPrincipal` | yes | Who the agent acts as |
+| `adminPrincipal` | `KernelPrincipal` | yes | Who answers requests. Needs `grant:create` |
+| `streamId` | `string` | yes | The channel or thread to post in |
+| `streamType` | `"channel" \| "thread"` | yes | What `streamId` is |
+| `model` | `KernelModelInfo` | no | The model, as `{ provider, id, name? }` |
+| `cwd` | `string` | no | Working folder of the agent. Defaults to the current one |
+| `sessionDriver` | `AgentSessionDriver` | no | Runs another agent in place of Pi |
+
+## Methods
+
+| Method | What it does |
+| --- | --- |
+| `init()` | Starts the agent. Call it first |
+| `prompt(text)` | Posts the text, and resolves when the agent finished the turn |
+| `steer(text)`, `followUp(text)` | Send a message during the turn, or for after it |
+| `abort()` | Stops the turn |
+| `approve(requestId, notes?)`, `deny(requestId, notes?)` | Answer a request |
+| `onOutput(listener)` | Calls the listener with the text as the agent writes it |
+| `availableModels()`, `setModel(id)`, `cycleModel()` | List and change the model |
+| `dispose()` | Ends the session and refuses the tools that wait for an answer. Their permission requests stay open on the server |
+
+The kernel can't send an API key, so run it next to a server without `api-key-header-auth`.
+
+The repository has a [terminal client](https://github.com/neon-solutions/message-layer/tree/main/clients/terminal) built on the kernel.

@@ -5,6 +5,7 @@ export default defineMeta({
   pages: [
     "index",
     "auth-and-ops",
+    "webhooks",
     "memory-and-search",
     "streams-and-integrations",
   ],

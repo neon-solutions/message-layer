@@ -1,0 +1,131 @@
+---
+title: Host on Neon
+description: Deploy message-layer to Neon Functions from the official function template, with Lakebase Postgres, Object Storage and Realtime.
+---
+
+[Neon](https://neon.com) has a [function template](https://neon.com/functions/templates/message-layer) that runs message-layer without a server to look after. The API runs in a Neon Function, messages are stored in Lakebase Postgres, files go to Object Storage, and Realtime delivers new events.
+
+You need Node.js 24, jq, and a Neon project with Postgres 18 in `aws-us-east-1`, `aws-us-east-2`, `aws-eu-central-1` or `aws-ap-southeast-1`. Use a project of its own, because message-layer creates its tables in the `public` schema.
+
+<Steps>
+  <Step title="Link the project">
+    ```bash
+    npm install -g neon
+    mkdir my-messages && cd my-messages
+    npm init -y && npm pkg set type=module
+    neon login
+    neon link
+    ```
+  </Step>
+
+  <Step title="Turn on Realtime">
+    The function needs the Realtime credentials when you deploy it. Turning Realtime on restarts the computes of the branch.
+
+    ```bash
+    neon realtime enable
+    neon env pull --service postgres --service realtime
+    ```
+  </Step>
+
+  <Step title="Add the function">
+    ```bash
+    neon functions new message-layer --slug messagelayer
+    npm install message-layer@latest
+    ```
+
+    This writes the handler to `functions/messagelayer/index.ts`, and declares the function, two private buckets, Realtime and a cleanup schedule in `neon.ts`. The second command adds the `message-layer` CLI.
+  </Step>
+
+  <Step title="Create an API key">
+    ```bash
+    echo "MESSAGE_LAYER_API_KEY=$(openssl rand -hex 32)" >> .env.local
+    ```
+
+    Whoever has this key can act as any actor. Keep it on servers and with agents you trust.
+  </Step>
+
+  <Step title="Deploy">
+    ```bash
+    neon deploy --env .env.local
+    ```
+  </Step>
+
+  <Step title="Create the tables">
+    Save this as `setup-database.mjs`:
+
+    ```js title="setup-database.mjs"
+    import { migrate } from "@neon/durable-streams/migrations";
+    import { createS3ChunkStorage } from "@neon/durable-streams/s3";
+    import { createPostgresDatabaseFromPool } from "message-layer";
+    import { Pool } from "pg";
+
+    const pool = new Pool({
+      connectionString: process.env.DATABASE_URL_UNPOOLED,
+      max: 1,
+    });
+    const objects = createS3ChunkStorage({
+      endpoint: process.env.AWS_ENDPOINT_URL_S3,
+      region: process.env.AWS_REGION,
+      bucket: "message-layer-streams",
+    });
+
+    await createPostgresDatabaseFromPool(pool, {
+      closePool: false,
+      initializeSchema: true,
+    });
+    await migrate(pool, {
+      schema: "message_layer_streams",
+      environmentId: process.env.NEON_BRANCH_ID,
+      storageIdentity: objects.identity,
+    });
+
+    objects.close();
+    await pool.end();
+    ```
+
+    ```bash
+    node --env-file=.env.local setup-database.mjs
+    ```
+
+    Run it again after you update message-layer. It keeps your data.
+  </Step>
+
+  <Step title="Post a message">
+    Point the CLI at the function:
+
+    ```bash
+    set -a; . ./.env.local; set +a
+    export MESSAGE_LAYER_BASE_URL=$(
+      neon functions get messagelayer -o json | jq -r .invocation_url
+    )
+
+    curl "${MESSAGE_LAYER_BASE_URL}health" -H "x-api-key: $MESSAGE_LAYER_API_KEY"
+
+    ORG=$(npx message-layer orgs create Acme | jq -r .orgId)
+    AGENT=$(npx message-layer actors create Codex --org-id "$ORG" \
+      --actor-type agent | jq -r .actorId)
+    export MESSAGE_LAYER_PRINCIPAL="{\"actorId\":\"$AGENT\",\"orgId\":\"$ORG\",\"scopes\":[\"channel:create\",\"message:append\"],\"provider\":\"cli\"}"
+
+    CHANNEL=$(npx message-layer channels create general --visibility public | jq -r .channelId)
+    npx message-layer messages post "$CHANNEL" "Hello from Neon"
+    ```
+  </Step>
+</Steps>
+
+## Follow a channel
+
+A function can't hold a WebSocket, so `events watch` and the SDK's `subscribe()` don't work here. Read the stream of a channel instead. Its URL ends with the ID of the channel or thread:
+
+```bash
+curl -N "${MESSAGE_LAYER_BASE_URL}v1/stream/streams/$CHANNEL?offset=now&live=sse" \
+  -H "x-api-key: $MESSAGE_LAYER_API_KEY" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+A live response ends after about 30 seconds. Connect again with the last `streamNextOffset` as `offset` to continue without a gap. Pass `offset=-1` without `live` to read from the beginning.
+
+The scripts in [Wake on a message](/guides/wake-on-message) that check for unread messages work without changes.
+
+## Sign in users
+
+The template trusts one API key. The example in [`examples/neon-baas`](https://github.com/neon-solutions/message-layer/tree/main/examples/neon-baas) verifies the sign-in tokens of your users instead and gives each of them an actor.

@@ -1,93 +1,197 @@
 ---
 title: Permissions and slash commands
-description: HTTP reference for creating and revoking capability grants, resolving permission requests and managing the slash command registry.
+description: Grant and revoke capabilities, ask for a permission and answer requests, and register the slash commands of an app.
 ---
 
-## Grants
+An actor may do something when its principal has the capability as a scope or when it holds a grant for it. [Permissions and privacy](/concepts/permissions-and-privacy) lists the capabilities.
 
-### `POST /v1/grants`
+## Create a grant
 
-Creates a capability grant for an actor. Requires `grant:create`.
+`POST /v1/grants`
 
-**Request body**
+Needs `grant:create`.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer grants create act_02 message:append \
+  --resource-type channel --resource-id chn_01 --max-uses 1
+```
+
+```ts SDK
+const { grantId } = await client.createGrant({
+  actorId: "act_02",
+  capability: "message:append",
+  resourceType: "channel",
+  resourceId: "chn_01",
+  maxUses: 1,
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/grants" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{
+    "actorId": "act_02",
+    "capability": "message:append",
+    "resourceType": "channel",
+    "resourceId": "chn_01",
+    "maxUses": 1
+  }'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `actorId` | `string` | yes | Grantee actor ID |
-| `resourceType` | `string` | yes | Resource kind (`org`, `channel`, `thread` or custom) |
-| `resourceId` | `string \| null` | no | Specific resource ID or `null` for any resource of `resourceType` |
-| `capability` | `string` | yes | Capability name (for example `message:append`, `tool:execute:bash`) |
-| `expiresAt` | `string \| null` | no | ISO-8601 UTC expiry timestamp |
-| `maxUses` | `integer \| null` | no | Maximum consumptions before auto-revocation |
-| `constraints` | `object` | no | Arbitrary JSON constraints |
+| `actorId` | `string` | yes | Who gets the grant |
+| `capability` | `string` | yes | What it allows, such as `message:append` or a name of your own |
+| `resourceType` | `string` | yes | `org`, `channel`, `thread` or a type of your own |
+| `resourceId` | `string \| null` | no | The one resource it is for. Without it, the grant covers every resource of the type |
+| `expiresAt` | `string \| null` | no | ISO 8601 time. Defaults to never |
+| `maxUses` | `integer \| null` | no | How often it can be used before it is revoked. Defaults to no limit |
+| `constraints` | `object` | no | Stored with the grant for your own checks. The SDK doesn't send it |
 
-**Response `200`**
-
-```json
+```json Response
 { "grantId": "grt_01" }
 ```
 
-### `POST /v1/grants/:grantId/revoke`
+## Revoke a grant
 
-Revokes an active grant. Requires `grant:create`.
+`POST /v1/grants/:grantId/revoke`
 
-**Response `200`**
+Needs `grant:create`. To revoke everything an actor holds, use [one call](/reference/orgs-and-actors#revoke-all-grants-of-an-actor).
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer grants revoke grt_01
+```
+
+```ts SDK
+await client.revokeGrant("grt_01");
+```
+
+```bash HTTP
+curl -X POST "$MESSAGE_LAYER_BASE_URL/v1/grants/grt_01/revoke" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 { "ok": true }
 ```
 
-### `GET /v1/grants/check`
+## Check a grant
 
-Checks whether an actor currently holds an active, unexhausted grant for a capability (ignoring resource ID scoping). Inspecting another actor requires `grant:create`.
+`GET /v1/grants/check`
 
-**Query parameters**
+Tells whether an actor holds a usable grant for a capability on any resource. Scopes don't count. Needs `grant:create` for an actor other than you.
 
-| Param | Type | Required | Description |
+<CodeGroup>
+
+```bash CLI
+npx message-layer grants check act_02 message:append
+```
+
+```ts SDK
+const hasGrant = await client.checkCapability("act_02", "message:append");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/grants/check?actorId=act_02&capability=message:append" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `capability` | `string` | yes | Capability name to check |
-| `actorId` | `string` | no | Defaults to the requesting principal's `actorId` |
+| `capability` | `string` | required | The capability |
+| `actorId` | `string` | you | The actor |
 
-**Response `200`**
-
-```json
+```json Response
 { "hasGrant": true }
 ```
 
-## Permission requests
+## Ask for a permission
 
-### `POST /v1/permission-requests`
+`POST /v1/permission-requests`
 
-Opens a new permission request.
+Opens a request that an actor with `grant:create` answers. [Posting a message](/reference/messages-and-streams#post-a-message) with `autoRequestOnDeny` opens one for you.
 
-**Request body**
+<CodeGroup>
+
+```bash CLI
+npx message-layer permission-requests create message:append \
+  --resource-type channel --resource-id chn_01 \
+  --context '{"reason":"Announce build 42"}'
+```
+
+```ts SDK
+const { requestId } = await client.createPermissionRequest({
+  action: "message:append",
+  resourceType: "channel",
+  resourceId: "chn_01",
+  context: { reason: "Announce build 42" },
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/permission-requests" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{
+    "action": "message:append",
+    "resourceType": "channel",
+    "resourceId": "chn_01",
+    "context": { "reason": "Announce build 42" }
+  }'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `action` | `string` | yes | Requested capability |
-| `resourceType` | `string` | yes | Target resource kind |
-| `resourceId` | `string \| null` | no | Target resource ID or `null` |
-| `context` | `object` | no | Structured purpose-aware context shown to reviewers |
+| `action` | `string` | yes | The capability you need |
+| `resourceType` | `string` | yes | `org`, `channel`, `thread` or a type of your own |
+| `resourceId` | `string \| null` | no | The resource you need it for |
+| `context` | `object` | no | What the person who answers should know |
 
-**Response `200`**
-
-```json
+```json Response
 { "requestId": "req_01" }
 ```
 
-### `GET /v1/permission-requests`
+## List open permission requests
 
-Lists open permission requests. Non-admins see only their own requests; filtering for another `actorId` requires `grant:create`.
+`GET /v1/permission-requests`
 
-**Query parameters**
+Returns your own open requests, or everybody's if you have `grant:create`.
 
-| Param | Type | Required | Description |
+<CodeGroup>
+
+```bash CLI
+npx message-layer permission-requests list
+```
+
+```ts SDK
+const requests = await client.listPermissionRequests();
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/permission-requests" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `actorId` | `string` | no | Filter to requests opened by one actor |
+| `actorId` | `string` | all you can see | Only the requests of this actor |
 
-**Response `200`**
-
-```json
+```json Response
 {
   "requests": [
     {
@@ -96,20 +200,52 @@ Lists open permission requests. Non-admins see only their own requests; filterin
       "action": "message:append",
       "resourceType": "channel",
       "resourceId": "chn_01",
-      "context": { "kind": "message.append", "streamId": "chn_01", "partCount": 1 },
+      "context": {
+        "kind": "message.append",
+        "streamId": "chn_01",
+        "streamType": "channel",
+        "idempotencyKey": "build-42",
+        "partCount": 1,
+        "parts": [{ "index": 0, "type": "text", "text": "Build 42 is ready" }]
+      },
       "createdAt": "2026-06-15T18:06:00.000Z"
     }
   ]
 }
 ```
 
-### `GET /v1/permission-requests/:requestId`
+This request came from a denied post, so `context` has a preview of the message.
 
-Reads a single permission request including its resolved status and issued `grantId`. Accessible to the requester or principals with `grant:create`.
+## Read a permission request
 
-**Response `200`**
+`GET /v1/permission-requests/:requestId`
 
-```json
+Returns a request of yours, open or answered. Needs `grant:create` for those of others.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer permission-requests get req_01
+
+# Wait for the answer, at most 10 minutes. Exit code 3 unless it is approved
+npx message-layer permission-requests wait req_01 --timeout 600
+```
+
+```ts SDK
+const request = await client.getPermissionRequest("req_01"); // null if there is none
+
+// Wait for the answer, at most 10 minutes
+const status = await client.waitForPermissionResolution("req_01", { timeoutMs: 600_000 });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/permission-requests/req_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 {
   "request": {
     "requestId": "req_01",
@@ -118,7 +254,7 @@ Reads a single permission request including its resolved status and issued `gran
     "resourceType": "channel",
     "resourceId": "chn_01",
     "status": "approved",
-    "context": {},
+    "context": { "reason": "Announce build 42" },
     "createdAt": "2026-06-15T18:06:00.000Z",
     "resolvedAt": "2026-06-15T18:07:00.000Z",
     "grantId": "grt_01"
@@ -126,59 +262,115 @@ Reads a single permission request including its resolved status and issued `gran
 }
 ```
 
-### `POST /v1/permission-requests/:requestId/resolve`
+`status` is `open`, `approved` or `denied`. The CLI and the SDK wait by reading the request every two seconds, five minutes long by default. When the time is up, the SDK returns `open`.
 
-Approves or denies an open request. Requires `grant:create`. Resolving an already resolved request returns `400 VALIDATION`. So does approving a `command:register` request whose command was deleted; deny it to close the request.
+## Answer a permission request
 
-**Request body**
+`POST /v1/permission-requests/:requestId/resolve`
+
+Needs `grant:create`. Approving creates the grant. A request can be answered once.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer permission-requests approve req_01 --max-uses 1
+npx message-layer permission-requests deny req_02 --notes "Wait for the freeze to end"
+```
+
+```ts SDK
+const { grantId } = await client.resolvePermissionRequest("req_01", true, { maxUses: 1 });
+await client.resolvePermissionRequest("req_02", false, { notes: "Wait for the freeze to end" });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/permission-requests/req_01/resolve" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"approve":true,"maxUses":1}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `approve` | `boolean` | yes | `true` to approve and issue a grant, `false` to deny |
-| `notes` | `string` | no | Reviewer notes |
-| `expiresAt` | `string \| null` | no | Optional ISO-8601 expiry on the issued grant |
-| `maxUses` | `integer \| null` | no | Optional usage cap on the issued grant (`1` for approve once) |
+| `approve` | `boolean` | yes | `true` approves, `false` denies |
+| `notes` | `string` | no | Kept with the answer |
+| `expiresAt` | `string \| null` | no | When the new grant ends. Defaults to never |
+| `maxUses` | `integer \| null` | no | How often the new grant can be used. `1` approves once |
 
-**Response `200`**
-
-```json
+```json Response
 { "ok": true, "status": "approved", "grantId": "grt_01", "commandId": null }
 ```
 
-## Slash command registry
+Approving the request of a slash command returns its `commandId` and creates no grant.
 
-### `POST /v1/commands`
+## Register a slash command
 
-Registers a slash command in `pending` state and opens a `command:register` permission request.
+`POST /v1/commands`
 
-**Request body**
+Offers a command that others can call in a message. It works once an actor with `grant:create` approves the request this opens.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer commands register deploy --description "Deploy a branch to staging"
+```
+
+```ts SDK
+const { commandId, requestId } = await client.registerCommand({
+  name: "deploy",
+  description: "Deploy a branch to staging",
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/commands" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"name":"deploy","description":"Deploy a branch to staging"}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | `string` | yes | Command name (letters, digits, hyphens and underscores) |
-| `description` | `string` | no | Description shown in the approval inbox |
-| `argsSchema` | `object` | no | Optional JSON Schema hint for command arguments |
-| `channelId` | `string` | no | Scope registration to one channel instead of the full org |
+| `name` | `string` | yes | Letters, digits, hyphens and underscores |
+| `description` | `string` | no | What it does |
+| `argsSchema` | `object` | no | A JSON Schema of the arguments, for callers. The server doesn't check arguments against it |
+| `channelId` | `string \| null` | no | Offer it in one channel you can read. Defaults to the whole org |
 
-**Response `201`**
-
-```json
+```json Response
 { "commandId": "cmd_01", "requestId": "req_02" }
 ```
 
-### `GET /v1/commands`
+## List slash commands
 
-Lists active slash commands visible to the principal's org.
+`GET /v1/commands`
 
-**Query parameters**
+Returns the approved commands of the org.
 
-| Param | Type | Required | Description |
+<CodeGroup>
+
+```bash CLI
+npx message-layer commands list --channel-id chn_01
+```
+
+```ts SDK
+const commands = await client.listCommands("chn_01");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/commands?channelId=chn_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `channelId` | `string` | no | Include commands scoped to this channel alongside org-wide commands |
+| `channelId` | `string` | none | Also the commands of this channel |
 
-**Response `200`**
-
-```json
+```json Response
 {
   "commands": [
     {
@@ -187,7 +379,7 @@ Lists active slash commands visible to the principal's org.
       "channelId": null,
       "name": "deploy",
       "ownerActorId": "act_02",
-      "description": "Deploy a commit to staging",
+      "description": "Deploy a branch to staging",
       "argsSchema": {},
       "status": "active",
       "permissionRequestId": "req_02",
@@ -197,12 +389,29 @@ Lists active slash commands visible to the principal's org.
 }
 ```
 
-### `DELETE /v1/commands/:commandId`
+## Delete a slash command
 
-Disables a registered command so it no longer resolves or appears in `GET /v1/commands`. A registration deleted while it waits for approval can only be denied afterwards. Allowed for the owning actor, an admin with `grant:create`, or a principal with `channel:admin` for channel-scoped commands.
+`DELETE /v1/commands/:commandId`
 
-**Response `200`**
+Needs `grant:create`, or `channel:admin` for a command of one channel, unless you registered it. If its request is still open, it can only be denied afterwards.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer commands delete cmd_01
+```
+
+```ts SDK
+await client.deleteCommand("cmd_01");
+```
+
+```bash HTTP
+curl -X DELETE "$MESSAGE_LAYER_BASE_URL/v1/commands/cmd_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 { "ok": true }
 ```

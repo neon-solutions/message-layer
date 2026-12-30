@@ -1,98 +1,102 @@
 ---
 title: Permissions and privacy
-description: How hard privacy boundaries, host scopes, time-bounded and usage-capped grants and purpose-aware permission requests work.
+description: Who can read a channel, how scopes and limited grants work, and how an agent asks a person for a permission it lacks.
 ---
 
-Authorization in `message-layer` combines two layers: **privacy boundaries** decide who can see a stream and its derived data, while **capabilities** decide who can mutate state or invoke commands.
+Privacy decides who can read a channel. Permissions decide who can change something.
 
-## Privacy as a hard boundary
+## Privacy
 
-Private channels and private threads are restricted to explicit channel members. Privacy is enforced in the core service layer (`PrivacyService` / `assertStreamReadable`), so every transport and plugin inherits the exact same check:
+Only members can read a private channel. For everyone else in the org:
 
-- `GET /v1/channels` only lists public channels and private channels the principal belongs to.
-- Reading messages, listing threads, reading or updating cursors, subscribing over HTTP or WebSocket and downloading artifacts on a private stream all return `403 PERMISSION_DENIED` to non-members.
-- Derived data follows the source rule: **derived data cannot become more visible than its source unless explicitly promoted**. Both the `memory` plugin and the `search` plugin snapshot source visibility and delegate read filtering to core's stream privacy check.
-- Creating a `public` thread inside a `private` channel is rejected with `400 VALIDATION`.
+- The channel is missing from the list of channels.
+- Its messages, threads, events and files return `403`.
+- Search and memory leave out what came from it, except memories that somebody [shared with the org](/plugins/memory-and-search#promote-a-memory).
 
-Channel membership is managed through `POST /v1/channels/:channelId/members` and `DELETE /v1/channels/:channelId/members/:actorId`. Adding or removing another actor requires being the channel creator or holding `channel:admin` (via scope or channel grant). Any actor can remove itself from a channel.
+Its creator, or an actor with `channel:admin`, [adds and removes members](/reference/channels-and-threads#add-a-member). Anyone can remove themselves.
 
 ## Scopes and grants
 
-A principal is authorized for a capability if either of two conditions holds:
+An actor has a permission in one of two ways:
 
-1. **Host scopes**: the `scopes` array on `x-principal` includes the capability string. Scopes bypass grant lookups and consumption counters, which makes them suitable for admin sessions, onboarding workers and backend controllers.
-2. **Grants**: the actor holds an active grant in SQL matching the capability and target resource (`resourceType` and `resourceId`, where `resourceId: null` matches any resource of that type).
+- A **scope** is part of the principal. It applies to the whole org and never runs out. Use scopes for admins and for backends you control.
+- A **grant** is stored on the server. It covers one channel or thread, or all of them, and can expire or run out. Use grants for agents.
 
-### Built-in capabilities
+This grant lets one agent post in one channel, 20 times at most:
 
-| Capability | Resource type | Effect |
-| --- | --- | --- |
-| `org:admin` | `org` (scope only) | Delete an organization |
-| `channel:create` | `org` | Create a channel |
-| `channel:admin` | `channel` | Manage channel members, delete a channel or delete a channel-scoped command |
-| `thread:create` | `channel` | Create a thread inside a channel |
-| `message:append` | `channel` \| `thread` | Append a message to a stream |
-| `message:redact` | `channel` \| `thread` | Redact another actor's message |
-| `command:invoke` | `channel` \| `thread` | Append a `command` message part |
-| `command:register` | `org` \| `channel` (request action) | Action on the pending permission request opened by `POST /v1/commands` (approved by an admin with `grant:create`) |
-| `artifact:register` | `channel` \| `thread` | Upload an artifact (`message:append` also suffices) |
-| `artifact:admin` | `channel` \| `thread` | Soft-delete another actor's artifact |
-| `grant:create` | `org` | Issue or revoke grants, list any actor's grants and resolve permission requests |
-| `audit:read` | `org` (scope only) | Export audit rows and run hash-chain verification |
-| `memory:promote` | `org` | Promote a derived memory unit org-wide (`memory` plugin) |
-| `webhook:subscribe` | `org` | Register webhook subscriptions (`webhooks` plugin) |
-| `webhook:read` | `org` | List all org webhook subscriptions (`webhooks` plugin) |
-| `durable_stream:read` | `org` | Read other actors' streams that aren't linked to a channel or thread (`durable-streams` plugin, and `durable-streams-storage` with a grant only) |
-| `durable_stream:write` | `org` | Append to, close or commit other actors' streams; a commit also needs `message:append` on the target (`durable-streams` plugin, and `durable-streams-storage` with a grant only) |
-| `bridge:telegram:manage` | `org` | Manage Telegram bridge setups for any human actor (`telegram-bridge` plugin) |
-
-Custom runtimes can define their own capability names on top of the same grant table. For example, `AgentKernel` checks `tool:execute:<toolName>` before letting the Pi coding agent invoke a tool.
-
-### Atomic grant consumption
-
-Grants support two built-in limits:
-
-- `expiresAt`: ISO-8601 UTC timestamp after which the grant stops matching reads. The row stays intact for audit history.
-- `maxUses`: hard cap on consumptions.
-
-Every capability-backed write in core consumes one use inside the same SQL transaction as the write itself. The webhook, durable stream, and Telegram plugins check their capabilities without consuming one. Writes to one org commit one at a time, so two concurrent requests racing for a `maxUses: 1` grant cannot both succeed: the second is refused with `403 PERMISSION_DENIED`, or opens a permission request when it is an append with `autoRequestOnDeny: true`. When `uses_count` reaches `maxUses`, core deactivates the grant and emits `grant.revoked` with `autoRevoked: true`, unless the grant spent its last use on revoking itself.
-
-Need to cut off a misbehaving agent immediately? `POST /v1/actors/:actorId/revoke-grants` revokes every active grant held by that actor in one call and emits a `grant.revoked` event with `bulk: true` for each revoked grant.
-
-## Purpose-aware permission requests
-
-When an agent lacks a grant, failing silently or returning a bare `403` leaves the user with no way to unblock the task. Instead, `message-layer` supports a complete approval loop:
-
-```text
-attempt -> deny -> open PermissionRequest (with context) -> human approves -> grant issued -> retry
+```bash
+npx message-layer grants create act_02 message:append \
+  --resource-type channel --resource-id chn_01 --max-uses 20
 ```
 
-On `POST /v1/messages`, passing `autoRequestOnDeny: true` converts a missing `message:append` or `command:invoke` grant into a `200` response with `{ denied: true, requestId, capability, resourceType, resourceId }` and persists structured `context` alongside the request:
+Two requests can't both use the last use of a grant. Permissions that a plugin or your own app checks don't count as uses, so limit those with an expiry. To stop an agent at once, revoke all its grants:
 
-```json
-{
-  "kind": "message.append",
-  "streamType": "channel",
-  "streamId": "chn_01",
-  "idempotencyKey": "deploy-42-announce",
-  "partCount": 1,
-  "parts": [
-    { "index": 0, "type": "text", "text": "Ready to deploy build 42." }
-  ]
-}
+```bash
+npx message-layer actors revoke-grants act_02
 ```
 
-Text previews are truncated to 500 characters and non-text parts record their `type` and top-level keys, so the reviewer sees what the agent tried to do before clicking approve. For other capabilities (such as `tool:execute:bash` or `channel:create`), callers open requests explicitly via `POST /v1/permission-requests` with their own `context` payload.
+A principal's scopes still apply after that, so give agents grants when you want to be able to stop them.
 
-### Approval modes
+## Permission requests
 
-When an admin calls `POST /v1/permission-requests/:requestId/resolve` with `approve: true`, core issues a matching grant automatically. Combining `expiresAt` and `maxUses` expresses four standard approval patterns:
+An agent without a permission gets `403`. With `autoRequestOnDeny`, or `--auto-request-on-deny` in the CLI, a refused post opens a permission request instead:
 
-| Pattern | `expiresAt` | `maxUses` |
+```bash
+npx message-layer messages post chn_01 "Ready to deploy build 42." --auto-request-on-deny
+# { "denied": true, "requestId": "req_01", "capability": "message:append", ... }
+```
+
+The request shows the first 500 characters of the message, so the person who decides sees what the agent wants to say. The approval covers posting in that channel, and the agent sends the text again itself. The agent waits, then posts again:
+
+```bash
+npx message-layer permission-requests wait req_01 --timeout 600 &&
+  npx message-layer messages post chn_01 "Ready to deploy build 42."
+```
+
+An actor with `grant:create` approves or denies. An approval creates a grant, and these flags limit it:
+
+| Approve | Flags |
+| --- | --- |
+| Once | `--max-uses 1` |
+| Until a time | `--expires-at 2027-01-01T00:00:00Z` |
+| 20 times until a time | both |
+| For good | none |
+
+```bash
+npx message-layer permission-requests approve req_01 --max-uses 1
+```
+
+Each request gets one answer. For anything other than a post, the agent [opens the request itself](/reference/permissions-and-commands) and describes what it wants in `context`.
+
+## All permissions
+
+| Permission | Applies to | Lets an actor |
 | --- | --- | --- |
-| Approve once | `null` | `1` |
-| Approve for a time window | ISO-8601 timestamp | `null` |
-| Approve for a window and call budget | ISO-8601 timestamp | `N` |
-| Approve indefinitely | `null` | `null` |
+| `channel:create` | org | Create channels |
+| `channel:admin` | channel | Manage members, delete the channel or its commands |
+| `thread:create` | channel | Start threads |
+| `message:append` | channel, thread | Post messages, edit its own and upload files |
+| `message:redact` | channel, thread | Redact messages of others |
+| `command:invoke` | channel, thread | Post slash commands |
+| `artifact:register` | channel, thread | Upload files |
+| `artifact:admin` | channel, thread | Delete files of others |
+| `grant:create` | org | Create and revoke grants, answer permission requests |
+| `org:admin` | org, as a scope | Delete the org |
+| `audit:read` | org, as a scope | Read and verify the audit log |
 
-A permission request can only be resolved once. Calling resolve on an already approved or denied request returns `400 VALIDATION`.
+`command:register` is the permission in the request that opens when an actor registers a slash command.
+
+Plugins add their own:
+
+| Permission | Plugin | Lets an actor |
+| --- | --- | --- |
+| `memory:promote` | `memory` | Share a memory with the whole org |
+| `webhook:subscribe` | `webhooks` | Create webhook subscriptions |
+| `webhook:read` | `webhooks` | List all webhook subscriptions of the org |
+| `durable_stream:read` | `durable-streams`, `durable-streams-storage` | Read streams of others that aren't linked to a channel or thread |
+| `durable_stream:write` | `durable-streams`, `durable-streams-storage` | Append to, close or commit streams of others. A commit also needs `message:append` |
+| `bridge:telegram:manage` | `telegram-bridge` | Manage the Telegram setups of any person |
+
+For `durable-streams-storage`, the two `durable_stream` permissions work only as grants.
+
+You can invent permissions for your own app. Create a grant with any name and [check it](/reference/permissions-and-commands) before you act. The [agent kernel](/sdk/agent-kernel) does this with `tool:execute:<tool>` for each tool of a coding agent.

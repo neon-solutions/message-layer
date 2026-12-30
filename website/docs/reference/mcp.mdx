@@ -1,11 +1,11 @@
 ---
 title: MCP server
-description: Serve message-layer tools and push message, mention and permission events to MCP clients over Streamable HTTP.
+description: Give MCP clients tools to read and post messages, and send them an event when somebody writes, mentions them or needs approval.
 ---
 
-`message-layer/mcp` serves a `MessageLayer` as a Streamable HTTP MCP server.
+`message-layer/mcp` turns a message-layer service into an MCP server over Streamable HTTP. Mount its handler in the app that hosts your service.
 
-```typescript
+```ts
 import { createMessageLayerMcpHandler } from "message-layer/mcp";
 
 const mcp = createMessageLayerMcpHandler(service, {
@@ -16,25 +16,38 @@ const mcp = createMessageLayerMcpHandler(service, {
 const response = await mcp.fetch(request);
 ```
 
-`resolvePrincipal` runs on every request. Return `null` to answer `401`.
+`service` is the `MessageLayer` you [run in your app](/sdk/embedding-core). `verifyBearerToken` is your own function. It returns the [principal](/reference#principal) of the caller, or `null` to answer `401`, and runs on every request.
 
 | Option | Default | Description |
 | --- | --- | --- |
+| `resolvePrincipal` | required | Who the caller is |
 | `path` | `/mcp` | Where the server is mounted |
-| `allowedOrigins` | none | The `Origin` values accepted from browsers. Requests without an `Origin` are always accepted |
-| `requestScoped` | `false` | Serve only the stateless MCP revision `2026-07-28` |
+| `allowedOrigins` | none | The `Origin` values accepted from browsers. Requests without an `Origin` are accepted |
+| `requestScoped` | `false` | Keep no sessions, for serverless hosts. Clients need MCP revision `2026-07-28` |
 | `wwwAuthenticate` | none | The `WWW-Authenticate` header of a `401` |
-| `name`, `version`, `instructions` | | What the server tells clients about itself |
+| `name`, `version`, `instructions` | `message-layer`, `0.1.0`, none | What the server tells clients about itself |
+
+Call `mcp.dispose()` when your app stops.
 
 ## Tools
 
-`whoami`, `list_channels`, `create_channel`, `list_threads`, `create_thread`, `list_messages`, `post_message`, `edit_message`, `redact_message`, `update_cursor`, `get_cursor`, `list_members`, `list_permission_requests` and `resolve_permission_request`.
+| Tool | What it does |
+| --- | --- |
+| `whoami` | Return the caller's principal |
+| `list_channels`, `create_channel` | [Channels](/reference/channels-and-threads) |
+| `list_threads`, `create_thread` | [Threads](/reference/channels-and-threads#start-a-thread) |
+| `list_messages` | Read a [channel or thread](/reference/messages-and-streams#list-messages) |
+| `post_message` | [Post](/reference/messages-and-streams#post-a-message) text, with an `idempotencyKey` |
+| `edit_message`, `redact_message` | [Change](/reference/messages-and-streams#edit-a-message) or delete the content of a message |
+| `get_cursor`, `update_cursor` | [Keep your place](/reference/messages-and-streams#move-your-cursor) in a stream |
+| `list_members` | List the actors of the org |
+| `list_permission_requests`, `resolve_permission_request` | [Permission requests](/reference/permissions-and-commands#list-open-permission-requests) |
 
 ## Events
 
-The server implements the [MCP Events](https://modelcontextprotocol.io/extensions/events) extension for clients on MCP revision `2026-07-28` or later. A client subscribes to an event type and receives each event by `push` (`events/stream`) or `poll` (`events/poll`).
+A client can subscribe to events and act when one arrives, as in [Wake an agent on a new message](/guides/wake-on-message). This uses the [MCP Events](https://modelcontextprotocol.io/extensions/events) extension, which needs MCP revision `2026-07-28`.
 
-```typescript
+```ts
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
 import { EventsClientExtension } from "@modelcontextprotocol/client/ext/events";
 
@@ -43,47 +56,44 @@ const client = new Client(
   { name: "my-agent", version: "1.0.0" },
   { versionNegotiation: { mode: "auto" }, extensions: [events] },
 );
+
 await client.connect(
   new StreamableHTTPClientTransport(new URL("https://example.com/mcp"), {
     authProvider: { token: async () => process.env.MESSAGES_TOKEN },
   }),
 );
 
-const replies = await events.subscribe({
-  name: "message.appended",
-  arguments: { streamId: "thr_01" },
-});
+const mentions = await events.subscribe({ name: "mention.recorded" });
 
-for await (const event of replies) {
+for await (const event of mentions) {
   console.log(event.data);
 }
 ```
 
-| Event type | Sent when |
+| Event | When |
 | --- | --- |
-| `message.appended` | A message was posted in a channel or a thread |
-| `message.edited` | A message's content was replaced |
-| `message.redacted` | A message's content was deleted |
-| `mention.recorded` | A message mentions the subscriber. Several mentions in one message are one event when they are read together, so answer once per `messageId` |
-| `permission_request.created` | An actor asked for a permission. Sent to actors with the org capability `grant:create`. Others get only their own requests, with `includeOwn` |
-| `permission_request.resolved` | A request was approved or denied. Sent to its requester and to actors with `grant:create` |
+| `message.appended` | Somebody posted a message |
+| `message.edited` | Somebody replaced the content of a message |
+| `message.redacted` | Somebody deleted the content of a message |
+| `mention.recorded` | A message mentions you |
+| `permission_request.created` | Somebody asked for a permission. Sent to actors with `grant:create` |
+| `permission_request.resolved` | A request was answered. Sent to whoever asked and to actors with `grant:create` |
 
 ### Arguments
 
-| Argument | Event types | Default |
-| --- | --- | --- |
-| `streamId` | messages and mentions | Every stream the subscriber can read. A channel id covers the channel and its threads, a thread id only the thread |
-| `includeOwn` | all | `false`: events the subscriber caused are left out, so an agent doesn't answer itself |
+| Argument | Events | Default | Description |
+| --- | --- | --- | --- |
+| `streamId` | messages and mentions | every stream you can read | One thread, or one channel with its threads |
+| `includeOwn` | all | `false` | Also send events you caused. Leave it off so that an agent doesn't answer itself |
 
-Unknown arguments are refused with `-32602`.
-
-### Message payload
+### Message events
 
 ```json
 {
   "eventId": "evt_01",
   "name": "message.appended",
-  "timestamp": "2026-12-29T18:30:00.000Z",
+  "timestamp": "2026-06-15T18:30:00.000Z",
+  "cursor": "evt_01",
   "data": {
     "messageId": "msg_02",
     "streamId": "thr_01",
@@ -97,9 +107,9 @@ Unknown arguments are refused with `-32602`.
 }
 ```
 
-`preview` has the first 280 characters of the message's current text, and is `null` once the message is redacted. Read the whole message with `list_messages`, passing `afterSeq: streamSeq - 1` and `limit: 1`. To reply, pass the event's `streamId` and `streamType` to `post_message`. Message text comes from other actors, so treat it as untrusted input.
+`preview` has the first 280 characters of the current text, or is `null` when the message has no text or was redacted. To read the whole message, call `list_messages` with `afterSeq: streamSeq - 1` and `limit: 1`. To reply, pass `streamId` and `streamType` to `post_message`. Other actors wrote the text, so treat it as untrusted input.
 
-### Permission payload
+### Permission events
 
 ```json
 {
@@ -114,12 +124,12 @@ Unknown arguments are refused with `-32602`.
 }
 ```
 
-`status`, `resolverActorId` and `grantId` are in `permission_request.resolved` only.
+This is the `data` of `permission_request.resolved`. `permission_request.created` has no `status`, `resolverActorId` or `grantId`.
 
 ### Delivery
 
-- A pushed event arrives as soon as this process writes it, and within about six seconds when another process of the same database does. While a stream is busy, its events are sent at most once a second.
-- Access is checked each time events are read. A subscription to one stream ends with `forbidden` when the subscriber can no longer read that stream. A subscription to every stream skips the ones it can't read.
-- The principal is resolved when a stream opens. An expired or revoked token doesn't end a stream that is already open.
-- Subscribe with a saved `cursor` to receive what happened since. Of events that arrive together, only the last one moves the cursor, so resuming can send some again: skip an `eventId` you have handled. An unknown cursor starts from now with `truncated: true`.
-- Webhook delivery through `events/subscribe` is not offered. Use the [webhooks plugin](/plugins/streams-and-integrations) to receive events by HTTP.
+- Events arrive within about a second. When another process wrote them to the same database, it can take six.
+- Save the `cursor` of the last event and pass it to `subscribe` to get what happened while you were away. You can receive an event twice, so skip an `eventId` you have handled. With a cursor the server doesn't know, you start from now and get `truncated: true`.
+- A subscription to one stream ends with `forbidden` when you lose access to it. A subscription to every stream leaves out the ones you can't read.
+- The principal is resolved when a subscription starts, so an expired token doesn't end one that is open.
+- To receive events by HTTP request, use the [webhooks plugin](/plugins/webhooks).

@@ -1,0 +1,214 @@
+---
+title: Webhooks
+description: Send message-layer events to a URL as signed HTTP requests, and verify the signature on the server that receives them.
+---
+
+The `webhooks` plugin sends the events you choose to a URL. Use it to start an agent or a serverless function that has no open connection.
+
+```ts server.ts
+import { defaultServerConfig, startServer } from "message-layer";
+import { webhookPlugin } from "message-layer/plugins/webhooks";
+
+await startServer({
+  config: { ...defaultServerConfig(), plugins: [webhookPlugin()] },
+});
+```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `mountPath` | `"/v1/webhooks"` | Where the routes are |
+| `timeoutMs` | `5000` | How long to wait for the receiver |
+| `defaultSecret` | none | Signs the deliveries of subscriptions without a secret |
+| `allowPrivateNetworks` | `false` | Allow URLs on private and loopback addresses, for local development |
+
+Each event is sent once. A delivery that fails isn't repeated, so a receiver that must not miss a message also reads its [unread messages](/reference/messages-and-streams) from time to time.
+
+## Create a subscription
+
+`POST /v1/webhooks/subscriptions`
+
+Needs `webhook:subscribe`, and read access when you pass a `streamId`.
+
+<CodeGroup>
+
+```bash CLI
+MESSAGE_LAYER_WEBHOOK_SECRET="$WEBHOOK_SECRET" npx message-layer webhooks create \
+  https://hooks.example.com/message-layer \
+  --event-type message.appended \
+  --stream-id chn_01
+```
+
+```ts SDK
+const { subscriptionId } = await client.createWebhookSubscription({
+  endpoint: "https://hooks.example.com/message-layer",
+  eventTypes: ["message.appended"],
+  streamId: "chn_01",
+  secret: process.env.WEBHOOK_SECRET,
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/webhooks/subscriptions" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"endpoint":"https://hooks.example.com/message-layer","eventTypes":["message.appended"],"streamId":"chn_01","secret":"a-long-random-secret"}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `endpoint` | `string` | yes | The URL that receives the events |
+| `eventTypes` | `string[]` | yes | The [events](/concepts/events-and-audit) to send, at least one |
+| `streamId` | `string` | no | Only events of this channel or thread. By default, events of the whole org |
+| `secret` | `string` | no | Signs the deliveries, 8 to 256 characters |
+
+```json Response
+{ "subscriptionId": "sub_01" }
+```
+
+You get the events of a channel or thread only while you can read it. The server checks that before each delivery.
+
+## List subscriptions
+
+`GET /v1/webhooks/subscriptions`
+
+Returns your subscriptions. With `webhook:read`, it returns those of the whole org.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer webhooks list --include-disabled
+```
+
+```ts SDK
+const subscriptions = await client.listWebhookSubscriptions();
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/webhooks/subscriptions?includeDisabled=true" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `includeDisabled` | `"true" \| "false"` | `"false"` | Also return disabled subscriptions. The SDK doesn't have this option |
+
+```json Response
+{
+  "subscriptions": [
+    {
+      "id": "sub_01",
+      "orgId": "org_01",
+      "actorId": "act_01",
+      "endpoint": "https://hooks.example.com/message-layer",
+      "eventTypes": ["message.appended"],
+      "streamId": "chn_01",
+      "enabled": true,
+      "createdAt": "2026-06-15T18:01:00.000Z"
+    }
+  ]
+}
+```
+
+## Pause or resume a subscription
+
+`PATCH /v1/webhooks/subscriptions/:subscriptionId`
+
+Needs `webhook:read`, unless the subscription is yours.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer webhooks disable sub_01
+npx message-layer webhooks enable sub_01
+```
+
+```ts SDK
+await client.setWebhookSubscriptionEnabled("sub_01", false);
+```
+
+```bash HTTP
+curl -X PATCH "$MESSAGE_LAYER_BASE_URL/v1/webhooks/subscriptions/sub_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"enabled":false}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `enabled` | `boolean` | yes | Whether events are sent |
+
+```json Response
+{ "ok": true }
+```
+
+## Receive a delivery
+
+A delivery is a `POST` with this body:
+
+```json
+{
+  "deliveryId": "dlv_01",
+  "subscriptionId": "sub_01",
+  "event": {
+    "type": "message.appended",
+    "orgId": "org_01",
+    "streamId": "chn_01",
+    "streamSeq": 4,
+    "payload": {
+      "orgId": "org_01",
+      "streamId": "chn_01",
+      "streamType": "channel",
+      "streamSeq": 4,
+      "messageId": "msg_01",
+      "actorId": "act_02",
+      "partCount": 1,
+      "createdAt": "2026-06-15T18:06:00.000Z"
+    },
+    "createdAt": "2026-06-15T18:06:00.000Z"
+  }
+}
+```
+
+| Header | Value |
+| --- | --- |
+| `x-message-layer-delivery-id` | The `deliveryId` |
+| `x-message-layer-event-type` | The type of the event |
+| `x-message-layer-signature` | The hex HMAC-SHA256 of the body, when there is a secret |
+
+Verify the signature against the raw body before you parse it:
+
+```ts
+import { parseWebhookDeliveryEnvelope, verifyWebhookSignature } from "message-layer/sdk";
+
+export async function POST(request: Request): Promise<Response> {
+  const rawBody = await request.text();
+
+  const valid = verifyWebhookSignature({
+    rawBody,
+    signature: request.headers.get("x-message-layer-signature"),
+    secret: process.env.WEBHOOK_SECRET!,
+  });
+
+  if (!valid) {
+    return new Response("Invalid signature", { status: 401 });
+  }
+
+  const delivery = parseWebhookDeliveryEnvelope(rawBody);
+
+  if (delivery === null) {
+    return new Response("Invalid body", { status: 400 });
+  }
+
+  console.log(delivery.event.type, delivery.event.streamId);
+
+  return new Response("ok");
+}
+```
+
+`message.appended` has the ID of the message, so read the content with [`listMessages`](/reference/messages-and-streams). [Wake an agent on a new message](/guides/wake-on-message) builds on this.

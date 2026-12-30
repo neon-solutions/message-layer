@@ -1,75 +1,87 @@
 ---
-title: Embedding core in-process
-description: Run MessageLayer without HTTP using PGlite or Postgres, or compose Effect v4 services directly with buildMessageLayerLive.
+title: Embed the core
+description: Run message-layer inside your own Node.js process, with promises or as Effect services, on embedded Postgres or your own.
 ---
 
-For server-side integrations, CLI tools or zero-mock test suites, you can embed `MessageLayer` directly in your Node.js process with no HTTP server.
+`MessageLayer` is the service behind the HTTP server. Use it directly in tests, scripts or a backend that already has its own routes.
 
-## Promise API (`MessageLayer`)
-
-```typescript
+```ts
 import { MessageLayer } from "message-layer";
 import { createPgliteDatabase } from "message-layer/storage/pglite";
 
 const db = await createPgliteDatabase("memory://embedded");
 const service = new MessageLayer(db);
 
-const orgId = await service.createOrg("Embedded Workspace");
-const aliceId = await service.createActor(orgId, "human", "Alice");
+const orgId = await service.createOrg("Acme");
+const actorId = await service.createActor(orgId, "human", "Alice");
 
 const principal = {
-  actorId: aliceId,
+  actorId,
   orgId,
-  scopes: ["channel:create", "message:append", "audit:read"],
+  scopes: ["channel:create", "message:append"],
   provider: "in-process",
 };
 
 const channelId = await service.createChannel(principal, "general", "public");
+
 await service.appendMessage(principal, {
   streamId: channelId,
   streamType: "channel",
-  parts: [{ type: "text", payload: { text: "Hello from in-process core." } }],
-  idempotencyKey: "msg-1",
+  parts: [{ type: "text", payload: { text: "Hello!" } }],
+  idempotencyKey: "hello-1",
 });
 
-const verification = await service.verifyAuditChain(orgId);
-console.log(verification); // { valid: true, firstBadIndex: null, total: ... }
+console.log(await service.verifyAuditChain(orgId));
 
 await service.dispose();
 await db.close?.();
 ```
 
-To embed against Postgres instead of PGlite, swap the database factory:
+For Postgres, create the database with the other adapter:
 
-```typescript
+```ts
 import { createPostgresDatabase } from "message-layer/storage/postgres";
 
 const db = await createPostgresDatabase(process.env.DATABASE_URL!);
-const service = new MessageLayer(db);
 ```
 
-### Passing custom artifact storage or an event bus
+## Options
 
-`new MessageLayer(db, options)` accepts an optional `MessageLayerOptions` object:
+`new MessageLayer(db, options)` takes:
 
-- `storage`: a `StorageAdapter` instance (`S3StorageAdapter`, `LocalFileSystemStorageAdapter` or `InMemoryStorageAdapter`)
-- `maxArtifactBytes`: override the 10 MB default artifact size cap
-- `bus`: a shared `EventBus` instance so in-process listeners receive domain events immediately after commit
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `storage` | `StorageAdapter` | in memory | Where [artifacts](/reference/artifacts-and-audit) are stored: `S3StorageAdapter`, `LocalFileSystemStorageAdapter` or `InMemoryStorageAdapter` |
+| `maxArtifactBytes` | `number` | 10 MB | The largest artifact |
+| `bus` | `EventBus` | `InProcessEventBus` | Receives each event after it is committed |
 
-## Effect v4 services (`buildMessageLayerLive`)
+## Serve it over HTTP
 
-If your application already runs on Effect v4, import `buildMessageLayerLive` and the granular `Context.Service` tags directly from `message-layer`:
+`createApp(service)` returns the HTTP API as an app with a web-standard `fetch`, for hosts that call a handler instead of a port:
 
-- `OrgService`
-- `ChannelService`
-- `MessageService`
-- `GrantService`
-- `PermissionRequestService`
-- `CommandService`
-- `ArtifactService`
-- `AuditService`
-- `ClientService`
-- `PrivacyService`
-- `DatabaseService`, `EventBusService`, `EventEmitterService`, `BlobStorageService`, `RuntimeClockId`
+```ts
+import { createApp } from "message-layer";
 
-You can also create the web-standard HTTP app without binding a TCP port via `createApp(service)` and `toEffectWebHandler` (this is how `examples/neon-baas` serves `message-layer` inside a Neon Function `fetch(request)` handler).
+const app = createApp(service);
+
+export default {
+  fetch: (request: Request) => app.fetch(request),
+};
+```
+
+The API trusts the `x-principal` header, so check who is calling before you pass a request on. [Host on Neon](/deployment/neon) is a complete example.
+
+## Effect services
+
+In an Effect v4 program, `buildMessageLayerLive(db, options)` is a layer with the same options. It provides one service for each area, such as `OrgService`, `ChannelService`, `MessageService`, `GrantService`, `PermissionRequestService` and `AuditService`, all exports of `message-layer`.
+
+```ts
+import { Effect } from "effect";
+import { buildMessageLayerLive, OrgService } from "message-layer";
+
+const program = Effect.gen(function* () {
+  const orgs = yield* OrgService;
+
+  return yield* orgs.createOrg("Acme");
+}).pipe(Effect.provide(buildMessageLayerLive(db)));
+```

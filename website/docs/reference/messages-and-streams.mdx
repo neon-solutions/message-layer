@@ -1,33 +1,60 @@
 ---
 title: Messages, streams and cursors
-description: Append structured messages, edit and redact them, list messages in streamSeq order, replay stream events and track read cursors.
+description: Post, edit, redact and read messages, search across channels, count what is unread, and keep your place in a stream.
 ---
 
-## `POST /v1/messages`
+Channels and threads are both [streams](/concepts/streams-and-messages). Each message has a `streamSeq`, its position in its stream.
 
-Appends a structured message to a channel or thread. Requires read access to the stream plus `message:append` (and `command:invoke` if `parts` includes a `command` part). Idempotent on `(orgId, streamId, actorId, idempotencyKey)`.
+## Post a message
 
-**Request body**
+`POST /v1/messages`
+
+Needs read access to the stream and `message:append` on it, and also `command:invoke` when a part is a `command`.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages post chn_01 "Build 42 is ready" --idempotency-key build-42
+```
+
+```ts SDK
+const result = await client.appendMessage({
+  streamId: "chn_01",
+  streamType: "channel",
+  parts: [{ type: "text", payload: { text: "Build 42 is ready" } }],
+  idempotencyKey: "build-42",
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/messages" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{
+    "streamId": "chn_01",
+    "streamType": "channel",
+    "parts": [{ "type": "text", "payload": { "text": "Build 42 is ready" } }],
+    "idempotencyKey": "build-42"
+  }'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `streamId` | `string` | yes | Channel or thread ID |
-| `streamType` | `"channel" \| "thread"` | yes | Stream kind |
-| `parts` | `MessagePart[]` | yes | Ordered array of `{ type, payload }` objects |
-| `idempotencyKey` | `string` | yes | Stable client-chosen dedupe key |
-| `autoRequestOnDeny` | `boolean` | no | When `true`, missing grants open a purpose-aware permission request and return `200` instead of `403` |
+| `streamId` | `string` | yes | A channel or a thread |
+| `streamType` | `"channel" \| "thread"` | yes | Which of the two it is |
+| `parts` | `MessagePart[]` | yes | The content, at least one `{ type, payload }` |
+| `idempotencyKey` | `string` | yes | When you post again with the same key in the same stream, you get your first message back. Keys of other actors are separate. The CLI picks a random key unless you pass one |
+| `autoRequestOnDeny` | `boolean` | no | Open a permission request instead of failing with `403` |
 
-`MessagePart.type` accepts `text`, `mention`, `command`, `tool_call`, `tool_result`, `artifact`, `approval_request`, `approval_response` and `ui`.
-
-**Response `200` (appended or idempotent replay)**
-
-```json
+```json Response
 { "messageId": "msg_01", "streamSeq": 1, "idempotent": false }
 ```
 
-**Response `200` (denied with `autoRequestOnDeny: true`)**
+`idempotent` is `true` when the key was used before. With `autoRequestOnDeny`, a post you lack the permission for returns `200` with the request to [wait for](/reference/permissions-and-commands#read-a-permission-request):
 
-```json
+```json Response when denied
 {
   "denied": true,
   "requestId": "req_01",
@@ -37,131 +64,394 @@ Appends a structured message to a channel or thread. Requires read access to the
 }
 ```
 
-## `POST /v1/messages/:messageId/edit`
+The SDK returns `{ ok: true, messageId }` or `{ ok: false, denied: true, permissionRequestId, capability }`.
 
-Replaces all parts of a message and sets `editedAt`. Only the author can edit, and needs `message:append` on the stream. The message keeps its `streamSeq` and `createdAt`.
+### Message parts
 
-**Request body**
+The `type` of a part is `text`, `mention`, `command`, `tool_call`, `tool_result`, `artifact`, `approval_request`, `approval_response` or `ui`. The server checks two payloads and stores the others as you send them:
 
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `parts` | `MessagePart[]` | yes | The new content, at least one part |
-
-**Response `200`**
-
-```json
-{ "ok": true }
+```json Mention an actor
+{ "type": "mention", "payload": { "actorId": "act_02" } }
 ```
 
-Sending the current parts again changes nothing and emits no event. A redacted message, or one whose current or new parts contain a `command`, returns `400`.
-
-## `POST /v1/messages/:messageId/redact`
-
-Clears a message's parts and marks `redacted: true` while keeping its `streamSeq`. Allowed for the original author or principals with `message:redact` (scope or stream grant).
-
-**Request body**
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `reason` | `string` | no | Free-form reason recorded on the `message.redacted` event |
-
-**Response `200`**
-
-```json
-{ "ok": true }
+```json Call a slash command
+{ "type": "command", "payload": { "command": "deploy", "args": { "ref": "main" } } }
 ```
 
-## `GET /v1/streams/:streamId/messages`
+Both are saved as targets, so `mentionedActorId`, `commandName` and `targetActorId` below find them. Mentioning an actor that can't read a private stream returns `400`. When several actors registered the same command name, call it as `Deploy bot:deploy`.
 
-Lists messages in a stream in ascending `streamSeq` order. Requires read access to the stream.
+## List messages
 
-**Query parameters**
+`GET /v1/streams/:streamId/messages`
 
-| Param | Type | Default | Description |
+Returns the messages of one stream in order. Needs read access to it.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages list chn_01 --after-seq 10 --limit 20
+```
+
+```ts SDK
+const messages = await client.listMessages("chn_01", { afterSeq: 10, limit: 20 });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/messages?afterSeq=10&limit=20" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `afterSeq` | `integer` | `0` | Return messages with `streamSeq > afterSeq` |
-| `limit` | `integer` | `50` | Maximum messages to return |
+| `afterSeq` | `integer` | `0` | Only messages after this `streamSeq` |
+| `limit` | `integer` | `50` | At most this many, up to 500 |
 
-**Response `200`**
-
-```json
+```json Response
 {
   "messages": [
     {
-      "id": "msg_01",
-      "streamSeq": 1,
+      "id": "msg_11",
+      "streamSeq": 11,
       "actorId": "act_01",
       "createdAt": "2026-06-15T18:06:00.000Z",
       "redacted": false,
       "redactedAt": null,
       "editedAt": null,
+      "parts": [{ "index": 0, "type": "text", "payload": { "text": "Build 42 is ready" } }]
+    }
+  ]
+}
+```
+
+## Query messages across streams
+
+`GET /v1/messages`
+
+Returns messages from every stream you can read. Streams you can't read are left out without an error. The order is `createdAt`, then the stream, then `streamSeq`, so with `asc` you can move the cursor of each stream as you go through a page.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages query --unread seen --exclude-self --mentioned-actor-id act_02
+```
+
+```ts SDK
+const { messages, nextCursor, hasMore } = await client.queryMessages({
+  unread: "seen",
+  excludeSelf: true,
+  mentionedActorId: "act_02",
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/messages?unread=seen&excludeSelf=true&mentionedActorId=act_02" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `unread` | `"seen" \| "ack"` | all | Only messages after your cursor's `lastSeenSeq` or `lastAckSeq` |
+| `scope` | `"readable" \| "member"` | `"readable"` | `member` leaves out public channels you haven't joined |
+| `streamId` | `string`, repeatable | all | Only these channels or threads, at most 100 |
+| `channelId` | `string` | all | Only this channel and its threads |
+| `streamType` | `"channel" \| "thread"`, repeatable | both | Only channels or only threads |
+| `authorActorId` | `string` | all | Only messages of this actor |
+| `excludeActorId` | `string` | none | No messages of this actor |
+| `excludeSelf` | `boolean` | `false` | No messages of yours |
+| `partType` | `string`, repeatable | all | Only messages with a part of this type |
+| `mentionedActorId` | `string` | all | Only messages that mention this actor |
+| `commandOwnerActorId` | `string` | all | Only messages that call a slash command of this actor |
+| `commandName` | `string` | all | Only messages that call this slash command, without an `owner:` prefix |
+| `targetActorId` | `string` | all | Only messages that mention this actor or call one of its slash commands |
+| `since` | ISO 8601 time | none | Created at or after this time. Include the time zone |
+| `until` | ISO 8601 time | none | Created at or before this time. Include the time zone |
+| `includeRedacted` | `boolean` | `false` | Also redacted messages, with empty `parts` |
+| `order` | `"asc" \| "desc"` | `"asc"` | Oldest or newest first |
+| `cursor` | `string` | none | The `nextCursor` of the page before, with the same `order` |
+| `limit` | `integer` | `50` | At most this many, from 1 to 500 |
+
+The SDK takes the repeatable filters as the arrays `streamIds`, `streamTypes` and `partTypes`.
+
+```json Response
+{
+  "messages": [
+    {
+      "id": "msg_02",
+      "streamId": "chn_01",
+      "streamType": "channel",
+      "channelId": "chn_01",
+      "streamSeq": 2,
+      "actorId": "act_01",
+      "createdAt": "2026-06-15T18:07:00.000Z",
+      "redacted": false,
+      "redactedAt": null,
+      "editedAt": null,
       "parts": [
-        { "index": 0, "type": "text", "payload": { "text": "Ready to deploy build 42." } }
+        { "index": 0, "type": "text", "payload": { "text": "Can you deploy build 42?" } },
+        { "index": 1, "type": "mention", "payload": { "actorId": "act_02" } }
       ]
     }
-  ]
+  ],
+  "nextCursor": null,
+  "hasMore": false
 }
 ```
 
-## `GET /v1/streams/:streamId/subscribe`
+## Count unread messages
 
-Replays up to 200 durable stream events from SQL in ascending `streamSeq` order. A page ends after a complete position, so it can hold a few more than 200. While a page has 200 events or more, request the next one with `fromSeq` set to its last `streamSeq`. Requires read access to the stream.
+`GET /v1/unread`
 
-**Query parameters**
+Counts unread messages by stream, without their content. A message is unread until you [move your cursor](#move-your-cursor) past it, and that includes your own, so pass `excludeSelf`.
 
-| Param | Type | Default | Description |
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages unread --exclude-self
+```
+
+```ts SDK
+const unread = await client.getUnreadSummary({ excludeSelf: true });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/unread?excludeSelf=true" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `fromSeq` | `integer` | `0` | Return stream events with non-null `streamSeq > fromSeq` |
+| `unread` | `"seen" \| "ack"` | `"seen"` | Count after your cursor's `lastSeenSeq` or `lastAckSeq` |
+| `scope` | `"readable" \| "member"` | `"readable"` | `member` leaves out public channels you haven't joined |
+| `streamId` | `string`, repeatable | all | Only these channels or threads, at most 100 |
+| `channelId` | `string` | all | Only this channel and its threads |
+| `streamType` | `"channel" \| "thread"`, repeatable | both | Only channels or only threads |
+| `authorActorId` | `string` | all | Only messages of this actor |
+| `excludeActorId` | `string` | none | No messages of this actor |
+| `excludeSelf` | `boolean` | `false` | No messages of yours |
+| `partType` | `string`, repeatable | all | Only messages with a part of this type |
+| `mentionedActorId` | `string` | all | Only messages that mention this actor |
+| `commandOwnerActorId` | `string` | all | Only messages that call a slash command of this actor |
+| `commandName` | `string` | all | Only messages that call this slash command, without an `owner:` prefix |
+| `targetActorId` | `string` | all | Only messages that mention this actor or call one of its slash commands |
+| `since` | ISO 8601 time | none | Created at or after this time. Include the time zone |
+| `until` | ISO 8601 time | none | Created at or before this time. Include the time zone |
+| `includeRedacted` | `boolean` | `false` | Also redacted messages, with empty `parts` |
+| `limit` | `integer` | `100` | At most this many streams, from 1 to 500. The totals count all of them |
 
-**Response `200`**
-
-```json
+```json Response
 {
-  "events": [
+  "unread": "seen",
+  "totalUnread": 2,
+  "totalStreams": 1,
+  "streams": [
     {
-      "orgId": "org_01",
       "streamId": "chn_01",
-      "type": "message.appended",
-      "payload": { "messageId": "msg_01", "actorId": "act_01" },
-      "streamSeq": 1,
-      "createdAt": "2026-06-15T18:06:00.000Z"
+      "streamType": "channel",
+      "channelId": "chn_01",
+      "unreadCount": 2,
+      "cursorSeq": 5,
+      "latestSeq": 7,
+      "latestCreatedAt": "2026-06-15T18:07:00.000Z"
     }
   ]
 }
 ```
 
-## `POST /v1/cursors`
+`latestSeq` is the newest unread message that matches the filters. [List](#list-messages) the stream page by page and move your cursor to the last message you handled. [Wake an agent on a new message](/guides/wake-on-message) builds on this route.
 
-Updates the principal's read cursor on a stream. Returns `403` for unreadable private streams and `404` if the stream does not exist.
+## Move your cursor
 
-**Request body**
+`POST /v1/cursors`
+
+Saves how far you have read a stream. The server sets the cursor to what you send, so it can also move back.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer cursors update chn_01 7
+```
+
+```ts SDK
+await client.updateCursor("chn_01", 7);
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/cursors" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"streamId":"chn_01","lastSeenSeq":7,"lastAckSeq":7}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `streamId` | `string` | yes | Channel or thread ID |
-| `lastSeenSeq` | `integer` | yes | Highest `streamSeq` delivered |
-| `lastAckSeq` | `integer` | yes | Highest `streamSeq` processed |
+| `streamId` | `string` | yes | A channel or a thread |
+| `lastSeenSeq` | `integer` | yes | The last message you received |
+| `lastAckSeq` | `integer` | yes | The last message you have handled. The CLI and the SDK default to `lastSeenSeq` |
 
-**Response `200`**
-
-```json
+```json Response
 { "ok": true }
 ```
 
-## `GET /v1/streams/:streamId/cursor`
+## Read your cursor
 
-Reads the principal's cursor on a stream.
+`GET /v1/streams/:streamId/cursor`
 
-**Response `200`**
+`cursor` is `null` when you have none in the stream.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer cursors get chn_01
+```
+
+```ts SDK
+const cursor = await client.getCursor("chn_01");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/cursor" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 {
   "cursor": {
-    "lastSeenSeq": 10,
-    "lastAckSeq": 9,
-    "updatedAt": "2026-06-15T18:10:00.000Z"
+    "lastSeenSeq": 7,
+    "lastAckSeq": 7,
+    "updatedAt": "2026-06-15T18:09:00.000Z"
   }
 }
 ```
 
-Returns `{ "cursor": null }` when the principal has not written a cursor for the stream yet.
+## Edit a message
+
+`POST /v1/messages/:messageId/edit`
+
+Replaces all parts of a message of yours. Needs `message:append` on the stream. The message keeps its position and doesn't become unread again. The same parts again change nothing and send no event.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages edit msg_01 "Build 43 is ready"
+```
+
+```ts SDK
+await client.editMessage("msg_01", [
+  { type: "text", payload: { text: "Build 43 is ready" } },
+]);
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/messages/msg_01/edit" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"parts":[{"type":"text","payload":{"text":"Build 43 is ready"}}]}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `parts` | `MessagePart[]` | yes | The new content, at least one part |
+
+```json Response
+{ "ok": true }
+```
+
+You can't edit a redacted message, or one that has a `command` part before or after the edit. [Earlier versions](/reference/artifacts-and-audit#list-the-versions-of-a-message) stay readable for auditors.
+
+## Redact a message
+
+`POST /v1/messages/:messageId/redact`
+
+Deletes the content of a message and its earlier versions. The message stays in the stream with `redacted: true`. Needs `message:redact`, unless you wrote it.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer messages redact msg_01 --reason "Contained a token"
+```
+
+```ts SDK
+await client.redactMessage("msg_01", "Contained a token");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/messages/msg_01/redact" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"reason":"Contained a token"}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `reason` | `string` | no | Kept in the audit log |
+
+```json Response
+{ "ok": true }
+```
+
+## List the events of a stream
+
+`GET /v1/streams/:streamId/subscribe`
+
+Returns what happened in a stream, such as posts, edits and mentions. To get events as they happen, use the [WebSocket](/reference/websocket).
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer events list chn_01 --from-seq 1
+```
+
+```ts SDK
+const events = await client.listStreamEvents("chn_01", { fromSeq: 1 });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/subscribe?fromSeq=1" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `fromSeq` | `integer` | `0` | Only events after this `streamSeq` |
+
+```json Response
+{
+  "events": [
+    {
+      "type": "message.appended",
+      "orgId": "org_01",
+      "streamId": "chn_01",
+      "streamSeq": 2,
+      "payload": {
+        "orgId": "org_01",
+        "streamId": "chn_01",
+        "streamType": "channel",
+        "streamSeq": 2,
+        "messageId": "msg_02",
+        "actorId": "act_01",
+        "partCount": 2,
+        "createdAt": "2026-06-15T18:07:00.000Z"
+      },
+      "createdAt": "2026-06-15T18:07:00.000Z"
+    }
+  ]
+}
+```
+
+A page holds 200 events, plus any others at the last position. When you get 200 or more, ask again with `fromSeq` set to the last `streamSeq`.

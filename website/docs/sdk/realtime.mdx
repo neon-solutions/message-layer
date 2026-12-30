@@ -1,0 +1,95 @@
+---
+title: Realtime
+description: Follow a channel over WebSocket from TypeScript, replay the events you missed, and wait for a permission to be approved.
+---
+
+## Subscribe to a channel
+
+`subscribe(streamId, options)` opens a WebSocket, sends the events after `fromSeq` and then the new ones as they happen. The server needs the [`websocket` plugin](/plugins/auth-and-ops#websocket).
+
+```ts
+const subscription = client.subscribe(channelId, {
+  fromSeq: lastSeenSeq,
+  onEvent: (event) => {
+    if (event.type === "message.appended") {
+      console.log(event.streamSeq, event.payload.messageId);
+    }
+  },
+  onError: (error) => console.error(error),
+  onClose: () => console.log("closed"),
+});
+
+// When you're done
+subscription.close();
+```
+
+| Option | Type | Required | Description |
+| --- | --- | --- | --- |
+| `onEvent` | `(event) => void` | yes | Called with each [event](/concepts/events-and-audit) |
+| `streamType` | `"channel" \| "thread"` | no | Defaults to `"channel"` |
+| `fromSeq` | `number` | no | Send the events after this position. Defaults to `0` |
+| `onError` | `(error) => void` | no | Called when the connection fails or the server refuses the subscription |
+| `onClose` | `() => void` | no | Called when the connection closes. The client doesn't reconnect by itself |
+| `WebSocket` | `typeof WebSocket` | no | A replacement for the global `WebSocket` |
+
+An event of a message has its ID, so read the content with [`listMessages`](/reference/messages-and-streams).
+
+### Subscribe to a server with an API key
+
+`subscribe` sends the principal and the API key as query parameters, because browsers can't set headers on a WebSocket. The [`api-key-header-auth` plugin](/plugins/auth-and-ops#api-key-header-auth) reads only the header, so it refuses the connection. Use one of these instead:
+
+- In Node.js, `subscribe` of the [Effect client](/sdk/effect#follow-events), which sends the key as a header.
+- In a browser, a [principal token](/plugins/auth-and-ops#principal-token-auth) and a WebSocket to `/v1/ws?token=<jwt>`, with the frames of the [WebSocket protocol](/reference/websocket).
+
+## Replay missed events
+
+A subscription starts with up to about 200 past events. When you may be further behind, read the rest over HTTP first. `listStreamEvents` returns pages of 200, which can hold a few more because a page never splits one position.
+
+```ts
+let lastSeenSeq = 0;
+
+while (true) {
+  const events = await client.listStreamEvents(channelId, { fromSeq: lastSeenSeq });
+
+  for (const event of events) {
+    console.log(event.type, event.streamSeq);
+  }
+
+  lastSeenSeq = events.at(-1)?.streamSeq ?? lastSeenSeq;
+  if (events.length < 200) break;
+}
+```
+
+To store your position on the server, use `updateCursor` and `getCursor`.
+
+## Wait for a permission
+
+`waitForPermissionResolution(requestId, options?)` asks the server until somebody approves or denies the request.
+
+```ts
+const message = {
+  streamId: channelId,
+  streamType: "channel",
+  parts: [{ type: "text", payload: { text: "Shipping to production." } }],
+  idempotencyKey: "deploy-42",
+  autoRequestOnDeny: true,
+} as const;
+
+const result = await client.appendMessage(message);
+
+if (result.denied) {
+  const status = await client.waitForPermissionResolution(result.permissionRequestId);
+
+  if (status === "approved") {
+    await client.appendMessage(message);
+  }
+}
+```
+
+| Option | Type | Default | Description |
+| --- | --- | --- | --- |
+| `timeoutMs` | `number` | `300000` | How long to wait |
+| `pollIntervalMs` | `number` | `2000` | Time between two requests |
+| `signal` | `AbortSignal` | none | Stops the wait, which then throws |
+
+It returns `"approved"`, `"denied"`, or `"open"` when nobody answered in time.
