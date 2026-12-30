@@ -304,6 +304,34 @@ describe("who may set what", () => {
     await expect(levelOf(alice, foreign)).resolves.toBe("mentions");
   });
 
+  test("a creator who lost access needs a grant like everybody else", async () => {
+    const { service } = harness;
+    const channelId = await service.createChannel(admin, "secret", "private");
+
+    await service.addChannelMember(admin, channelId, alice.actorId);
+
+    const parent = await service.appendMessage(admin, {
+      streamId: channelId,
+      streamType: "channel",
+      parts: [{ type: "text", payload: { text: "Topic" } }],
+      idempotencyKey: "topic",
+    });
+
+    if (!("messageId" in parent)) {
+      throw new Error("the append was denied");
+    }
+
+    const author = { ...alice, scopes: ["thread:create"] };
+    const threadId = await service.createThread(author, channelId, parent.messageId, "private");
+
+    await service.setDefaultNotificationLevel(alice, { level: "mentions", streamId: threadId });
+    await service.removeChannelMember(admin, channelId, alice.actorId);
+    await expect(
+      service.setDefaultNotificationLevel(alice, { level: "none", streamId: threadId }),
+    ).rejects.toThrow(PermissionError);
+    await expect(levelOf(admin, threadId)).resolves.toBe("mentions");
+  });
+
   test("the default of a stream of another org, or of none, is refused", async () => {
     const { service } = harness;
     const other = await bootstrapOrg(service, "Other");

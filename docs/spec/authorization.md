@@ -73,7 +73,7 @@ the API include:
 
 An actor needs no capability for its own notification settings, and none lets it
 read or change those of another actor. Creators set the default of their own
-channel or thread without a capability.
+channel or thread without a capability while they can read it.
 
 Consumers (e.g. the agent kernel) may define and check their own capability
 names, such as `tool:execute:<toolName>`.

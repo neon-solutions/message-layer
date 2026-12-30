@@ -184,8 +184,8 @@ const notificationAdminOf = (principal: Principal): GrantLookupInput => ({
   resourceId: principal.orgId,
 });
 
-/** Who created the stream or its channel, and the channel whose admins may change its default. */
-const loadStreamOwners = (
+/** The channel whose admins may change the default of a stream, and whether the principal is a creator. */
+const loadStreamOwnership = (
   deps: NotificationDeps,
   tx: SqlTransaction,
   principal: Principal,
@@ -203,10 +203,19 @@ const loadStreamOwners = (
       return yield* PermissionDeniedError.make({ message: "stream not in principal org" });
     }
 
-    return {
-      channelId: channel.id,
-      creators: [channel.createdByActorId, thread?.createdByActorId],
-    };
+    if (![channel.createdByActorId, thread?.createdByActorId].includes(principal.actorId)) {
+      return { channelId: channel.id, isCreator: false };
+    }
+
+    // A creator who lost access has no say in what the others are notified of.
+    const isCreator = yield* deps.privacy
+      .assertStreamReadable(principal, streamId, thread === null ? "channel" : "thread", tx)
+      .pipe(
+        Effect.as(true),
+        Effect.catchTag("PermissionDeniedError", () => Effect.succeed(false)),
+      );
+
+    return { channelId: channel.id, isCreator };
   });
 
 const spendDefaultAdminInTx = (
@@ -220,9 +229,9 @@ const spendDefaultAdminInTx = (
       return yield* spendGrantInTx(deps.grants, tx, notificationAdminOf(principal));
     }
 
-    const { channelId, creators } = yield* loadStreamOwners(deps, tx, principal, streamId);
+    const { channelId, isCreator } = yield* loadStreamOwnership(deps, tx, principal, streamId);
 
-    if (creators.includes(principal.actorId)) {
+    if (isCreator) {
       return [];
     }
 

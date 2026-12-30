@@ -416,7 +416,7 @@ refused with `400`.
 Set or remove a default for actors without a setting of their own. An org
 default requires `notification:admin`. A stream default requires
 `notification:admin`, `channel:admin` on the channel, or being the creator of
-the channel or thread. Unknown fields are refused with `400`.
+the channel or thread and still able to read it. Unknown fields are refused with `400`.
 
 **Request**
 | Field     | Type | Required | Description |
