@@ -948,11 +948,22 @@ describe("the executable", () => {
       ...["messages", "post", threadId, "Reply", "--stream-type", "thread"],
     );
 
+    const listening = server.bus.listenerCount();
     const watch = start("events", "watch", threadId);
     const lines = createInterface({ input: watch.stdout })[Symbol.asyncIterator]();
     const line = await lines.next();
 
     expect(JSON.parse(line.value)).toMatchObject({ streamId: threadId, payload: { messageId } });
+
+    // The first reply can come over HTTP, and the second only through the subscription.
+    await expect.poll(() => server.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(listening);
+
+    const live = await cli(
+      ...["messages", "post", threadId, "Another", "--stream-type", "thread"],
+    );
+    const second = await lines.next();
+
+    expect(JSON.parse(second.value)).toMatchObject({ payload: { messageId: live.messageId } });
 
     const exited = once(watch, "exit");
 
