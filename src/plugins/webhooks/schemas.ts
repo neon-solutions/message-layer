@@ -1,5 +1,5 @@
 import { Result, Schema } from "effect";
-import { JsonRecordSchema, formatSchemaError } from "../../core/schemas.js";
+import { JsonRecordSchema, NotificationLevelSchema, formatSchemaError } from "../../core/schemas.js";
 import { isWebhookSupportedEventType } from "../../event-support.js";
 import { EventTypeSchema, ValidationError } from "../../types.js";
 import type { DomainEvent, EventType } from "../../types.js";
@@ -21,6 +21,8 @@ export const WEBHOOK_SCHEMA_SQL: readonly string[] = [
     FOREIGN KEY (org_id) REFERENCES organizations(id) ON DELETE CASCADE,
     FOREIGN KEY (actor_id) REFERENCES actors(id) ON DELETE CASCADE
   )`,
+  // Null follows the notification settings of the actor.
+  "ALTER TABLE webhook_subscriptions ADD COLUMN IF NOT EXISTS notification_level TEXT CHECK (notification_level IN ('all','mentions','none'))",
   "CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_org ON webhook_subscriptions(org_id, created_at)",
   "CREATE INDEX IF NOT EXISTS idx_webhook_subscriptions_stream ON webhook_subscriptions(org_id, stream_id)",
   `CREATE TABLE IF NOT EXISTS webhook_deliveries (
@@ -59,6 +61,7 @@ export const CreateSubscriptionBodySchema = Schema.Struct({
   endpoint: UrlStringSchema,
   eventTypes: Schema.Array(WebhookEventTypeSchema).check(Schema.isMinLength(1)),
   streamId: Schema.String.check(Schema.isMinLength(1)).pipe(Schema.NullOr, Schema.optional),
+  notificationLevel: NotificationLevelSchema.pipe(Schema.NullOr, Schema.optional),
   secret: Schema.optional(Schema.String.check(Schema.isMinLength(8), Schema.isMaxLength(256))),
 });
 
@@ -75,6 +78,7 @@ export const WebhookSubscriptionListRowSchema = Schema.Struct({
   endpoint: Schema.String,
   event_types_json: Schema.String,
   stream_id: NullableString,
+  notification_level: Schema.NullOr(NotificationLevelSchema),
   enabled: Schema.Finite,
   created_at: Schema.String,
 });
@@ -86,6 +90,7 @@ export const WebhookSubscriptionRowSchema = Schema.Struct({
   endpoint: Schema.String,
   event_types_json: Schema.String,
   stream_id: NullableString,
+  notification_level: Schema.NullOr(NotificationLevelSchema),
   secret: NullableString,
   enabled: Schema.Finite,
   created_at: Schema.String,

@@ -42,6 +42,10 @@ const purgeChannelStreamTables = (
       streamArgs,
     );
     yield* tx.query(
+      `DELETE FROM notification_settings WHERE org_id=? AND stream_id IN (${placeholders})`,
+      streamArgs,
+    );
+    yield* tx.query(
       `DELETE FROM grants WHERE org_id=? AND resource_type IN ('channel','thread') AND resource_id IN (${placeholders})`,
       streamArgs,
     );

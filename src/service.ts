@@ -36,6 +36,8 @@ export type { MessageLayerServices } from "./core/layer.js";
 
 export { MessageService } from "./core/messages.js";
 
+export { NotificationService } from "./core/notifications.js";
+
 export { OrgService } from "./core/orgs.js";
 
 export { PermissionRequestService } from "./core/permission-requests.js";

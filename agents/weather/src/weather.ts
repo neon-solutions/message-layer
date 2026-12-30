@@ -115,11 +115,9 @@ async function main(): Promise<void> {
         }
         for (const streamId of streamIds) {
           const fromSeq = lastSeqByStream.get(streamId) ?? 0;
-          const events = await scopedClient.listStreamEvents(streamId, fromSeq);
-          let maxSeq = fromSeq;
+          const { events, lastSeq } = await scopedClient.listNotifiedEvents(streamId, fromSeq);
           const meta = streamMeta.get(streamId);
           for (const event of events) {
-            if (typeof event.streamSeq === "number") maxSeq = Math.max(maxSeq, event.streamSeq);
             const messageId = typeof event.payload.messageId === "string" ? event.payload.messageId : "";
             const eventStreamId = typeof event.payload.streamId === "string" ? event.payload.streamId : streamId;
             if (!messageId) continue;
@@ -221,7 +219,7 @@ async function main(): Promise<void> {
               if (!result.ok && result.requestId) seenInvocationKeys.delete(key);
             }
           }
-          lastSeqByStream.set(streamId, maxSeq);
+          lastSeqByStream.set(streamId, lastSeq);
         }
       }
     } catch (error) {

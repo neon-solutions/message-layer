@@ -1,44 +1,21 @@
 import type { IncomingMessage, Server as HttpServer } from "node:http";
 import type { Socket } from "node:net";
-import { Predicate, Result, Schema } from "effect";
 import { WebSocketServer } from "ws";
 import type { RawData, WebSocket } from "ws";
-import { NonNegativeIntSchema, formatSchemaError } from "./core/schemas.js";
+import type { NotificationLevel } from "./core/schemas.js";
 import type { EventBus } from "./event-bus.js";
 import { isWebSocketEventDeliverable } from "./event-support.js";
 import { parsePrincipalHeader } from "./http/helpers.js";
 import type { MessageLayerService } from "./service.js";
-import { NotFoundError, PermissionError, StreamTypeSchema, ValidationError } from "./types.js";
-import type { DomainEvent, Principal, StreamType } from "./types.js";
+import { NotFoundError, PermissionError, ValidationError } from "./types.js";
+import type { DomainEvent, NotifiedReplay, Principal, StreamType } from "./types.js";
+import { parseClientFrame } from "./ws-frames.js";
+import type { SubscribeMessage, WsServerFrame } from "./ws-frames.js";
 
 export type WebSocketServerHandle = {
   readonly wss: WebSocketServer;
   readonly close: () => Promise<void>;
 };
-
-const SubscribeMessageSchema = Schema.Struct({
-  type: Schema.Literal("subscribe"),
-  streamId: Schema.NonEmptyString,
-  streamType: Schema.optional(StreamTypeSchema),
-  fromSeq: Schema.optional(NonNegativeIntSchema),
-});
-
-const UnsubscribeMessageSchema = Schema.Struct({
-  type: Schema.Literal("unsubscribe"),
-  streamId: Schema.NonEmptyString,
-});
-
-const PingMessageSchema = Schema.Struct({
-  type: Schema.Literal("ping"),
-});
-
-const ClientMessageSchema = Schema.Union([
-  SubscribeMessageSchema,
-  UnsubscribeMessageSchema,
-  PingMessageSchema,
-]);
-
-type SubscribeMessage = typeof SubscribeMessageSchema.Type;
 
 type Subscription = {
   /** Resolves when the replay is sent, or when there is none. */
@@ -46,46 +23,17 @@ type Subscription = {
   readonly stop: () => void;
 };
 
-type WsServerFrame =
-  | { readonly type: "welcome"; readonly actorId: string; readonly orgId: string }
-  | { readonly type: "pong" }
-  | { readonly type: "subscribed"; readonly streamId: string; readonly lastSeq: number }
-  | { readonly type: "unsubscribed"; readonly streamId: string }
-  | { readonly type: "event"; readonly event: DomainEvent }
-  | {
-      readonly type: "error";
-      readonly error: string;
-      readonly code?: string;
-      readonly streamId?: string;
-    };
-
 type SendFrame = (frame: WsServerFrame) => void;
 
 type ConnectionContext = {
   readonly principal: Principal;
   readonly service: MessageLayerService;
   readonly bus: EventBus;
-  readonly subscriptions: Map<string, Subscription>;
-  readonly turns: Map<string, Promise<void>>;
+  readonly subscriptions: Map<string | null, Subscription>;
+  readonly turns: Map<string | null, Promise<void>>;
   readonly send: SendFrame;
   readonly isOpen: () => boolean;
   readonly logger: (message: string) => void;
-};
-
-export const rawDataToString = (raw: RawData): string => {
-  if (Predicate.isString(raw)) {
-    return raw;
-  }
-
-  if (Buffer.isBuffer(raw)) {
-    return raw.toString("utf8");
-  }
-
-  if (Array.isArray(raw)) {
-    return Buffer.concat(raw).toString("utf8");
-  }
-
-  return Buffer.from(raw).toString("utf8");
 };
 
 export const extractPrincipal = (req: IncomingMessage, url: URL): Principal | null => {
@@ -117,15 +65,104 @@ const findDenial = async (
   }
 };
 
+/** Starts a subscription. Returns the frame that says why it failed, or null. */
+const findRefusal = async (
+  ctx: ConnectionContext,
+  start: () => Promise<void>,
+): Promise<WsServerFrame | null> => {
+  try {
+    await start();
+
+    return null;
+  } catch (error) {
+    if (error instanceof PermissionError) {
+      return { type: "error", error: error.message, code: "PERMISSION_DENIED" };
+    }
+
+    if (error instanceof NotFoundError) {
+      return { type: "error", error: error.message, code: "NOT_FOUND" };
+    }
+
+    if (error instanceof ValidationError) {
+      return { type: "error", error: error.message };
+    }
+
+    ctx.logger(`[ws] subscribe failed: ${String(error)}`);
+
+    return { type: "error", error: "internal error" };
+  }
+};
+
+const sendReplay = (ctx: ConnectionContext, streamId: string, replay: NotifiedReplay): void => {
+  const { events, lastSeq, notificationLevel } = replay;
+
+  for (const event of events) {
+    if (isWebSocketEventDeliverable(event)) {
+      ctx.send({ type: "event", event });
+    }
+  }
+
+  ctx.send({ type: "subscribed", streamId, lastSeq, notificationLevel });
+};
+
+/** The access check of a subscription without a stream. Each event has one of its own. */
+const assertCanFollowAll = async (ctx: ConnectionContext, msg: SubscribeMessage): Promise<void> => {
+  if (msg.fromSeq !== undefined || msg.streamType !== undefined) {
+    throw new ValidationError("fromSeq and streamType need a streamId");
+  }
+
+  await ctx.service.assertOrgActor(ctx.principal);
+};
+
+type Verdict = { readonly notified: boolean; readonly denial: string | null };
+
+type EventCheck = {
+  /** Without one, the events of streams that the principal can't read are passed over. */
+  readonly stream: { readonly streamId: string; readonly streamType: StreamType } | null;
+  readonly notificationLevel: NotificationLevel | undefined;
+};
+
+/** What to do with a live event. A denial ends the subscription. */
+const judgeEvent = async (
+  ctx: ConnectionContext,
+  event: DomainEvent,
+  { stream, notificationLevel }: EventCheck,
+): Promise<Verdict> => {
+  const { actorId } = ctx.principal;
+
+  try {
+    const [notified] = await ctx.service.listNotifiedActors(event, {
+      actorIds: [actorId],
+      notificationLevel,
+    });
+
+    // Whoever is notified can read the stream.
+    if (notified !== undefined || stream === null) {
+      return { notified: notified !== undefined, denial: null };
+    }
+  } catch (error) {
+    ctx.logger(`[ws] notification check failed: ${String(error)}`);
+
+    return { notified: false, denial: "subscription revoked" };
+  }
+
+  const denial = await findDenial(ctx, stream.streamId, stream.streamType);
+
+  return { notified: false, denial };
+};
+
 /**
  * Replays the stream, then forwards its live events in the order they were published.
  *
  * It listens before it reads the replay, since an event published while the replay is on its way
  * would be in neither. Every live event has its access check at once, so that it answers for the
  * moment of the event, and then waits for the replay and the events before it.
+ *
+ * Without a stream it forwards the live events of every stream the principal can read, and passes
+ * over those of the others.
  */
 const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscription => {
-  const { streamId, fromSeq = 0 } = msg;
+  const { streamId, fromSeq = 0, notificationLevel } = msg;
   const live = { streamType: msg.streamType ?? "channel", active: true };
   /** The client has every event up to here, since a replay never ends within a position. */
   let lastSeq = fromSeq;
@@ -144,19 +181,20 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
   };
 
   /** A denial ends the subscription, so nothing after it is worth keeping while it waits its turn. */
-  const check = async (): Promise<string | null> => {
-    const denial = await findDenial(ctx, streamId, live.streamType);
+  const check = async (event: DomainEvent): Promise<Verdict> => {
+    const stream = streamId === null ? null : { streamId, streamType: live.streamType };
+    const verdict = await judgeEvent(ctx, event, { stream, notificationLevel });
 
-    if (denial !== null) {
+    if (verdict.denial !== null) {
       detach();
     }
 
-    return denial;
+    return verdict;
   };
 
-  const forward = async (event: DomainEvent, checked: Promise<string | null>): Promise<void> => {
+  const forward = async (event: DomainEvent, checked: Promise<Verdict>): Promise<void> => {
     // An unsubscribe that waited for the replay goes first, and ends the subscription.
-    const [denial] = await Promise.all([checked, ctx.turns.get(streamId)]);
+    const [{ notified, denial }] = await Promise.all([checked, ctx.turns.get(streamId)]);
 
     if (!live.active) {
       return;
@@ -166,7 +204,7 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
       stop();
       ctx.send({ type: "error", error: denial, code: "PERMISSION_DENIED", streamId });
       ctx.send({ type: "unsubscribed", streamId });
-    } else if (event.streamSeq === null || event.streamSeq > lastSeq) {
+    } else if (notified && (event.streamSeq === null || event.streamSeq > lastSeq)) {
       ctx.send({ type: "event", event });
     }
   };
@@ -175,59 +213,58 @@ const openSubscription = (ctx: ConnectionContext, msg: SubscribeMessage): Subscr
     ctx.bus.subscribe(
       (event) => {
         if (isWebSocketEventDeliverable(event)) {
-          const checked = check();
+          const checked = check(event);
 
           queue = queue.then(async () => forward(event, checked));
         }
       },
-      { orgId: ctx.principal.orgId, streamId },
+      streamId === null
+        ? { orgId: ctx.principal.orgId }
+        : { orgId: ctx.principal.orgId, streamId },
     );
 
-  const sendReplay = (replay: readonly DomainEvent[]): void => {
-    lastSeq = replay.at(-1)?.streamSeq ?? fromSeq;
+  const startStream = async (id: string): Promise<void> => {
+    const stream = await ctx.service.describeStream(ctx.principal, id, msg.streamType);
 
-    for (const event of replay) {
-      ctx.send({ type: "event", event });
+    live.streamType = stream.streamType;
+
+    if (!live.active) {
+      return;
     }
 
-    ctx.send({ type: "subscribed", streamId, lastSeq });
+    stopListening = listen();
+
+    const replay = await ctx.service.replayNotified(ctx.principal, id, {
+      streamType: live.streamType,
+      fromSeq,
+      notificationLevel,
+    });
+
+    if (!live.active) {
+      return;
+    }
+
+    ({ lastSeq } = replay);
+    sendReplay(ctx, id, replay);
+  };
+
+  const startAll = async (): Promise<void> => {
+    await assertCanFollowAll(ctx, msg);
+
+    if (live.active) {
+      stopListening = listen();
+      ctx.send({ type: "subscribed", streamId: null });
+    }
   };
 
   const start = async (): Promise<void> => {
-    try {
-      const stream = await ctx.service.describeStream(ctx.principal, streamId, msg.streamType);
+    const refusal = await findRefusal(ctx, async () =>
+      streamId === null ? startAll() : startStream(streamId),
+    );
 
-      live.streamType = stream.streamType;
-
-      if (!live.active) {
-        return;
-      }
-
-      stopListening = listen();
-
-      const events = await ctx.service.subscribe(ctx.principal, streamId, {
-        streamType: live.streamType,
-        fromSeq,
-      });
-
-      if (!live.active) {
-        return;
-      }
-
-      sendReplay(events.filter((event) => isWebSocketEventDeliverable(event)));
-    } catch (error) {
+    if (refusal !== null) {
       stop();
-
-      if (error instanceof PermissionError) {
-        ctx.send({ type: "error", error: error.message, code: "PERMISSION_DENIED" });
-      } else if (error instanceof NotFoundError) {
-        ctx.send({ type: "error", error: error.message, code: "NOT_FOUND" });
-      } else if (error instanceof ValidationError) {
-        ctx.send({ type: "error", error: error.message });
-      } else {
-        ctx.logger(`[ws] subscribe failed: ${String(error)}`);
-        ctx.send({ type: "error", error: "internal error" });
-      }
+      ctx.send(refusal);
     }
   };
 
@@ -253,7 +290,11 @@ const handleSubscribe = async (ctx: ConnectionContext, msg: SubscribeMessage): P
 };
 
 /** A client can send its next frame about a stream before the last one has been handled. */
-const inTurn = (ctx: ConnectionContext, streamId: string, handle: () => Promise<void> | void): void => {
+const inTurn = (
+  ctx: ConnectionContext,
+  streamId: string | null,
+  handle: () => Promise<void> | void,
+): void => {
   const previous = ctx.turns.get(streamId);
 
   const takeTurn = async (): Promise<void> => {
@@ -268,28 +309,6 @@ const inTurn = (ctx: ConnectionContext, streamId: string, handle: () => Promise<
   const turn = takeTurn();
 
   ctx.turns.set(streamId, turn);
-};
-
-const parseClientFrame = (
-  raw: RawData,
-):
-  | { readonly ok: true; readonly msg: typeof ClientMessageSchema.Type }
-  | { readonly ok: false; readonly error: string } => {
-  let parsed: unknown = undefined;
-
-  try {
-    parsed = JSON.parse(rawDataToString(raw));
-  } catch {
-    return { ok: false, error: "invalid json" };
-  }
-
-  const decoded = Schema.decodeUnknownResult(ClientMessageSchema)(parsed);
-
-  if (Result.isFailure(decoded)) {
-    return { ok: false, error: `invalid frame: ${formatSchemaError(decoded.failure)}` };
-  }
-
-  return { ok: true, msg: decoded.success };
 };
 
 const handleIncomingMessage = (ctx: ConnectionContext, raw: RawData): void => {
@@ -348,7 +367,7 @@ type ConnectionParams = {
 
 const handleConnection = (params: ConnectionParams): void => {
   const { ws, principal, service, bus, logger } = params;
-  const subscriptions = new Map<string, Subscription>();
+  const subscriptions = new Map<string | null, Subscription>();
 
   const cleanup = () => {
     for (const sub of subscriptions.values()) {

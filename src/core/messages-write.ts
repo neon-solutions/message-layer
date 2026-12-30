@@ -12,6 +12,7 @@ import {
 } from "./messages-parts.js";
 import type { CommandPartInput, MentionPartInput, MessageTargets } from "./messages-parts.js";
 import type { MessageDeps } from "./messages-read.js";
+import { insertMessageTargetsInTx, targetActorIdsOf } from "./messages-targets.js";
 import type { MessagePart, Principal, StreamType } from "./schemas.js";
 import type {
   AppendMessageInput,
@@ -117,6 +118,7 @@ const emitAppendEventsInTx = (
         streamSeq: params.streamSeq,
         actorId: params.principal.actorId,
         partCount: params.partCount,
+        targetActorIds: targetActorIdsOf(params.mentions, params.commands),
         createdAt: params.createdAt,
       },
     });
@@ -225,63 +227,6 @@ export const insertMessagePartsInTx = (
         values.flat(),
       );
     }
-  });
-
-export const insertMessageTargetsInTx = (
-  deps: MessageDeps,
-  tx: SqlTransaction,
-  params: {
-    readonly orgId: string;
-    readonly streamId: string;
-    readonly messageId: string;
-    readonly mentions: readonly MentionPartInput[];
-    readonly commands: readonly CommandPartInput[];
-  },
-) =>
-  Effect.gen(function* () {
-    yield* Effect.forEach(
-      params.mentions,
-      (mention) =>
-        Effect.gen(function* () {
-          const targetId = yield* deps.clockId.nextId;
-
-          yield* tx.query(
-            "INSERT INTO message_targets(id,org_id,message_id,stream_id,part_index,target_kind,target_actor_id,command_id,command_name) VALUES (?,?,?,?,?,'mention',?,NULL,NULL)",
-            [
-              targetId,
-              params.orgId,
-              params.messageId,
-              params.streamId,
-              mention.partIndex,
-              mention.actorId,
-            ],
-          );
-        }),
-      { concurrency: 1 },
-    );
-
-    yield* Effect.forEach(
-      params.commands,
-      (command) =>
-        Effect.gen(function* () {
-          const targetId = yield* deps.clockId.nextId;
-
-          yield* tx.query(
-            "INSERT INTO message_targets(id,org_id,message_id,stream_id,part_index,target_kind,target_actor_id,command_id,command_name) VALUES (?,?,?,?,?,'command',?,?,?)",
-            [
-              targetId,
-              params.orgId,
-              params.messageId,
-              params.streamId,
-              command.partIndex,
-              command.ownerActorId,
-              command.commandId,
-              command.commandName,
-            ],
-          );
-        }),
-      { concurrency: 1 },
-    );
   });
 
 /** The message this idempotency key already names, for the author and stream it was first used in. */

@@ -306,11 +306,8 @@ async function pollLoop(input: {
   for (;;) {
     for (const channel of input.channels) {
       const fromSeq = lastSeqByChannel.get(channel.id) ?? 0;
-      const events = await input.client.listStreamEvents(channel.id, fromSeq);
+      const { events, lastSeq } = await input.client.listNotifiedEvents(channel.id, fromSeq);
       for (const event of events) {
-        if (typeof event.streamSeq === "number") {
-          lastSeqByChannel.set(channel.id, Math.max(fromSeq, event.streamSeq));
-        }
         const seq = typeof event.streamSeq === "number" ? event.streamSeq : null;
         if (seq === null) continue;
         const shouldHandleGeneral = event.type === "message.appended" && channel.name === "general";
@@ -332,6 +329,7 @@ async function pollLoop(input: {
         handled += 1;
         if (input.once && handled >= 1) return;
       }
+      lastSeqByChannel.set(channel.id, lastSeq);
     }
     await sleep(2200);
   }

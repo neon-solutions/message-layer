@@ -5,44 +5,14 @@ import type {
   ValidatedQueryMessagesOptions,
   ValidatedUnreadSummaryOptions,
 } from "./messages-query-validation.js";
-import type { MessageQueryScope, Principal, UnreadWatermark } from "./schemas.js";
-
-export type SqlQuery = {
-  readonly sql: string;
-  readonly params: SqlValue[];
-};
+import { levelOrOverrideSql, READER_IN_STREAM } from "./notifications-sql.js";
+import { buildReadableStreamsCte } from "./readable-streams-sql.js";
+import type { SqlQuery } from "./readable-streams-sql.js";
+import type { Principal, UnreadWatermark } from "./schemas.js";
 
 type WhereBuild = {
   readonly clauses: string[];
   readonly params: SqlValue[];
-};
-
-export const buildReadableStreamsCte = (principal: Principal, scope: MessageQueryScope): SqlQuery => {
-  const channelAccess =
-    scope === "member"
-      ? "EXISTS (SELECT 1 FROM memberships mem WHERE mem.org_id = c.org_id AND mem.actor_id = ? AND mem.channel_id = c.id)"
-      : "(c.visibility = 'public' OR EXISTS (SELECT 1 FROM memberships mem WHERE mem.org_id = c.org_id AND mem.actor_id = ? AND mem.channel_id = c.id))";
-
-  const threadAccess =
-    scope === "member"
-      ? "EXISTS (SELECT 1 FROM memberships mem WHERE mem.org_id = t.org_id AND mem.actor_id = ? AND mem.channel_id = t.channel_id)"
-      : "((t.visibility = 'public' AND c.visibility = 'public') OR EXISTS (SELECT 1 FROM memberships mem WHERE mem.org_id = t.org_id AND mem.actor_id = ? AND mem.channel_id = t.channel_id))";
-
-  const sql = `readable_streams AS (
-  SELECT c.id AS stream_id, 'channel'::text AS stream_type, c.id AS channel_id
-  FROM channels c
-  WHERE c.org_id = ? AND ${channelAccess}
-  UNION ALL
-  SELECT t.id AS stream_id, 'thread'::text AS stream_type, t.channel_id AS channel_id
-  FROM threads t
-  INNER JOIN channels c ON c.id = t.channel_id AND c.org_id = t.org_id
-  WHERE t.org_id = ? AND ${threadAccess}
-)`;
-
-  return {
-    sql,
-    params: [principal.orgId, principal.actorId, principal.orgId, principal.actorId],
-  };
 };
 
 const watermarkColumn = (unread: UnreadWatermark): string =>
@@ -179,13 +149,57 @@ const buildWhereClauses = (
   return { clauses, params };
 };
 
+/**
+ * The streams the query is about, each with the principal's notification level. Materialized, or
+ * Postgres would look the level up again for every place that reads it.
+ */
+const buildLeveledStreamsCte = (
+  principal: Principal,
+  options: ValidatedMessageQueryFilter,
+): SqlQuery => {
+  const readable = buildReadableStreamsCte(principal, options.scope);
+  const streams: WhereBuild = { clauses: ["me.id = ?"], params: [principal.actorId] };
+
+  const level = levelOrOverrideSql(READER_IN_STREAM, options.notificationLevel);
+
+  pushStreamPredicates(options, streams.clauses, streams.params);
+
+  return {
+    sql: `${readable.sql},
+leveled_streams AS MATERIALIZED (
+  SELECT rs.stream_id, rs.stream_type, rs.channel_id, ${level.sql} AS level
+  FROM readable_streams rs
+  CROSS JOIN actors me
+  WHERE ${streams.clauses.join(" AND ")}
+)`,
+    params: [...readable.params, ...level.params, ...streams.params],
+  };
+};
+
+/** Whether the level of the stream `rs` notifies the principal of the message `m`. */
+const pushLevelPredicate = (principal: Principal, where: WhereBuild): void => {
+  where.clauses.push(
+    `(rs.level = 'all' OR (rs.level = 'mentions' AND EXISTS (SELECT 1 FROM message_targets mt WHERE mt.org_id = m.org_id AND mt.message_id = m.id AND mt.target_actor_id = ?)))`,
+  );
+  where.params.push(principal.actorId);
+};
+
 export const buildQueryMessagesSql = (
   principal: Principal,
   options: ValidatedQueryMessagesOptions,
 ): SqlQuery => {
-  const cte = buildReadableStreamsCte(principal, options.scope);
   const where = buildWhereClauses(principal, options, options.unread);
-  pushStreamPredicates(options, where.clauses, where.params);
+  const byLevel = options.unread !== undefined || options.notificationLevel !== undefined;
+
+  const cte = byLevel
+    ? buildLeveledStreamsCte(principal, options)
+    : buildReadableStreamsCte(principal, options.scope);
+
+  if (byLevel) {
+    pushLevelPredicate(principal, where);
+  } else {
+    pushStreamPredicates(options, where.clauses, where.params);
+  }
 
   const params: SqlValue[] = [...cte.params];
 
@@ -217,7 +231,7 @@ export const buildQueryMessagesSql = (
 SELECT m.id, m.stream_id, rs.stream_type, rs.channel_id, m.stream_seq, m.actor_id, m.created_at, m.redacted, m.redacted_at, m.edited_at,
   ${PARTS_JSON_SQL}
 FROM messages m
-INNER JOIN readable_streams rs ON rs.stream_id = m.stream_id${cursorJoin}
+INNER JOIN ${byLevel ? "leveled_streams" : "readable_streams"} rs ON rs.stream_id = m.stream_id${cursorJoin}
 WHERE ${allClauses.join(" AND ")}
 ORDER BY m.created_at ${direction}, m.stream_id ${direction}, m.stream_seq ${direction}
 LIMIT ?`;
@@ -229,22 +243,17 @@ export const buildUnreadSummarySql = (
   principal: Principal,
   options: ValidatedUnreadSummaryOptions,
 ): SqlQuery => {
-  const cte = buildReadableStreamsCte(principal, options.scope);
+  const cte = buildLeveledStreamsCte(principal, options);
   const where = buildWhereClauses(principal, options, options.unread);
   const col = watermarkColumn(options.unread);
 
-  const streams: WhereBuild = { clauses: [], params: [] };
-
-  pushStreamPredicates(options, streams.clauses, streams.params);
-
-  const streamFilter = streams.clauses.length === 0 ? "" : `WHERE ${streams.clauses.join(" AND ")}`;
+  pushLevelPredicate(principal, where);
 
   const params: SqlValue[] = [
     ...cte.params,
     principal.orgId,
     principal.actorId,
     ...where.params,
-    ...streams.params,
     options.limit,
   ];
 
@@ -255,7 +264,7 @@ per_stream AS (
          rs.channel_id,
          COALESCE(${col}, 0)::int AS cursor_seq,
          unread.*
-  FROM readable_streams rs
+  FROM leveled_streams rs
   LEFT JOIN cursors cur ON cur.org_id = ? AND cur.actor_id = ? AND cur.stream_id = rs.stream_id
   CROSS JOIN LATERAL (
     SELECT COUNT(*)::int AS unread_count,
@@ -265,7 +274,7 @@ per_stream AS (
     WHERE m.stream_id = rs.stream_id AND ${where.clauses.join(" AND ")}
     HAVING COUNT(*) > 0
   ) unread
-  ${streamFilter}
+  WHERE rs.level <> 'none'
 )
 SELECT stream_id,
        stream_type,

@@ -260,13 +260,9 @@ async function processPoemInvocations(input: {
     }
     for (const streamId of streamIds) {
       const fromSeq = input.lastSeqByStream.get(streamId) ?? 0;
-      const events = await input.client.listStreamEvents(streamId, fromSeq);
-      let maxSeq = fromSeq;
+      const { events, lastSeq } = await input.client.listNotifiedEvents(streamId, fromSeq);
       const meta = streamMeta.get(streamId);
       for (const event of events) {
-        if (typeof event.streamSeq === "number") {
-          maxSeq = Math.max(maxSeq, event.streamSeq);
-        }
         const eventStreamId =
           typeof event.payload.streamId === "string" ? event.payload.streamId : streamId;
         const messageId =
@@ -398,7 +394,7 @@ async function processPoemInvocations(input: {
           }
         }
       }
-      input.lastSeqByStream.set(streamId, maxSeq);
+      input.lastSeqByStream.set(streamId, lastSeq);
     }
   }
 }

@@ -1,7 +1,13 @@
 import { Effect, Option, Schema, Stdio, Stream } from "effect";
 import { Argument, Flag } from "effect/cli";
 import type { CliError } from "effect/cli";
-import { ActorTypeSchema, JsonRecordSchema, StreamTypeSchema, VisibilitySchema } from "../core/schemas.js";
+import {
+  ActorTypeSchema,
+  JsonRecordSchema,
+  NotificationLevelSchema,
+  StreamTypeSchema,
+  VisibilitySchema,
+} from "../core/schemas.js";
 import { userError } from "./request.js";
 
 const JsonArraySchema = Schema.Array(Schema.Json);
@@ -72,6 +78,20 @@ export const visibility = optional(
     Flag.withDescription("Default: private"),
   ),
 );
+
+export const levels = NotificationLevelSchema.literals;
+
+export const notificationLevel = (description: string) =>
+  optional(
+    Flag.Literals("notification-level", levels).pipe(Flag.withDescription(description)),
+  );
+
+export const defaultLevel = notificationLevel(
+  "What its readers are notified of, unless they choose otherwise",
+);
+
+/** For what otherwise follows the settings of the actor. */
+export const levelOverride = notificationLevel("In place of your notification settings");
 
 export const streamType = Flag.Literals("stream-type", StreamTypeSchema.literals).pipe(
   Flag.withDescription("What the stream is"),

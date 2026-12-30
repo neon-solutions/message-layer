@@ -39,6 +39,7 @@ const buildFilterPairs = (filter: MessageQueryFilter): [string, string][] => [
     ["targetActorId", filter.targetActorId],
     ["since", filter.since],
     ["until", filter.until],
+    ["notificationLevel", filter.notificationLevel],
     [
       "includeRedacted",
       filter.includeRedacted === undefined ? undefined : String(filter.includeRedacted),

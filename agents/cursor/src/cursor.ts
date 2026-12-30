@@ -751,12 +751,8 @@ async function pollLoop(input: {
 
     for (const stream of streams) {
       const fromSeq = streamLastSeq.get(stream.streamId) ?? 0;
-      const events = await input.client.listStreamEvents(stream.streamId, fromSeq);
-      let maxSeq = fromSeq;
+      const { events, lastSeq } = await input.client.listNotifiedEvents(stream.streamId, fromSeq);
       for (const event of events) {
-        if (typeof event.streamSeq === "number") {
-          maxSeq = Math.max(maxSeq, event.streamSeq);
-        }
         if (typeof event.streamSeq !== "number") continue;
         try {
           const didHandle = await handleCursorEvent({
@@ -784,7 +780,7 @@ async function pollLoop(input: {
           );
         }
       }
-      streamLastSeq.set(stream.streamId, maxSeq);
+      streamLastSeq.set(stream.streamId, lastSeq);
     }
 
     if (input.once && handled >= 1) return;

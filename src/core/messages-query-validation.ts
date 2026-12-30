@@ -5,6 +5,7 @@ import {
   MAX_INTEGER,
   MessagePartTypeSchema,
   MessageQueryScopeSchema,
+  NotificationLevelSchema,
   PositiveIntSchema,
   QueryMessagesOrderSchema,
   StreamTypeSchema,
@@ -13,6 +14,7 @@ import {
 import type {
   MessagePartType,
   MessageQueryScope,
+  NotificationLevel,
   QueryMessagesOrder,
   StreamType,
   UnreadWatermark,
@@ -53,6 +55,7 @@ export type ValidatedMessageQueryFilter = {
   readonly since: string | undefined;
   readonly until: string | undefined;
   readonly includeRedacted: boolean;
+  readonly notificationLevel: NotificationLevel | undefined;
   readonly empty: boolean;
 };
 
@@ -280,6 +283,13 @@ const validateEnumArray = <A extends string, I>(
     return [...new Set(decoded)];
   });
 
+const validateNotificationLevel = (
+  level: NotificationLevel | undefined,
+): Effect.Effect<NotificationLevel | undefined, ValidationFailedError> =>
+  level === undefined
+    ? Effect.undefined
+    : decodeEnumField(NotificationLevelSchema, level, "notificationLevel");
+
 export const validateMessageQueryFilter = (
   filter: MessageQueryFilter,
 ): Effect.Effect<ValidatedMessageQueryFilter, ValidationFailedError> =>
@@ -329,6 +339,8 @@ export const validateMessageQueryFilter = (
     const since = yield* validateOptionalIsoTimestamp(filter.since, "since");
     const until = yield* validateOptionalIsoTimestamp(filter.until, "until");
 
+    const notificationLevel = yield* validateNotificationLevel(filter.notificationLevel);
+
     // UTC conversion or rounding can cross into year +010000. Its leading
     // plus sorts before every four-digit year in the stored timestamp text.
     const empty =
@@ -353,6 +365,7 @@ export const validateMessageQueryFilter = (
       since,
       until: until?.startsWith("+") === true ? undefined : until,
       includeRedacted: filter.includeRedacted === true,
+      notificationLevel,
       empty,
     };
   });

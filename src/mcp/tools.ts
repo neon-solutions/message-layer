@@ -5,6 +5,7 @@ import {
   JsonRecordSchema,
   MessagePartTypeSchema,
   NonNegativeIntSchema,
+  NotificationLevelSchema,
   PermissionRequestStatusSchema,
   PositiveIntSchema,
   StreamTypeSchema,
@@ -18,6 +19,7 @@ const ChannelSummarySchema = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   visibility: VisibilitySchema,
+  notificationLevel: Schema.NullOr(NotificationLevelSchema),
   createdByActorId: Schema.String,
   createdAt: Schema.String,
 });
@@ -26,9 +28,15 @@ const ThreadSummarySchema = Schema.Struct({
   id: Schema.String,
   parentMessageId: Schema.String,
   visibility: VisibilitySchema,
+  notificationLevel: Schema.NullOr(NotificationLevelSchema),
   createdByActorId: Schema.String,
   createdAt: Schema.String,
 });
+
+const newStreamLevel = (kind: "channel" | "thread") =>
+  Schema.optional(NotificationLevelSchema).annotate({
+    description: `What the ${kind} notifies its readers of, unless they choose otherwise. Use none for a log nobody has to follow.`,
+  });
 
 const MessagePartRecordSchema = Schema.Struct({
   index: Schema.Finite,
@@ -104,6 +112,7 @@ export const CreateChannelTool = Tool.make("create_channel", {
   parameters: Schema.Struct({
     name: Schema.NonEmptyString,
     visibility: Schema.optional(VisibilitySchema),
+    notificationLevel: newStreamLevel("channel"),
   }),
   success: Schema.Struct({
     channelId: Schema.String,
@@ -130,6 +139,7 @@ export const CreateThreadTool = Tool.make("create_thread", {
     channelId: Schema.NonEmptyString,
     parentMessageId: Schema.NonEmptyString,
     visibility: Schema.optional(VisibilitySchema),
+    notificationLevel: newStreamLevel("thread"),
   }),
   success: Schema.Struct({
     threadId: Schema.String,
@@ -277,6 +287,68 @@ export const ResolvePermissionRequestTool = Tool.make("resolve_permission_reques
   dependencies: [CurrentPrincipal],
 });
 
+const LevelParameterSchema = Schema.NullOr(NotificationLevelSchema).annotate({
+  description:
+    "all: every event. mentions: messages that mention the actor or call one of its commands. none: nothing. null removes the setting.",
+});
+
+const LevelScopeSchema = Schema.optional(Schema.NonEmptyString).annotate({
+  description: "A channel with its threads, or one thread. Defaults to the whole organization.",
+});
+
+export const GetNotificationSettingsTool = Tool.make("get_notification_settings", {
+  description:
+    "Show what the caller is notified of: its own settings, which go first, and the defaults of the organization, its channels and its threads. The one for the narrowest scope applies, and without any it is all.",
+  parameters: Tool.EmptyParams,
+  success: Schema.Struct({
+    settings: Schema.Array(
+      Schema.Struct({
+        streamId: NullableString,
+        level: NotificationLevelSchema,
+        updatedAt: Schema.String,
+      }),
+    ),
+    defaults: Schema.Array(
+      Schema.Struct({
+        streamId: NullableString,
+        actorType: Schema.NullOr(ActorTypeSchema),
+        level: NotificationLevelSchema,
+        updatedByActorId: Schema.String,
+        updatedAt: Schema.String,
+      }),
+    ),
+  }),
+  failure: McpToolError,
+  dependencies: [CurrentPrincipal],
+}).annotate(Tool.Readonly, true);
+
+export const SetNotificationLevelTool = Tool.make("set_notification_level", {
+  description:
+    "Choose what the caller is notified of. It limits what is pushed to the caller and counted as unread, never what it can read.",
+  parameters: Schema.Struct({
+    level: LevelParameterSchema,
+    streamId: LevelScopeSchema,
+  }),
+  success: Schema.Struct({ ok: Schema.Literal(true) }),
+  failure: McpToolError,
+  dependencies: [CurrentPrincipal],
+}).annotate(Tool.Destructive, false);
+
+export const SetDefaultNotificationLevelTool = Tool.make("set_default_notification_level", {
+  description:
+    "Choose what everybody without a setting of their own is notified of. In a channel or thread its creator can, and holders of channel:admin or notification:admin. For the organization it takes notification:admin.",
+  parameters: Schema.Struct({
+    level: LevelParameterSchema,
+    streamId: LevelScopeSchema,
+    actorType: Schema.optional(ActorTypeSchema).annotate({
+      description: "Only for actors of this type. Defaults to all of them.",
+    }),
+  }),
+  success: Schema.Struct({ ok: Schema.Literal(true) }),
+  failure: McpToolError,
+  dependencies: [CurrentPrincipal],
+}).annotate(Tool.Destructive, false);
+
 export const MessageLayerMcpToolkit = Toolkit.make(
   WhoAmITool,
   ListChannelsTool,
@@ -292,4 +364,7 @@ export const MessageLayerMcpToolkit = Toolkit.make(
   ListMembersTool,
   ListPermissionRequestsTool,
   ResolvePermissionRequestTool,
+  GetNotificationSettingsTool,
+  SetNotificationLevelTool,
+  SetDefaultNotificationLevelTool,
 );

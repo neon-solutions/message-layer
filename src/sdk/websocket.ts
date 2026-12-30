@@ -2,16 +2,28 @@ import { Result, Schema } from "effect";
 import { formatSchemaError } from "../core/schemas.js";
 import type { Principal } from "../types.js";
 import { WebSocketFrameSchema } from "./schemas.js";
-import type { WebSocketEvent, WebSocketHandle } from "./types.js";
+import type { NotificationLevel, WebSocketEvent, WebSocketHandle } from "./types.js";
 
-export type SubscribeOptions = {
+export type SubscriptionScope = {
+  /** Replaces your notification settings for this subscription. */
+  readonly notificationLevel?: NotificationLevel;
+};
+
+export type StreamScope = SubscriptionScope & {
   readonly streamType?: "channel" | "thread";
   readonly fromSeq?: number;
+};
+
+type SubscriptionCallbacks = {
   readonly onEvent: (event: WebSocketEvent) => void;
   readonly onError?: (error: Error) => void;
   readonly onClose?: () => void;
   readonly WebSocket?: typeof globalThis.WebSocket;
 };
+
+export type SubscribeOptions = StreamScope & SubscriptionCallbacks;
+
+export type SubscribeAllOptions = SubscriptionScope & SubscriptionCallbacks;
 
 const toWebSocketBaseUrl = (baseUrl: string): string => {
   if (baseUrl.startsWith("https://")) {
@@ -38,18 +50,15 @@ export const webSocketUrl = (
 
 export const subscribeFrame = (
   streamId: string,
-  options: Pick<SubscribeOptions, "streamType" | "fromSeq">,
-): string =>
-  JSON.stringify({
-    type: "subscribe",
-    streamId,
-    streamType: options.streamType ?? "channel",
-    fromSeq: options.fromSeq ?? 0,
-  });
+  { streamType = "channel", fromSeq = 0, notificationLevel }: StreamScope,
+): string => JSON.stringify({ type: "subscribe", streamId, streamType, fromSeq, notificationLevel });
+
+export const subscribeAllFrame = ({ notificationLevel }: SubscriptionScope): string =>
+  JSON.stringify({ type: "subscribe", streamId: null, notificationLevel });
 
 const FrameTextSchema = Schema.fromJsonString(Schema.Unknown);
 
-const handleFrame = (text: string, options: SubscribeOptions): void => {
+const handleFrame = (text: string, options: SubscriptionCallbacks): void => {
   const parsed = Schema.decodeResult(FrameTextSchema)(text);
 
   if (Result.isFailure(parsed)) {
@@ -80,14 +89,14 @@ const handleFrame = (text: string, options: SubscribeOptions): void => {
 /** The callbacks of the Promise client. The Effect client has a `Stream` in `effect.ts`. */
 export const openSubscription = (
   url: string,
-  streamId: string,
-  options: SubscribeOptions,
+  frame: string,
+  options: SubscriptionCallbacks,
 ): WebSocketHandle => {
   const WebSocketConstructor = options.WebSocket ?? globalThis.WebSocket;
   const ws = new WebSocketConstructor(url);
 
   ws.addEventListener("open", () => {
-    ws.send(subscribeFrame(streamId, options));
+    ws.send(frame);
   });
 
   ws.addEventListener("message", (message: MessageEvent) => {

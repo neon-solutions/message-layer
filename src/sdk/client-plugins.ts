@@ -210,6 +210,7 @@ export const buildWebhookOperations = <E>(transport: SdkTransport<E>) => ({
           endpoint: input.endpoint,
           eventTypes: input.eventTypes,
           streamId: input.streamId ?? null,
+          notificationLevel: input.notificationLevel,
           secret: input.secret === undefined ? undefined : Redacted.value(input.secret),
         },
       })

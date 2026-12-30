@@ -10,6 +10,7 @@ import {
   buildSearchOperations,
   buildWebhookOperations,
 } from "./client-plugins.js";
+import { buildNotificationOperations } from "./client-notifications.js";
 import { buildQueryOperations } from "./client-query.js";
 import {
   buildChannelOperations,
@@ -23,6 +24,7 @@ export const buildOperations = <E>(transport: SdkTransport<E>) => ({
   ...buildChannelOperations(transport),
   ...buildMessageOperations(transport),
   ...buildQueryOperations(transport),
+  ...buildNotificationOperations(transport),
   ...buildGrantOperations(transport),
   ...buildPermissionRequestOperations(transport),
   ...buildCommandOperations(transport),

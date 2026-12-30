@@ -225,7 +225,7 @@ describe("MCP events", () => {
 
     const { tools } = await client.listTools();
 
-    expect(tools).toHaveLength(14);
+    expect(tools).toHaveLength(17);
   });
 
   it("answers a client of an earlier revision that the methods do not exist", async () => {

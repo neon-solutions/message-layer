@@ -1633,6 +1633,7 @@ describe("neon-durable-streams transport adapter and plugin", () => {
       };
 
       const mirrorer = createStreamMirrorer({
+        isWanted: async () => true,
         server: forwardServer,
         internalRequests: new WeakMap(),
         basePath: "/v1/stream",
@@ -1779,6 +1780,7 @@ describe("neon-durable-streams transport adapter and plugin", () => {
 
         // Verify bounded backlog under persistent 503 burst + deadline flush/dispose interrupting mid-retry.
         const retryingMirrorer = createStreamMirrorer({
+          isWanted: async () => true,
           server: forwardServer,
           internalRequests: new WeakMap(),
           basePath: "/v1/stream",
@@ -1832,6 +1834,7 @@ describe("neon-durable-streams transport adapter and plugin", () => {
         const slowFrames: string[] = [];
 
         const slowMirrorer = createStreamMirrorer({
+          isWanted: async () => true,
           server: {
             fetch: async (request: Request): Promise<Response> => {
               await new Promise((resolve) => {
@@ -1888,6 +1891,7 @@ describe("neon-durable-streams transport adapter and plugin", () => {
         });
 
         const perStreamMirrorer = createStreamMirrorer({
+          isWanted: async () => true,
           server: {
             fetch: async (request: Request): Promise<Response> => {
               if (request.url.includes("noisy-")) {

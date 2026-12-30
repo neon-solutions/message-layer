@@ -11,6 +11,7 @@ import {
   requirePrincipalEffect,
 } from "./helpers.js";
 import {
+  decodeOptionalBoolQueryParam,
   parseQueryMessagesParams,
   parseUnreadSummaryParams,
 } from "./query-messages-params.js";
@@ -128,7 +129,15 @@ const registerMessageStreamRoutes = (app: MessageLayerHttpApp): void => {
       const req = yield* HttpServerRequest.HttpServerRequest;
       const query = getSearchParams(req);
       const fromSeq = (yield* decodeOptionalIntQueryParam(query, "fromSeq")) ?? 0;
+      const notified = yield* decodeOptionalBoolQueryParam(query, "notified");
       const messages = yield* MessageService;
+
+      if (notified === true) {
+        const replay = yield* messages.replayNotified(principal, streamId, { fromSeq });
+
+        return jsonResponse(replay);
+      }
+
       const events = yield* messages.subscribe(principal, streamId, { fromSeq });
 
       return jsonResponse({ events });

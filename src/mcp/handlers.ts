@@ -3,6 +3,7 @@ import type { Tool } from "effect/ai";
 import { ChannelService } from "../core/channels.js";
 import type { MessageLayerDomainError } from "../core/errors.js";
 import { MessageService } from "../core/messages.js";
+import { NotificationService } from "../core/notifications.js";
 import { OrgService } from "../core/orgs.js";
 import { PermissionRequestService } from "../core/permission-requests.js";
 import type { JsonObject } from "../core/schemas.js";
@@ -50,6 +51,7 @@ const channelHandlers = Effect.gen(function* () {
           principal,
           params.name,
           params.visibility ?? "private",
+          params.notificationLevel,
         );
 
         return { channelId };
@@ -76,6 +78,7 @@ const channelHandlers = Effect.gen(function* () {
           params.channelId,
           params.parentMessageId,
           params.visibility ?? "private",
+          params.notificationLevel,
         );
 
         return { threadId };
@@ -256,6 +259,43 @@ const orgAndPermissionHandlers = Effect.gen(function* () {
   };
 });
 
+const notificationHandlers = Effect.gen(function* () {
+  const notificationService = yield* NotificationService;
+
+  return {
+    get_notification_settings: Effect.fn("mcp.get_notification_settings")(
+      function* () {
+        const principal = yield* CurrentPrincipal;
+
+        return yield* notificationService.listNotificationSettings(principal);
+      },
+      mapToolFailure,
+    ),
+
+    set_notification_level: Effect.fn("mcp.set_notification_level")(
+      function* (params: ToolInput<"set_notification_level">) {
+        const principal = yield* CurrentPrincipal;
+
+        yield* notificationService.setNotificationLevel(principal, params);
+
+        return { ok: true } as const;
+      },
+      mapToolFailure,
+    ),
+
+    set_default_notification_level: Effect.fn("mcp.set_default_notification_level")(
+      function* (params: ToolInput<"set_default_notification_level">) {
+        const principal = yield* CurrentPrincipal;
+
+        yield* notificationService.setDefaultNotificationLevel(principal, params);
+
+        return { ok: true } as const;
+      },
+      mapToolFailure,
+    ),
+  };
+});
+
 export const MessageLayerMcpHandlersLayer = MessageLayerMcpToolkit.toLayer(
   Effect.gen(function* () {
     return {
@@ -263,6 +303,7 @@ export const MessageLayerMcpHandlersLayer = MessageLayerMcpToolkit.toLayer(
       ...(yield* channelHandlers),
       ...(yield* messageHandlers),
       ...(yield* messageChangeHandlers),
+      ...(yield* notificationHandlers),
     };
   }),
 );

@@ -256,6 +256,7 @@ export type PrivacyApi = {
   ) => Effect.Effect<LoadedChannel | null, ValidationFailedError | DatabaseError>;
   readonly loadThread: (
     threadId: string,
+    reader?: SqlReader,
   ) => Effect.Effect<LoadedThread | null, ValidationFailedError | DatabaseError>;
   readonly isChannelMember: (
     orgId: string,
@@ -311,7 +312,7 @@ export class PrivacyService extends Context.Service<PrivacyService, PrivacyApi>(
         assertOrgActorQuery(reader, principal),
       loadChannel: (channelId: string, reader: SqlReader = db) =>
         loadChannelQuery(reader, channelId),
-      loadThread: (threadId: string) => loadThreadQuery(db, threadId),
+      loadThread: (threadId: string, reader: SqlReader = db) => loadThreadQuery(reader, threadId),
       isChannelMember: (orgId: string, actorId: string, channelId: string) =>
         isChannelMemberQuery(db, orgId, actorId, channelId),
       inferStreamType: (streamId: string, reader: SqlReader = db) =>

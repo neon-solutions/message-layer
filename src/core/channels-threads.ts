@@ -5,10 +5,11 @@ import { ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
 import { spendGrantInTx } from "./grants-spend.js";
+import { decodeNotificationLevel, storeCreationDefaultInTx } from "./notifications.js";
 import { decodeVisibility } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
-import { VisibilitySchema } from "./schemas.js";
-import type { Principal, Visibility } from "./schemas.js";
+import { NotificationLevelSchema, VisibilitySchema } from "./schemas.js";
+import type { NotificationLevel, Principal, Visibility } from "./schemas.js";
 import type { BlobStorageApi } from "./storage.js";
 import type { ChannelMemberSummary, ChannelSummary, ThreadSummary } from "./types.js";
 
@@ -22,6 +23,7 @@ const ChannelSummaryRowSchema = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   visibility: VisibilitySchema,
+  notification_level: Schema.NullOr(NotificationLevelSchema),
   created_by_actor_id: Schema.String,
   created_at: Schema.String,
 });
@@ -30,6 +32,7 @@ const ThreadSummaryRowSchema = Schema.Struct({
   id: Schema.String,
   parent_message_id: Schema.String,
   visibility: VisibilitySchema,
+  notification_level: Schema.NullOr(NotificationLevelSchema),
   created_by_actor_id: Schema.String,
   created_at: Schema.String,
 });
@@ -75,15 +78,18 @@ const validateThreadParent = Effect.fn("channels.validate_thread_parent")(functi
 });
 
 export const createThreadOp = (deps: ChannelDeps) =>
+  // oxlint-disable-next-line max-params, anti-slop-martinfowler/long-parameter-list -- the parameters of the facade
   Effect.fn("channels.create_thread")(function* (
     principal: Principal,
     channelId: string,
     parentMessageId: string,
     visibility?: Visibility,
+    notificationLevel?: NotificationLevel | null,
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
     const validatedVis = yield* decodeVisibility(visibility ?? "private");
+    const level = yield* decodeNotificationLevel(notificationLevel);
     const threadId = yield* deps.clockId.nextId;
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
@@ -117,6 +123,12 @@ export const createThreadOp = (deps: ChannelDeps) =>
           [threadId, principal.orgId, channelId, parentMessageId, validatedVis, principal.actorId, now],
         );
 
+        const setting = yield* storeCreationDefaultInTx(deps, tx, {
+          principal,
+          streamId: threadId,
+          level,
+        });
+
         const created = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: threadId,
@@ -127,11 +139,12 @@ export const createThreadOp = (deps: ChannelDeps) =>
             channelId,
             parentMessageId,
             visibility: validatedVis,
+            notificationLevel: level,
             createdByActorId: principal.actorId,
           },
         });
 
-        return [...spent, created];
+        return [...spent, ...setting, created];
       }),
     );
 
@@ -158,12 +171,18 @@ export const listChannelMembersOp = (deps: ChannelDeps) =>
     }));
   });
 
+/** The default for every type of actor, of the stream that `alias` names. */
+const defaultLevelJoin = (alias: string): string =>
+  `LEFT JOIN notification_settings ns
+     ON ns.org_id=${alias}.org_id AND ns.stream_id=${alias}.id AND ns.actor_id='' AND ns.actor_type=''`;
+
 export const listChannelsOp = (deps: ChannelDeps) =>
   Effect.fn("channels.list")(function* (principal: Principal) {
     yield* deps.privacy.assertOrgActor(principal);
 
     const rows = yield* deps.db.queryRows(
-      `SELECT c.id,c.name,c.visibility,c.created_by_actor_id,c.created_at FROM channels c
+      `SELECT c.id,c.name,c.visibility,ns.level AS notification_level,c.created_by_actor_id,c.created_at
+       FROM channels c ${defaultLevelJoin("c")}
        WHERE c.org_id=? AND (
          c.visibility='public'
          OR EXISTS(SELECT 1 FROM memberships m WHERE m.channel_id=c.id AND m.actor_id=?)
@@ -177,6 +196,7 @@ export const listChannelsOp = (deps: ChannelDeps) =>
       id: row.id,
       name: row.name,
       visibility: row.visibility,
+      notificationLevel: row.notification_level,
       createdByActorId: row.created_by_actor_id,
       createdAt: row.created_at,
     }));
@@ -195,11 +215,10 @@ export const listThreadsOp = (deps: ChannelDeps) =>
 
     // Hide private threads inside public channels from non-members.
     const rows = yield* deps.db.queryRows(
-      isMember
-        ? `SELECT t.id,t.parent_message_id,t.visibility,t.created_by_actor_id,t.created_at
-           FROM threads t WHERE t.org_id=? AND t.channel_id=? ORDER BY t.created_at ASC`
-        : `SELECT t.id,t.parent_message_id,t.visibility,t.created_by_actor_id,t.created_at
-           FROM threads t WHERE t.org_id=? AND t.channel_id=? AND t.visibility='public' ORDER BY t.created_at ASC`,
+      `SELECT t.id,t.parent_message_id,t.visibility,ns.level AS notification_level,t.created_by_actor_id,t.created_at
+       FROM threads t ${defaultLevelJoin("t")}
+       WHERE t.org_id=? AND t.channel_id=? ${isMember ? "" : "AND t.visibility='public'"}
+       ORDER BY t.created_at ASC`,
       [principal.orgId, channelId],
       ThreadSummaryRowSchema,
     );
@@ -208,6 +227,7 @@ export const listThreadsOp = (deps: ChannelDeps) =>
       id: row.id,
       parentMessageId: row.parent_message_id,
       visibility: row.visibility,
+      notificationLevel: row.notification_level,
       createdByActorId: row.created_by_actor_id,
       createdAt: row.created_at,
     }));

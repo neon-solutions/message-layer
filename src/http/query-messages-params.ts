@@ -4,6 +4,7 @@ import {
   formatSchemaError,
   MessagePartTypeSchema,
   MessageQueryScopeSchema,
+  NotificationLevelSchema,
   QueryMessagesOrderSchema,
   StreamTypeSchema,
   UnreadWatermarkSchema,
@@ -15,7 +16,7 @@ import type {
 } from "../core/types.js";
 import { decodeOptionalIntQueryParam } from "./helpers.js";
 
-const decodeOptionalBoolQueryParam = (
+export const decodeOptionalBoolQueryParam = (
   query: URLSearchParams,
   name: string,
 ): Effect.Effect<boolean | undefined, ValidationFailedError> => {
@@ -101,6 +102,12 @@ const parseSharedFilterParams = (
     const excludeSelf = yield* decodeOptionalBoolQueryParam(query, "excludeSelf");
     const includeRedacted = yield* decodeOptionalBoolQueryParam(query, "includeRedacted");
 
+    const notificationLevel = yield* decodeOptionalEnumQueryParam(
+      query,
+      "notificationLevel",
+      NotificationLevelSchema,
+    );
+
     return {
       scope,
       streamIds: decodeOptionalRepeatedStrings(query, "streamId"),
@@ -117,6 +124,7 @@ const parseSharedFilterParams = (
       since: decodeOptionalStringQueryParam(query, "since"),
       until: decodeOptionalStringQueryParam(query, "until"),
       includeRedacted,
+      notificationLevel,
     };
   });
 

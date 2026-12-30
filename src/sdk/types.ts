@@ -1,4 +1,4 @@
-import type { JsonObject } from "../core/schemas.js";
+import type { ActorType, JsonObject, NotificationLevel } from "../core/schemas.js";
 import type { DomainEvent, MessagePart, Principal } from "../types.js";
 
 export type { JsonObject } from "../core/schemas.js";
@@ -6,11 +6,17 @@ export type { JsonObject } from "../core/schemas.js";
 export type {
   AuditRow,
   DomainEvent,
+  EffectiveNotificationLevel,
   MessagePart,
   MessageQueryFilter,
   MessageQueryScope,
   MessageRecord,
   MessageVersion,
+  NotificationDefault,
+  NotificationLevel,
+  NotificationSetting,
+  NotificationSettings,
+  NotificationSource,
   Principal,
   QueriedMessageRecord,
   QueryMessagesOptions,
@@ -40,6 +46,8 @@ export type Channel = {
   readonly id: string;
   readonly name: string;
   readonly visibility: "public" | "private";
+  /** The default for every actor, or null without one. */
+  readonly notificationLevel: NotificationLevel | null;
 };
 
 export type ChannelMember = {
@@ -52,6 +60,8 @@ export type Thread = {
   readonly id: string;
   readonly parentMessageId: string;
   readonly visibility: "public" | "private";
+  /** The default for every actor, or null without one. */
+  readonly notificationLevel: NotificationLevel | null;
 };
 
 export type GrantRecord = {
@@ -188,6 +198,8 @@ export type WebhookSubscription = {
   readonly endpoint: string;
   readonly eventTypes: readonly string[];
   readonly streamId: string | null;
+  /** Null follows the notification settings of `actorId`. */
+  readonly notificationLevel: NotificationLevel | null;
   readonly enabled: boolean;
   readonly createdAt: string;
 };
@@ -196,6 +208,8 @@ export type WebhookSubscriptionInput = {
   readonly endpoint: string;
   readonly eventTypes: readonly string[];
   readonly streamId?: string | null;
+  /** Replaces your notification settings for this subscription. */
+  readonly notificationLevel?: NotificationLevel | null;
   readonly secret?: string;
 };
 
@@ -204,6 +218,23 @@ export type StreamEvent = {
   readonly streamSeq: number | null;
   readonly createdAt: string;
   readonly payload: JsonObject;
+};
+
+export type NotifiedEvents = {
+  readonly events: StreamEvent[];
+  /** Pass it as `fromSeq` for the next page. It counts the events that were left out. */
+  readonly lastSeq: number;
+  readonly notificationLevel: NotificationLevel;
+};
+
+export type NotificationScope = {
+  /** A channel with its threads, or one thread. Left out, the whole org. */
+  readonly streamId?: string;
+};
+
+export type NotificationDefaultScope = NotificationScope & {
+  /** Left out, every type of actor. */
+  readonly actorType?: ActorType;
 };
 
 export type ResolvePermissionRequestResult = {

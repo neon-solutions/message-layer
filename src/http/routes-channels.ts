@@ -72,6 +72,7 @@ const registerThreadRoutes = (app: MessageLayerHttpApp): void => {
         body.channelId,
         body.parentMessageId,
         body.visibility ?? "private",
+        body.notificationLevel,
       );
 
       return jsonResponse({ threadId });
@@ -105,6 +106,7 @@ export const registerChannelRoutes = (app: MessageLayerHttpApp): void => {
         principal,
         body.name,
         body.visibility ?? "private",
+        body.notificationLevel,
       );
 
       return jsonResponse({ channelId });

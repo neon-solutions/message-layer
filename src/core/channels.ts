@@ -15,8 +15,9 @@ import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } f
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
 import { spendGrantInTx } from "./grants-spend.js";
+import { decodeNotificationLevel, storeCreationDefaultInTx } from "./notifications.js";
 import { PrivacyService, decodeVisibility } from "./privacy.js";
-import type { Principal, Visibility } from "./schemas.js";
+import type { NotificationLevel, Principal, Visibility } from "./schemas.js";
 import { BlobStorageService } from "./storage.js";
 import type { ChannelMemberSummary, ChannelSummary, ThreadSummary } from "./types.js";
 
@@ -65,10 +66,12 @@ const createChannelOp = (deps: ChannelDeps) =>
     principal: Principal,
     name: string,
     visibility?: Visibility,
+    notificationLevel?: NotificationLevel | null,
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
     const validatedVis = yield* decodeVisibility(visibility ?? "private");
+    const level = yield* decodeNotificationLevel(notificationLevel);
 
     if (name.length === 0) {
       return yield* ValidationFailedError.make({ message: "name is required" });
@@ -97,6 +100,12 @@ const createChannelOp = (deps: ChannelDeps) =>
           [membershipId, principal.orgId, principal.actorId, channelId, "owner", "{}", now],
         );
 
+        const setting = yield* storeCreationDefaultInTx(deps, tx, {
+          principal,
+          streamId: channelId,
+          level,
+        });
+
         const created = yield* deps.emitter.emit(tx, {
           orgId: principal.orgId,
           streamId: channelId,
@@ -106,6 +115,7 @@ const createChannelOp = (deps: ChannelDeps) =>
             channelId,
             name,
             visibility: validatedVis,
+            notificationLevel: level,
             createdByActorId: principal.actorId,
           },
         });
@@ -123,7 +133,7 @@ const createChannelOp = (deps: ChannelDeps) =>
           },
         });
 
-        return [...spent, created, membership];
+        return [...spent, ...setting, created, membership];
       }),
     );
 
@@ -268,6 +278,7 @@ export type ChannelApi = {
     principal: Principal,
     name: string,
     visibility?: Visibility,
+    notificationLevel?: NotificationLevel | null,
   ) => Effect.Effect<string, PermissionDeniedError | ValidationFailedError | DatabaseError>;
   readonly deleteChannel: (
     principal: Principal,
@@ -300,11 +311,13 @@ export type ChannelApi = {
     ChannelMemberSummary[],
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
   >;
+  // oxlint-disable-next-line max-params -- the parameters of the facade
   readonly createThread: (
     principal: Principal,
     channelId: string,
     parentMessageId: string,
     visibility?: Visibility,
+    notificationLevel?: NotificationLevel | null,
   ) => Effect.Effect<
     string,
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError

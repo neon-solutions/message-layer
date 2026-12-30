@@ -9,10 +9,17 @@ import { spendGrantInTx } from "./grants-spend.js";
 import { editMessageOp } from "./messages-edit.js";
 import { decodeMessageParts } from "./messages-parts.js";
 import { getUnreadSummaryOp, queryMessagesOp } from "./messages-query.js";
-import { getCursorOp, listMessagesOp, subscribeOp, updateCursorOp } from "./messages-read.js";
+import {
+  getCursorOp,
+  listMessagesOp,
+  replayNotifiedOp,
+  subscribeOp,
+  updateCursorOp,
+} from "./messages-read.js";
 import { deleteVersionsInTx, messageVersionsOp } from "./messages-versions.js";
 import type { MessageVersionsOptions } from "./messages-versions.js";
-import type { MessageDeps } from "./messages-read.js";
+import type { MessageDeps, ReplayNotifiedOptions } from "./messages-read.js";
+import { targetActorsInTx } from "./messages-targets.js";
 import { appendMessageInTx, nextSeqTx, runGuard } from "./messages-write.js";
 import type { WriteOptions } from "./messages-write.js";
 import { PermissionRequestService } from "./permission-requests.js";
@@ -28,6 +35,7 @@ import type {
   MessageRecord,
   MessageVersion,
   MessageSource,
+  NotifiedReplay,
   QueryMessagesOptions,
   QueryMessagesResult,
   UnreadSummaryOptions,
@@ -168,6 +176,7 @@ const redactMessageOp = (deps: MessageDeps) =>
         }
 
         const changedSeq = yield* nextSeqTx(tx, row.stream_id);
+        const targetActorIds = [...(yield* targetActorsInTx(tx, messageId))];
 
         yield* tx.query(
           "UPDATE messages SET redacted=1, redacted_at=?, redacted_by_actor_id=?, redaction_reason=?, changed_seq=? WHERE id=?",
@@ -188,6 +197,7 @@ const redactMessageOp = (deps: MessageDeps) =>
             streamId: row.stream_id,
             redactedAt,
             redactedByActorId: principal.actorId,
+            targetActorIds,
             reason: resolvedReason,
           },
         });
@@ -264,6 +274,14 @@ export type MessageApi = {
     DomainEvent[],
     PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
   >;
+  readonly replayNotified: (
+    principal: Principal,
+    streamId: string,
+    options?: ReplayNotifiedOptions,
+  ) => Effect.Effect<
+    NotifiedReplay,
+    PermissionDeniedError | ResourceNotFoundError | ValidationFailedError | DatabaseError
+  >;
   readonly updateCursor: (
     principal: Principal,
     streamId: string,
@@ -317,6 +335,7 @@ export class MessageService extends Context.Service<MessageService, MessageApi>(
       messageVersions: messageVersionsOp(deps),
       listMessages: listMessagesOp(deps),
       subscribe: subscribeOp(deps),
+      replayNotified: replayNotifiedOp(deps),
       updateCursor: updateCursorOp(deps),
       getCursor: getCursorOp(deps),
       queryMessages: queryMessagesOp(deps),

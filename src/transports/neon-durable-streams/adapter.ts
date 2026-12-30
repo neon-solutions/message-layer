@@ -17,6 +17,7 @@ import { listenToBusyConnections } from "../../busy-connections.js";
 import { NotFoundError, PermissionError } from "../../core/errors.js";
 import type { MessageLayer } from "../../core/facade.js";
 import type { Principal } from "../../core/schemas.js";
+import type { DomainEvent } from "../../core/types.js";
 import type { EventBus } from "../../event-bus.js";
 import { parsePrincipalHeader } from "../../http/helpers.js";
 import {
@@ -210,6 +211,15 @@ export const migrateNeonDurableStreams = (
     }),
   );
 
+/** Whether anybody is notified of the event, so that its copy has a reader. */
+const isWantedBy =
+  (service: MessageLayer) =>
+  async (event: DomainEvent): Promise<boolean> => {
+    const notified = await service.listNotifiedActors(event, { limit: 1 });
+
+    return notified.length > 0;
+  };
+
 export const createNeonDurableStreamsTransport = (
   options: NeonDurableStreamsTransportOptions,
 ): NeonDurableStreamsTransport => {
@@ -250,6 +260,7 @@ export const createNeonDurableStreamsTransport = (
     internalRequests,
     basePath,
     tracer: options.tracer,
+    isWanted: isWantedBy(options.service),
     onFailure: (error) => {
       if (options.onError !== undefined) {
         options.onError(error);

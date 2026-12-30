@@ -11,6 +11,7 @@ import { EventFeedService } from "./event-feed.js";
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
 import { MessageService } from "./messages.js";
+import { NotificationService } from "./notifications.js";
 import { OrgService } from "./orgs.js";
 import { PermissionRequestService } from "./permission-requests.js";
 import { PrivacyService } from "./privacy.js";
@@ -31,6 +32,7 @@ export type MessageLayerServices =
   | ChannelService
   | CommandService
   | MessageService
+  | NotificationService
   | ArtifactService
   | ClientService
   | EventFeedService;
@@ -64,6 +66,7 @@ export const buildMessageLayerLive = (
     ChannelService.layer,
     CommandService.layer,
     MessageService.layer,
+    NotificationService.layer,
     ArtifactService.layer,
     ClientService.layer,
     EventFeedService.layer,

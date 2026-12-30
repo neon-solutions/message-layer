@@ -4,6 +4,7 @@ import {
   JsonRecordSchema,
   MessagePartSchema,
   NonNegativeIntSchema,
+  NotificationLevelSchema,
   PositiveIntSchema,
   StreamTypeSchema,
   VisibilitySchema,
@@ -24,12 +25,14 @@ export const CreateActorBodySchema = Schema.Struct({
 export const CreateChannelBodySchema = Schema.Struct({
   name: Schema.NonEmptyString,
   visibility: Schema.optional(VisibilitySchema),
+  notificationLevel: Schema.optional(NotificationLevelSchema),
 });
 
 export const CreateThreadBodySchema = Schema.Struct({
   channelId: Schema.NonEmptyString,
   parentMessageId: Schema.NonEmptyString,
   visibility: Schema.optional(VisibilitySchema),
+  notificationLevel: Schema.optional(NotificationLevelSchema),
 });
 
 export const AppendMessageBodySchema = Schema.Struct({
@@ -106,4 +109,14 @@ export const RegisterArtifactBodySchema = Schema.Struct({
   contentType: Schema.NonEmptyString,
   contentBase64: Schema.NonEmptyString,
   sha256: Schema.optional(Schema.String),
+});
+
+export const SetNotificationLevelBodySchema = Schema.Struct({
+  level: Schema.NullOr(NotificationLevelSchema),
+  streamId: Schema.optional(Schema.NonEmptyString),
+});
+
+export const SetDefaultNotificationLevelBodySchema = Schema.Struct({
+  ...SetNotificationLevelBodySchema.fields,
+  actorType: Schema.optional(ActorTypeSchema),
 });

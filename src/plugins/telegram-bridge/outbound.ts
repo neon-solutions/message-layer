@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { Predicate, Result } from "effect";
 import type { PluginRuntimeContext } from "../../plugins.js";
-import { NotFoundError, PermissionError } from "../../types.js";
 import type { DomainEvent } from "../../types.js";
 import { decodeSqlRows } from "../sql-decode.js";
 import {
@@ -23,7 +22,6 @@ type OutboundDeliveryParams = {
   readonly setup: ActiveTelegramSetupRow;
   readonly event: DomainEvent;
   readonly messageId: string;
-  readonly channelId: string;
   readonly text: string;
   readonly encryptionKey: Buffer;
   readonly telegramApiBaseUrl: string;
@@ -84,24 +82,6 @@ const deliverToSingleSetup = async (
 ): Promise<void> => {
   const { setup } = params;
 
-  try {
-    await ctx.service.assertCanReadStream(
-      {
-        actorId: setup.human_actor_id,
-        orgId: params.event.orgId,
-        scopes: [],
-        provider: "telegram-bridge",
-      },
-      params.channelId,
-    );
-  } catch (error) {
-    if (error instanceof PermissionError || error instanceof NotFoundError) {
-      return;
-    }
-
-    throw error;
-  }
-
   const now = new Date().toISOString();
 
   const reserved = await ctx.db.query(
@@ -129,6 +109,22 @@ const deliverToSingleSetup = async (
   }
 
   await dispatchOutboundTelegramMessage(ctx, params, setup.bound_chat_id);
+};
+
+const keepNotified = async (
+  ctx: PluginRuntimeContext,
+  event: DomainEvent,
+  setups: readonly ActiveTelegramSetupRow[],
+): Promise<readonly ActiveTelegramSetupRow[]> => {
+  if (setups.length === 0) {
+    return [];
+  }
+
+  const notified = await ctx.service.listNotifiedActors(event, {
+    actorIds: setups.map((setup) => setup.human_actor_id),
+  });
+
+  return setups.filter((setup) => notified.includes(setup.human_actor_id));
 };
 
 export const deliverOutboundTelegramEvent = async (
@@ -160,7 +156,13 @@ export const deliverOutboundTelegramEvent = async (
     [event.orgId, channelId],
   );
 
-  const setups = decodeSqlRows(ActiveTelegramSetupRowSchema, res.rows, "telegram_bridge_setups");
+  const setups = await keepNotified(
+    ctx,
+    event,
+    decodeSqlRows(ActiveTelegramSetupRowSchema, res.rows, "telegram_bridge_setups").filter(
+      (setup) => setup.human_actor_id !== authorActorId,
+    ),
+  );
 
   if (setups.length === 0) {
     return;
@@ -185,19 +187,16 @@ export const deliverOutboundTelegramEvent = async (
   const text = composeTelegramText(parts);
 
   await Promise.allSettled(
-    setups
-      .filter((setup) => setup.human_actor_id !== authorActorId)
-      .map(async (setup) =>
-        deliverToSingleSetup(ctx, {
-          setup,
-          event,
-          messageId,
-          channelId,
-          text,
-          encryptionKey,
-          telegramApiBaseUrl: opts.telegramApiBaseUrl,
-          requestTimeoutMs: opts.requestTimeoutMs,
-        }),
-      ),
+    setups.map(async (setup) =>
+      deliverToSingleSetup(ctx, {
+        setup,
+        event,
+        messageId,
+        text,
+        encryptionKey,
+        telegramApiBaseUrl: opts.telegramApiBaseUrl,
+        requestTimeoutMs: opts.requestTimeoutMs,
+      }),
+    ),
   );
 };

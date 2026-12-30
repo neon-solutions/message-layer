@@ -382,7 +382,7 @@ describe("message-layer/mcp", () => {
     const { tools: listedTools } = decode(McpSchema.ListToolsResult)(listToolsPayload.result);
     const resolveTool = listedTools.find((tool) => tool.name === "resolve_permission_request");
 
-    expect(listedTools).toHaveLength(14);
+    expect(listedTools).toHaveLength(17);
     expect(new Set(listedTools.map((tool) => tool.name))).toStrictEqual(new Set(Object.keys(tools)));
     expect(resolveTool?.annotations?.destructiveHint).toBe(true);
     await expect(callOwner(3, tools.whoami)).resolves.toStrictEqual(owner);

@@ -1,4 +1,5 @@
 import { Effect, Match, Result, Schema } from "effect";
+import type { SchemaAST } from "effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { ValidationFailedError, toHttpErrorPayload } from "../core/errors.js";
 import type { MessageLayerDomainError } from "../core/errors.js";
@@ -58,6 +59,7 @@ export const requirePrincipalEffect = Effect.gen(function* () {
 
 export const decodeJsonBody = <A, I>(
   schema: Schema.Codec<A, I>,
+  options?: SchemaAST.ParseOptions,
 ): Effect.Effect<A, ValidationFailedError, HttpServerRequest.HttpServerRequest> =>
   Effect.gen(function* () {
     const req = yield* HttpServerRequest.HttpServerRequest;
@@ -66,12 +68,16 @@ export const decodeJsonBody = <A, I>(
       Effect.mapError((cause) => ValidationFailedError.make({ message: "invalid json body", cause })),
     );
 
-    return yield* Schema.decodeUnknownEffect(schema)(raw).pipe(
+    return yield* Schema.decodeUnknownEffect(schema)(raw, options).pipe(
       Effect.mapError((cause) =>
         ValidationFailedError.make({ message: formatSchemaError(cause), cause }),
       ),
     );
   });
+
+/** Refuses unknown fields, for a body whose misspelled field would change more than it names. */
+export const decodeStrictJsonBody = <A, I>(schema: Schema.Codec<A, I>) =>
+  decodeJsonBody(schema, { onExcessProperty: "error" });
 
 export const decodeOptionalJsonBody = <A, I>(
   schema: Schema.Codec<A, I>,

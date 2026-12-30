@@ -8,6 +8,7 @@ import {
   CursorSchema,
   GrantRecordSchema,
   MessageRecordSchema,
+  NotifiedEventsSchema,
   OrgMemberSchema,
   StreamEventSchema,
   ThreadSchema,
@@ -21,6 +22,8 @@ import type {
   ChannelMember,
   GrantRecord,
   MessageRecord,
+  NotificationLevel,
+  NotifiedEvents,
   OrgMember,
   StreamEvent,
   Thread,
@@ -117,11 +120,15 @@ export const buildChannelOperations = <E>(transport: SdkTransport<E>) => ({
       Effect.withSpan("message_layer.list_channels"),
     ),
 
-  createChannel: (name: string, visibility: "public" | "private" = "public") =>
+  createChannel: (
+    name: string,
+    visibility: "public" | "private" = "public",
+    notificationLevel?: NotificationLevel,
+  ) =>
     transport
       .requestJson("/v1/channels", ChannelIdResponseSchema, {
         method: "POST",
-        body: { name, visibility },
+        body: { name, visibility, notificationLevel },
       })
       .pipe(Effect.withSpan("message_layer.create_channel", { attributes: { visibility } })),
 
@@ -165,11 +172,12 @@ export const buildChannelOperations = <E>(transport: SdkTransport<E>) => ({
     channelId: string,
     parentMessageId: string,
     visibility: "public" | "private" = "public",
+    notificationLevel?: NotificationLevel,
   ) =>
     transport
       .requestJson("/v1/threads", ThreadIdResponseSchema, {
         method: "POST",
-        body: { channelId, parentMessageId, visibility },
+        body: { channelId, parentMessageId, visibility, notificationLevel },
       })
       .pipe(
         Effect.withSpan("message_layer.create_thread", {
@@ -230,6 +238,17 @@ export const buildMessageOperations = <E>(transport: SdkTransport<E>) => ({
       .pipe(
         Effect.map((result): StreamEvent[] => [...result.events]),
         Effect.withSpan("message_layer.list_stream_events", { attributes: { streamId } }),
+      ),
+
+  listNotifiedEvents: (streamId: string, options: { readonly fromSeq?: number } = {}) =>
+    transport
+      .requestJson(
+        `/v1/streams/${streamId}/subscribe?fromSeq=${options.fromSeq ?? 0}&notified=true`,
+        NotifiedEventsSchema,
+      )
+      .pipe(
+        Effect.map((result): NotifiedEvents => ({ ...result, events: [...result.events] })),
+        Effect.withSpan("message_layer.list_notified_events", { attributes: { streamId } }),
       ),
 
   editMessage: (messageId: string, parts: AppendMessageInput["parts"]) =>
