@@ -187,6 +187,30 @@ const reachedStates = (steps: readonly Step[]): string[] => {
   ];
 };
 
+/** The replay and the feed refuse a stream that the actor can't read. The others find nothing. */
+const readOrRefused = async (
+  checkpoint: Checkpoint,
+  known: View["level"],
+  seqs: Promise<readonly number[]>,
+): Promise<readonly number[]> => {
+  if (known !== "denied" || checkpoint === "event" || checkpoint === "unread") {
+    return seqs;
+  }
+
+  return seqs.then(
+    () => {
+      throw new Error(`the ${checkpoint} answered an actor that can't read the stream`);
+    },
+    (error: unknown) => {
+      if (error instanceof PermissionError) {
+        return [];
+      }
+
+      throw error;
+    },
+  );
+};
+
 const drive = async (steps: readonly Step[], observe: Observe): Promise<void> => {
   const { service, bus } = await harness;
   const { orgId, admin } = await bootstrapOrg(service);
@@ -330,16 +354,7 @@ const drive = async (steps: readonly Step[], observe: Observe): Promise<void> =>
           key,
           {
             level: known,
-            notified: indexes(
-              stream,
-              await seqsOf(name, stream).catch((error: unknown) => {
-                if (known === "denied" && error instanceof PermissionError) {
-                  return [];
-                }
-
-                throw error;
-              }),
-            ),
+            notified: indexes(stream, await readOrRefused(checkpoint, known, seqsOf(name, stream))),
           },
         ]);
       }
