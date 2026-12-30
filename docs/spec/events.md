@@ -123,8 +123,7 @@ error frame (WebSocket).
 - Gaps: the `streamSeq` values of a stream's events are gap-free. If a client
   that follows events sees a gap, it MUST treat that as a bug and resynchronize.
   A replay page never ends between two events of the same position.
-  Message lists have gaps where a message was edited or redacted. Redactions made
-  before version 0.4.0 took no position and are not replayed.
+  Message lists have gaps where a message was edited or redacted.
 - At-least-once vs exactly-once: replay is exactly-once from the server side
   (the same event has the same `streamSeq` forever). Clients that combine
   subscribe with push-based delivery MUST be prepared to deduplicate by

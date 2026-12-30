@@ -59,9 +59,7 @@ const [message] = await client.listMessages(event.streamId, {
 });
 ```
 
-On `message.redacted`, drop the content of `payload.messageId`. Redactions made before version 0.4.0 took no position and are not replayed.
-
-An SDK older than 0.4.0 refuses audit pages and webhook deliveries that contain `message.edited`. Update the clients that read those before anyone edits a message.
+On `message.redacted`, drop the content of `payload.messageId`.
 
 ## Replay and realtime delivery
 

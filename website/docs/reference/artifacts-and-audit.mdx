@@ -150,7 +150,7 @@ Returns what a message said before each edit, oldest first. The caller also need
 }
 ```
 
-Redacting the message, or deleting its channel or org, deletes its versions. They are stored outside the hash chain, so `GET /v1/audit/verify` covers who edited what and when, but not these texts. Edits made before version 0.5.0 have no versions.
+Redacting the message, or deleting its channel or org, deletes its versions. They are stored outside the hash chain, so `GET /v1/audit/verify` covers who edited what and when, but not these texts.
 
 ### `GET /v1/audit/verify`
 
