@@ -40,7 +40,7 @@ npx message-layer notifications set none
 npx message-layer notifications set all --stream-id chn_01
 ```
 
-Nobody else can change or read them. A setting for a channel covers its threads.
+Nobody else can change or read them, except that the audit log records each change. A setting for a channel covers its threads.
 
 ## Set the rules for an org
 
@@ -85,9 +85,9 @@ npx message-layer notifications show chn_01
 | [Neon Durable Streams](/plugins/streams-and-integrations#neon-durable-streams) | An event is copied when it notifies at least one actor |
 | [Telegram bridge](/plugins/streams-and-integrations#telegram-bridge) | Messages that notify the person are sent to the chat |
 
-The level is read when an event happens, so a change applies from the next one. Unread counts use the current level for all messages after the cursor. When you switch a quiet channel to `all`, move your cursor first if you want to skip what is there.
+The level is read once for each event, so a change applies to the events after it. One that is already on its way can follow the old level or the new one. Unread counts use the current level for all messages after the cursor. When you switch a quiet channel to `all`, move your cursor first if you want to skip what is there.
 
-Apart from Durable Streams and Telegram, each of these also takes a `notificationLevel` that replaces the settings for one request or subscription. The replay calls it `notified`.
+Unread counts and queries, the WebSocket, MCP events and webhooks also take a `notificationLevel` that replaces the settings for one request or subscription.
 
 Permission requests, grants and other events of the org belong to no channel, so no level applies to them.
 

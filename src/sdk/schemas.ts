@@ -16,10 +16,7 @@ const NullableActorType = Schema.NullOr(ActorTypeSchema);
 const NullableStreamType = Schema.NullOr(StreamTypeSchema);
 const NullableVisibility = Schema.NullOr(VisibilitySchema);
 
-/** Null from a server without notification levels, too. */
-const NullableLevel = Schema.NullOr(NotificationLevelSchema).pipe(
-  Schema.withDecodingDefaultKey(Effect.succeed(null)),
-);
+const NullableLevel = Schema.NullOr(NotificationLevelSchema);
 
 export const ActorSchema = Schema.Struct({
   actorId: Schema.String,

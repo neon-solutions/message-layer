@@ -322,6 +322,7 @@ export const GetNotificationSettingsTool = Tool.make("get_notification_settings"
   dependencies: [CurrentPrincipal],
 }).annotate(Tool.Readonly, true);
 
+// The setters are strict, since a misspelled `streamId` would change the whole organization.
 export const SetNotificationLevelTool = Tool.make("set_notification_level", {
   description:
     "Choose what the caller is notified of. It limits what is pushed to the caller and counted as unread, never what it can read.",
@@ -332,7 +333,9 @@ export const SetNotificationLevelTool = Tool.make("set_notification_level", {
   success: Schema.Struct({ ok: Schema.Literal(true) }),
   failure: McpToolError,
   dependencies: [CurrentPrincipal],
-}).annotate(Tool.Destructive, false);
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Strict, true);
 
 export const SetDefaultNotificationLevelTool = Tool.make("set_default_notification_level", {
   description:
@@ -347,7 +350,9 @@ export const SetDefaultNotificationLevelTool = Tool.make("set_default_notificati
   success: Schema.Struct({ ok: Schema.Literal(true) }),
   failure: McpToolError,
   dependencies: [CurrentPrincipal],
-}).annotate(Tool.Destructive, false);
+})
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Strict, true);
 
 export const MessageLayerMcpToolkit = Toolkit.make(
   WhoAmITool,

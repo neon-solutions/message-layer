@@ -111,20 +111,13 @@ const deliverToSingleSetup = async (
   await dispatchOutboundTelegramMessage(ctx, params, setup.bound_chat_id);
 };
 
-const keepNotified = async (
-  ctx: PluginRuntimeContext,
-  event: DomainEvent,
-  setups: readonly ActiveTelegramSetupRow[],
-): Promise<readonly ActiveTelegramSetupRow[]> => {
-  if (setups.length === 0) {
-    return [];
-  }
+const readTelegramText = async (ctx: PluginRuntimeContext, messageId: string): Promise<string> => {
+  const { rows } = await ctx.db.query(
+    "SELECT part_type,payload_json FROM message_parts WHERE message_id=? ORDER BY part_index ASC",
+    [messageId],
+  );
 
-  const notified = await ctx.service.listNotifiedActors(event, {
-    actorIds: setups.map((setup) => setup.human_actor_id),
-  });
-
-  return setups.filter((setup) => notified.includes(setup.human_actor_id));
+  return composeTelegramText(decodeSqlRows(MessagePartRowSchema, rows, "message_parts"));
 };
 
 export const deliverOutboundTelegramEvent = async (
@@ -156,13 +149,11 @@ export const deliverOutboundTelegramEvent = async (
     [event.orgId, channelId],
   );
 
-  const setups = await keepNotified(
-    ctx,
-    event,
-    decodeSqlRows(ActiveTelegramSetupRowSchema, res.rows, "telegram_bridge_setups").filter(
-      (setup) => setup.human_actor_id !== authorActorId,
-    ),
-  );
+  const setups = decodeSqlRows(
+    ActiveTelegramSetupRowSchema,
+    res.rows,
+    "telegram_bridge_setups",
+  ).filter((setup) => setup.human_actor_id !== authorActorId);
 
   if (setups.length === 0) {
     return;
@@ -178,16 +169,15 @@ export const deliverOutboundTelegramEvent = async (
 
   const encryptionKey = deriveEncryptionKey(signingKey);
 
-  const partsRes = await ctx.db.query(
-    "SELECT part_type,payload_json FROM message_parts WHERE message_id=? ORDER BY part_index ASC",
-    [messageId],
-  );
+  const text = await readTelegramText(ctx, messageId);
 
-  const parts = decodeSqlRows(MessagePartRowSchema, partsRes.rows, "message_parts");
-  const text = composeTelegramText(parts);
+  // After the text is read, or it could be newer than the access check.
+  const notified = await ctx.service.listNotifiedActors(event, {
+    actorIds: setups.map((setup) => setup.human_actor_id),
+  });
 
   await Promise.allSettled(
-    setups.map(async (setup) =>
+    setups.filter((setup) => notified.includes(setup.human_actor_id)).map(async (setup) =>
       deliverToSingleSetup(ctx, {
         setup,
         event,

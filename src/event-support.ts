@@ -1,3 +1,4 @@
+import { NOTIFICATION_SETTINGS_UPDATED } from "./core/notifications.js";
 import type { DomainEvent, EventType } from "./types.js";
 
 export const webhookEventSupport = {
@@ -56,6 +57,11 @@ export const webSocketEventSupport = {
 
 export const isWebhookSupportedEventType = (eventType: EventType): boolean =>
   webhookEventSupport[eventType];
+
+/** What an actor listens to is its own business, and only the audit log has it. */
+export const isWebhookEventDeliverable = (event: DomainEvent): boolean =>
+  isWebhookSupportedEventType(event.type) &&
+  event.payload.kind !== NOTIFICATION_SETTINGS_UPDATED;
 
 export const getWebSocketEventDeliveryMode = (
   eventType: EventType,

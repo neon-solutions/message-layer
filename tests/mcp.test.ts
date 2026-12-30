@@ -485,6 +485,23 @@ describe("message-layer/mcp", () => {
     expect(settings.defaults).toContainEqual(
       expect.objectContaining({ streamId: threadId, actorType: "agent", level: "mentions" }),
     );
+
+    // Without the check, a misspelled argument changes the whole organization.
+    for (const [index, name] of (
+      ["set_notification_level", "set_default_notification_level"] as const
+    ).entries()) {
+      const refused = await callTool(mcp, ownerHeaders, 120 + index, {
+        name,
+        args: { level: "none", stream_id: quiet.channelId },
+      });
+
+      expect(refused.isError).toBe(true);
+      expect(textContent(refused)).toContain("stream_id");
+    }
+
+    await expect(callOwner(122, tools.get_notification_settings, {})).resolves.toStrictEqual(
+      settings,
+    );
     await callOwner(108, tools.set_notification_level, { level: null, streamId: quiet.channelId });
     await expect(callOwner(109, tools.get_notification_settings, {})).resolves.toMatchObject({
       settings: [],

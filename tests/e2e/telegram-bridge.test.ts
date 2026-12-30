@@ -327,20 +327,123 @@ describe("telegram bridge e2e (real HTTP, no core mocks)", () => {
     });
     await service.setDefaultNotificationLevel(admin, { level: "none", streamId: channelId });
 
-    const send = async (text: string) =>
-      service.appendMessage(agent, {
+    await service.setNotificationLevel(human, { level: "mentions", streamId: channelId });
+
+    for (const text of ["unheard", "heard"]) {
+      await service.appendMessage(agent, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [
+          { type: "text", payload: { text } },
+          ...(text === "heard"
+            ? [{ type: "mention" as const, payload: { actorId: human.actorId } }]
+            : []),
+        ],
+        idempotencyKey: text,
+      });
+    }
+
+    await waitFor(() => {
+      expect(telegram?.calls("sendMessage").map(({ body }) => body.text)).toEqual(["heard"]);
+    });
+  });
+
+  test("keeps an edit from a human who lost access before it", async () => {
+    if (!server || !telegram) throw new Error("test harness not initialized");
+
+    await server.close();
+
+    const bridge = telegramBridgePlugin({
+      publicBaseUrl: "https://ml.example.com",
+      webhookSecretSigningKey: "bridge-test-signing-key",
+      telegramApiBaseUrl: telegram.endpoint,
+    });
+
+    let beforeParts = async (): Promise<void> => {};
+    let handled = 0;
+
+    server = await startServer({
+      port: 0,
+      logger: () => {},
+      config: {
+        ...defaultServerConfig({}),
+        plugins: [
+          {
+            ...bridge,
+            onEvent: async (event, ctx) => {
+              const db: typeof ctx.db = {
+                adapter: ctx.db.adapter,
+                tx: async (fn) => ctx.db.tx(fn),
+                acquireTxClient: async () => ctx.db.acquireTxClient(),
+                query: async (sql, params) => {
+                  if (sql.includes("FROM message_parts")) await beforeParts();
+
+                  return ctx.db.query(sql, params);
+                },
+              };
+
+              await bridge.onEvent?.(event, { ...ctx, db });
+              if (event.type === "message.appended") handled += 1;
+            },
+          },
+        ],
+        port: 0,
+      },
+    });
+    client = new HttpClient(server.address);
+
+    const { service, address } = server;
+    const { admin, human, agent } = await bootstrap({ grantHumanAppend: false });
+    const channelId = await service.createChannel(admin, "private", "private");
+
+    await service.addChannelMember(admin, channelId, agent.actorId);
+    await service.addChannelMember(admin, channelId, human.actorId);
+
+    const setup = await createSetup({ admin, humanActorId: human.actorId, channelId });
+
+    await postWebhook(address, setup.setupId, latestWebhookSecret(), {
+      update_id: 1,
+      message: { message_id: 1, text: "bind", chat: { id: "4444", type: "private" } },
+    });
+
+    const send = async (text: string) => {
+      const sent = await service.appendMessage(agent, {
         streamId: channelId,
         streamType: "channel",
         parts: [{ type: "text", payload: { text } }],
         idempotencyKey: text,
       });
 
-    await send("unheard");
-    await service.setNotificationLevel(human, { level: "all", streamId: channelId });
-    await send("heard");
+      if (!("messageId" in sent)) throw new Error("the append was denied");
+
+      return sent.messageId;
+    };
+
+    await send("hello");
     await waitFor(() => {
-      expect(telegram?.calls("sendMessage").map(({ body }) => body.text)).toEqual(["heard"]);
+      expect(telegram?.calls("sendMessage")).toHaveLength(1);
     });
+
+    let edited = false;
+
+    beforeParts = async () => {
+      const [message] = await service.listMessages(agent, channelId, { afterSeq: 1, limit: 1 });
+
+      if (message === undefined) throw new Error("the message is missing");
+
+      await service.removeChannelMember(admin, channelId, human.actorId);
+      await service.editMessage(agent, message.id, [{ type: "text", payload: { text: "secret" } }]);
+      edited = true;
+    };
+
+    const before = handled;
+
+    await send("draft");
+    await waitFor(() => {
+      expect(edited).toBe(true);
+      expect(handled).toBe(before + 1);
+    });
+    expect(telegram.calls("sendMessage").map(({ body }) => body.text)).toEqual(["hello"]);
   });
 
   test("records denied inbound status when bound human lacks message:append", async () => {

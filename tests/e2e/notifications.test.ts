@@ -284,6 +284,16 @@ describe("settings over HTTP", () => {
       });
     }
 
+    // From JavaScript, a misspelled scope must not become the whole org.
+    const misspelled = { streamId: undefined, streamID: channelId };
+
+    await expect(asAgent.setNotificationLevel("none", misspelled)).rejects.toMatchObject({
+      status: 400,
+    });
+    await expect(asAdmin.setDefaultNotificationLevel("none", misspelled)).rejects.toMatchObject({
+      status: 400,
+    });
+
     const { channelId: secret } = await asAdmin.createChannel("secret", "private");
 
     await expect(
@@ -437,28 +447,49 @@ describe("the WebSocket", () => {
   });
 });
 
-describe("webhooks", () => {
-  test("follow the settings of their actor, or a level of their own", async () => {
-    const received: string[] = [];
+/** A server that keeps `field` of the payload of each event it gets, after the path. */
+const receiveWebhooks = async (field: string) => {
+  const received: string[] = [];
 
-    const sink = createServer((incoming, response) => {
-      let body = "";
+  const sink = createServer((incoming, response) => {
+    let body = "";
 
-      incoming.on("data", (chunk) => {
-        body += String(chunk);
-      });
-      incoming.on("end", () => {
-        received.push(`${incoming.url} ${JSON.parse(body).event.payload.messageId}`);
-        response.end("{}");
-      });
-    }).listen(0, "127.0.0.1");
-
-    await once(sink, "listening");
-    onTestFinished(() => {
-      sink.close();
+    incoming.on("data", (chunk) => {
+      body += String(chunk);
     });
+    incoming.on("end", () => {
+      received.push(`${incoming.url} ${JSON.parse(body).event.payload[field]}`);
+      response.end("{}");
+    });
+  }).listen(0, "127.0.0.1");
 
-    const address = `http://127.0.0.1:${(sink.address() as AddressInfo).port}`;
+  await once(sink, "listening");
+  onTestFinished(() => {
+    sink.close();
+  });
+
+  return { received, address: `http://127.0.0.1:${(sink.address() as AddressInfo).port}` };
+};
+
+describe("webhooks", () => {
+  test("keep the settings of others private", async () => {
+    const { received, address } = await receiveWebhooks("kind");
+
+    await asAgent.createWebhookSubscription({
+      endpoint: `${address}/audit`,
+      eventTypes: ["audit.logged"],
+    });
+    await asAdmin.setNotificationLevel("mentions");
+
+    const { channelId } = await asAdmin.createChannel("secret", "private", "none");
+
+    await server.service.deleteChannel(admin, channelId);
+    await expect.poll(() => received, { timeout: 5000 }).toContain("/audit channel.deleted");
+    expect(received).toStrictEqual(["/audit channel.deleted"]);
+  });
+
+  test("follow the settings of their actor, or a level of their own", async () => {
+    const { received, address } = await receiveWebhooks("messageId");
     const eventTypes = ["message.appended"];
 
     await asAgent.createWebhookSubscription({ endpoint: `${address}/settings`, eventTypes });

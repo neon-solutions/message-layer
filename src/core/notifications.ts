@@ -46,6 +46,9 @@ export type SetDefaultNotificationLevelInput = SetNotificationLevelInput & {
   readonly actorType?: ActorType;
 };
 
+/** The `kind` of the `audit.logged` event of a change. */
+export const NOTIFICATION_SETTINGS_UPDATED = "notification_settings.updated";
+
 const NullableLevelSchema = Schema.NullOr(NotificationLevelSchema);
 const NullableActorTypeSchema = Schema.NullOr(ActorTypeSchema);
 
@@ -121,7 +124,7 @@ const storeSettingInTx = (
       orgId,
       eventType: "audit.logged",
       payload: {
-        kind: "notification_settings.updated",
+        kind: NOTIFICATION_SETTINGS_UPDATED,
         orgId,
         streamId,
         actorId,
@@ -350,19 +353,25 @@ const getNotificationLevelOp = (deps: NotificationDeps) =>
   Effect.fn("notifications.get_level")(function* (principal: Principal, streamId: string) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const streamType = yield* deps.privacy.inferStreamType(streamId);
+    // One snapshot, or the setting could be newer than the access check.
+    return yield* deps.db.snapshot((tx) =>
+      Effect.gen(function* () {
+        const streamType = yield* deps.privacy.inferStreamType(streamId, tx);
 
-    const { channelId } = yield* deps.privacy.assertStreamReadable(
-      principal,
-      streamId,
-      streamType,
+        const { channelId } = yield* deps.privacy.assertStreamReadable(
+          principal,
+          streamId,
+          streamType,
+          tx,
+        );
+
+        return yield* readEffectiveLevel(tx, {
+          actorId: principal.actorId,
+          streamId,
+          channelId,
+        });
+      }),
     );
-
-    return yield* readEffectiveLevel(deps.db, {
-      actorId: principal.actorId,
-      streamId,
-      channelId,
-    });
   });
 
 const listNotifiedActorsOp = (deps: NotificationDeps) =>

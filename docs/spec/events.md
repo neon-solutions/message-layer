@@ -68,7 +68,8 @@ A change to a notification setting or default is an `audit.logged` event with
 `payload.kind: "notification_settings.updated"` and `streamId`, `actorId`,
 `actorType`, `level` and `updatedByActorId`. `actorId` is `null` for a default,
 and `level` is `null` when it was removed. Setting the level it already has
-emits nothing.
+emits nothing. Webhooks don't deliver these events, since an actor's settings
+are its own business.
 
 ### Edits and redactions
 
@@ -127,7 +128,9 @@ The first that exists decides:
    default for the actor's type goes before one for every type.
 3. `all`.
 
-The level is read when an event is delivered. It never limits reads: message
+The level is read once for each event, so a change applies to the events after it.
+One that is already on its way can follow the old level or the new one. The level
+never limits reads: message
 lists and event replay return everything the actor can read, unless the request
 asks for notified events only. Core stores the settings and decides who an event
 notifies. Transports and plugins deliver it.

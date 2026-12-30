@@ -446,6 +446,12 @@ describe("a change of a setting", () => {
       ].map((payload) => ({ type: "audit.logged", payload, streamId: null })),
     );
     await expect(service.verifyAuditChain(orgId)).resolves.toMatchObject({ valid: true });
+
+    const byAdmin = await service.auditRows(orgId, { actorId: admin.actorId });
+
+    expect(byAdmin.map(({ payload }) => payload)).toContainEqual(
+      expect.objectContaining({ kind, streamId: channelId, actorId: null }),
+    );
   });
 
   test("goes with its channel, thread or org", async () => {

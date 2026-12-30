@@ -15,7 +15,7 @@ export const buildNotificationOperations = <E>(transport: SdkTransport<E>) => ({
     transport
       .requestVoid("/v1/notifications/settings", {
         method: "PUT",
-        body: { level, streamId: scope.streamId },
+        body: { ...scope, level },
       })
       .pipe(Effect.withSpan("message_layer.set_notification_level")),
 
@@ -30,7 +30,7 @@ export const buildNotificationOperations = <E>(transport: SdkTransport<E>) => ({
     transport
       .requestVoid("/v1/notifications/defaults", {
         method: "PUT",
-        body: { level, streamId: scope.streamId, actorType: scope.actorType },
+        body: { ...scope, level },
       })
       .pipe(Effect.withSpan("message_layer.set_default_notification_level")),
 

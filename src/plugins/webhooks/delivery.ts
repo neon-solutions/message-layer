@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { LookupFunction } from "node:net";
 import { Predicate, Result } from "effect";
-import { isWebhookSupportedEventType } from "../../event-support.js";
+import { isWebhookEventDeliverable } from "../../event-support.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { PermissionError } from "../../types.js";
 import type { DomainEvent } from "../../types.js";
@@ -375,7 +375,7 @@ export const deliverWebhookEvent = async (
   ctx: PluginRuntimeContext,
   config: DeliveryConfig,
 ): Promise<void> => {
-  if (!isWebhookSupportedEventType(event.type)) {
+  if (!isWebhookEventDeliverable(event)) {
     return;
   }
 
