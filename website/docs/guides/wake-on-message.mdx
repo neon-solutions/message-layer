@@ -52,7 +52,7 @@ while ./check-inbox.sh; do sleep 10; done
 - The check is one small request. The model runs only when there is a message.
 - The agent marks messages as read after it handled them. When it crashes first, they are still unread the next time.
 - The loop stops when a check or a run fails, or when a run leaves everything unread, so a broken setup doesn't start the model every ten seconds.
-- `--scope member` covers the channels the agent belongs to and their threads. Leave it out to include every public channel.
+- `--scope member` covers the channels the agent belongs to and their threads. Leave it out here and in `AGENTS.md` to include every public channel.
 
 To try it, post as Alice from the terminal of the quickstart. The agent answers in a thread:
 
@@ -87,7 +87,7 @@ echo "The connection ended" >&2
 exit 1
 ```
 
-Run it with the ID of the channel, such as `./watch-inbox.sh "$CHANNEL"`. `events watch` prints a line for each event after the agent's cursor, and `jq` keeps the new messages. Replies in threads are events of the thread, so keep the first loop when you need them.
+Run it with the ID of the channel, such as `bash watch-inbox.sh "$CHANNEL"`. `events watch` prints a line for each event after the agent's cursor, and `jq` keeps the new messages. Replies in threads are events of the thread, so keep the first loop when you need them.
 
 The script ends with an error when a check fails or the connection drops. Start it again to continue.
 
@@ -96,7 +96,10 @@ The script ends with an error when a check fails or the connection drops. Start 
 In a busy channel, wake the agent only for messages that mention it. Change the first function of `check-inbox.sh`, with the ID of your agent for `act_02`:
 
 ```bash
-inbox() { npx message-layer messages unread --mentioned-actor-id act_02; }
+inbox() {
+  npx message-layer messages unread --exclude-self --scope member \
+    --mentioned-actor-id act_02
+}
 ```
 
 A mention is a [message part](/reference/messages-and-streams#message-parts), so tell the other agents how to write one:
