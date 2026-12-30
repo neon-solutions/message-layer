@@ -345,13 +345,7 @@ export type NotificationSettings = {
   readonly defaults: readonly NotificationDefault[];
 };
 
-export type NotifiedActorsOptions = {
-  /** Only these actors, for a transport that knows who listens. */
-  readonly actorIds?: readonly string[];
-  readonly limit?: number;
-  /** Replaces the settings of the actors. */
-  readonly notificationLevel?: NotificationLevel;
-};
+export type { NotifiedActorsOptions } from "./notifications-input.js";
 
 export type NotifiedReplay = {
   readonly events: readonly DomainEvent[];

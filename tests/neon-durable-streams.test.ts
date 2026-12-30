@@ -1443,6 +1443,7 @@ describe("neon-durable-streams transport adapter and plugin", () => {
     const bus = new InProcessEventBus();
     const service = new MessageLayer(db, { bus });
     const logs: string[] = [];
+    const spans: Tracer.NativeSpan[] = [];
 
     await Effect.runPromise(
       migrateNeonDurableStreams(pool, { schema: "ds_levels", environmentId: "env-levels" }),
@@ -1455,6 +1456,15 @@ describe("neon-durable-streams transport adapter and plugin", () => {
       schema: "ds_levels",
       environmentId: "env-levels",
       logger: (line) => logs.push(line),
+      tracer: Tracer.make({
+        span: (options) => {
+          const span = new Tracer.NativeSpan(options);
+
+          spans.push(span);
+
+          return span;
+        },
+      }),
     });
 
     try {
@@ -1500,6 +1510,13 @@ describe("neon-durable-streams transport adapter and plugin", () => {
       await service.setNotificationLevel(bot, { level: "all" });
       await post("five");
       await expect(copied()).resolves.toEqual([2, 3, 5]);
+      expect(
+        spans
+          .filter(({ name, attributes }) =>
+            name === "neon_durable_streams.mirror_append" &&
+            attributes.get("event_type") === "message.appended")
+          .map(({ attributes }) => attributes.get("skipped")),
+      ).toEqual([true, false, false, true, false]);
 
       // Nobody is notified anymore, and the copy still goes with its channel.
       await service.setNotificationLevel(bot, { level: "none" });

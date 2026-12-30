@@ -5,6 +5,7 @@ import {
   decodeJsonValue,
   formatSchemaError,
   NotificationLevelSchema,
+  PositiveIntSchema,
 } from "./schemas.js";
 import type { NotificationLevel } from "./schemas.js";
 
@@ -27,8 +28,18 @@ export type SetNotificationLevelInput = typeof SetNotificationLevelInputSchema.T
 
 export type SetDefaultNotificationLevelInput = typeof SetDefaultNotificationLevelInputSchema.Type;
 
-/** Refuses unknown fields, since a misspelled `streamId` would change the whole org. */
-export const decodeSettingInput = <A, I>(schema: Schema.Codec<A, I>, input: A) =>
+export const NotifiedActorsOptionsSchema = Schema.Struct({
+  /** Only these actors, for a transport that knows who listens. */
+  actorIds: Schema.String.pipe(Schema.Array, Schema.optional),
+  limit: Schema.optional(PositiveIntSchema),
+  /** Replaces the settings of the actors. */
+  notificationLevel: Schema.optional(NotificationLevelSchema),
+});
+
+export type NotifiedActorsOptions = typeof NotifiedActorsOptionsSchema.Type;
+
+/** Refuses unknown fields. A misspelled `streamId` would change the whole org. */
+export const decodeStrictInput = <A, I>(schema: Schema.Codec<A, I>, input: A) =>
   Schema.decodeUnknownEffect(schema)(input, { onExcessProperty: "error" }).pipe(
     Effect.mapError((cause) =>
       ValidationFailedError.make({ message: formatSchemaError(cause), cause }),

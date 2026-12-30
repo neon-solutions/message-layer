@@ -498,6 +498,26 @@ describe("a change of a setting", () => {
 });
 
 describe("listNotifiedActors", () => {
+  test("refuses options it can't answer for", async () => {
+    const { service } = harness;
+    const events = recordEvents();
+
+    await service.createChannel(admin, "general", "public");
+
+    const [event] = events;
+
+    for (const options of [
+      { limit: -1 },
+      { limit: 1.5 },
+      { notificationLevel: "loud" },
+      { actorIDs: [alice.actorId] },
+    ]) {
+      await expect(
+        service.listNotifiedActors(event!, JSON.parse(JSON.stringify(options))),
+      ).rejects.toThrow(ValidationError);
+    }
+  });
+
   test("has the readers whose level lets the event through", async () => {
     const { service } = harness;
     const channelId = await service.createChannel(admin, "log", "public", "none");

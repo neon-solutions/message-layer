@@ -82,6 +82,8 @@ type MirrorRequestTarget = {
 type MirrorResponseSummary = {
   readonly status: number;
   readonly body: string;
+  /** Nobody is notified of the event, so nothing was sent. */
+  readonly skipped?: boolean;
 };
 
 type MirrorOperationInput = {
@@ -226,6 +228,7 @@ const runMirrorOperationEffect = (input: MirrorOperationInput): Effect.Effect<vo
 
       if (input.isSuccessStatus(response.status)) {
         input.onSuccess?.();
+        yield* Effect.annotateCurrentSpan({ skipped: response.skipped ?? false });
 
         return;
       }
@@ -363,7 +366,7 @@ const buildActionEffect = (
 
       return wanted
         ? appendOnce({ deps: ctx.deps, target, body, producer, signal })
-        : { status: 204, body: "" };
+        : { status: 204, body: "", skipped: true };
     },
     isSuccessStatus: (status) => status === 200 || status === 204,
     onSuccess: () => {

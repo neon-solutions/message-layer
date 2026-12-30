@@ -12,11 +12,13 @@ import type { GrantApi } from "./grants.js";
 import type { GrantLookupInput } from "./grants-ops.js";
 import { spendGrantInTx } from "./grants-spend.js";
 import {
-  decodeSettingInput,
+  decodeStrictInput,
+  NotifiedActorsOptionsSchema,
   SetDefaultNotificationLevelInputSchema,
   SetNotificationLevelInputSchema,
 } from "./notifications-input.js";
 import type {
+  NotifiedActorsOptions,
   SetDefaultNotificationLevelInput,
   SetNotificationLevelInput,
 } from "./notifications-input.js";
@@ -31,7 +33,6 @@ import type {
   DomainEvent,
   EffectiveNotificationLevel,
   NotificationSettings,
-  NotifiedActorsOptions,
 } from "./types.js";
 
 type NotificationDeps = {
@@ -153,7 +154,7 @@ const setNotificationLevelOp = (deps: NotificationDeps) =>
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const { level, streamId } = yield* decodeSettingInput(SetNotificationLevelInputSchema, input);
+    const { level, streamId } = yield* decodeStrictInput(SetNotificationLevelInputSchema, input);
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
@@ -245,7 +246,7 @@ const setDefaultNotificationLevelOp = (deps: NotificationDeps) =>
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const { level, streamId, actorType } = yield* decodeSettingInput(
+    const { level, streamId, actorType } = yield* decodeStrictInput(
       SetDefaultNotificationLevelInputSchema,
       input,
     );
@@ -368,6 +369,11 @@ const listNotifiedActorsOp = (deps: NotificationDeps) =>
     event: DomainEvent,
     options: NotifiedActorsOptions = {},
   ) {
+    const { actorIds, limit, notificationLevel } = yield* decodeStrictInput(
+      NotifiedActorsOptionsSchema,
+      options,
+    );
+
     if (event.streamId === null) {
       return [];
     }
@@ -376,9 +382,9 @@ const listNotifiedActorsOp = (deps: NotificationDeps) =>
       orgId: event.orgId,
       streamId: event.streamId,
       addressed: addressedActors(event.payload),
-      actorIds: options.actorIds,
-      limit: options.limit,
-      notificationLevel: options.notificationLevel,
+      actorIds,
+      limit,
+      notificationLevel,
     });
 
     const rows = yield* deps.db.queryRows(sql, params, IdRowSchema);
