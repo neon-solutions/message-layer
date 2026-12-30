@@ -1,4 +1,8 @@
 import { Effect } from "effect";
+import {
+  SetDefaultNotificationLevelInputSchema,
+  SetNotificationLevelInputSchema,
+} from "../core/notifications-input.js";
 import { NotificationService } from "../core/notifications.js";
 import type { MessageLayerHttpApp } from "./app.js";
 import {
@@ -7,10 +11,6 @@ import {
   readPathParam,
   requirePrincipalEffect,
 } from "./helpers.js";
-import {
-  SetDefaultNotificationLevelBodySchema,
-  SetNotificationLevelBodySchema,
-} from "./schemas.js";
 
 export const registerNotificationRoutes = (app: MessageLayerHttpApp): void => {
   app.addEffectRoute(
@@ -30,7 +30,7 @@ export const registerNotificationRoutes = (app: MessageLayerHttpApp): void => {
     "/v1/notifications/settings",
     Effect.gen(function* () {
       const principal = yield* requirePrincipalEffect;
-      const body = yield* decodeStrictJsonBody(SetNotificationLevelBodySchema);
+      const body = yield* decodeStrictJsonBody(SetNotificationLevelInputSchema);
       const notifications = yield* NotificationService;
 
       yield* notifications.setNotificationLevel(principal, body);
@@ -44,7 +44,7 @@ export const registerNotificationRoutes = (app: MessageLayerHttpApp): void => {
     "/v1/notifications/defaults",
     Effect.gen(function* () {
       const principal = yield* requirePrincipalEffect;
-      const body = yield* decodeStrictJsonBody(SetDefaultNotificationLevelBodySchema);
+      const body = yield* decodeStrictJsonBody(SetDefaultNotificationLevelInputSchema);
       const notifications = yield* NotificationService;
 
       yield* notifications.setDefaultNotificationLevel(principal, body);

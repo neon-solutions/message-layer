@@ -262,6 +262,7 @@ export type PrivacyApi = {
     orgId: string,
     actorId: string,
     channelId: string,
+    reader?: SqlReader,
   ) => Effect.Effect<boolean, ValidationFailedError | DatabaseError>;
   readonly inferStreamType: (
     streamId: string,
@@ -313,8 +314,12 @@ export class PrivacyService extends Context.Service<PrivacyService, PrivacyApi>(
       loadChannel: (channelId: string, reader: SqlReader = db) =>
         loadChannelQuery(reader, channelId),
       loadThread: (threadId: string, reader: SqlReader = db) => loadThreadQuery(reader, threadId),
-      isChannelMember: (orgId: string, actorId: string, channelId: string) =>
-        isChannelMemberQuery(db, orgId, actorId, channelId),
+      isChannelMember: (
+        orgId: string,
+        actorId: string,
+        channelId: string,
+        reader: SqlReader = db,
+      ) => isChannelMemberQuery(reader, orgId, actorId, channelId),
       inferStreamType: (streamId: string, reader: SqlReader = db) =>
         inferStreamTypeQuery(reader, streamId),
       resolveStreamChannel: (streamId: string, streamType: StreamType) =>

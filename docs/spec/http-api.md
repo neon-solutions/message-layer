@@ -883,7 +883,8 @@ Register a webhook subscription. Requires `webhook:subscribe` on the principal.
 | notificationLevel | `"all"` \| `"mentions"` \| `"none"` | no | Replaces the principal's [settings](#notifications) for this subscription. |
 
 Events of a stream are delivered when they notify the actor who created the
-subscription. Events without a stream are always delivered.
+subscription. Events without a stream are always delivered, except changes of
+notification settings, which only the audit log has.
 
 **Response** `200` — `{ "subscriptionId": "...", "ok": true }`
 

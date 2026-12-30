@@ -344,6 +344,25 @@ describe("who may set what", () => {
   });
 });
 
+describe("what a setting has to say", () => {
+  test("a misspelled or missing field changes nothing", async () => {
+    const { service } = harness;
+    const channelId = await service.createChannel(admin, "general", "public");
+    const events = recordEvents();
+    const misspelled = { level: "none" as const, streamID: channelId };
+    const empty: { level: null } = JSON.parse("{}");
+
+    for (const input of [misspelled, empty]) {
+      await expect(service.setNotificationLevel(alice, input)).rejects.toThrow(ValidationError);
+      await expect(service.setDefaultNotificationLevel(admin, input)).rejects.toThrow(
+        ValidationError,
+      );
+    }
+
+    expect(events).toStrictEqual([]);
+  });
+});
+
 describe("the list of settings", () => {
   test("has the caller's own, and the defaults of what it can read", async () => {
     const { service } = harness;

@@ -5,7 +5,7 @@ import type { MessageLayerClientOperations, SubscribeError } from "../sdk/effect
 import type { WebSocketEvent } from "../sdk/types.js";
 import type { StreamScope, SubscriptionScope } from "../sdk/websocket.js";
 import { readConnection, requirePrincipal } from "./connection.js";
-import { anyStreamId, integer, levelOverride, streamType, switchFlag } from "./params.js";
+import { anyStreamId, integer, levelOverride, switchFlag } from "./params.js";
 import { path, requestAndPrint, userError } from "./request.js";
 
 const fromSeq = integer("from-seq", "Only after this sequence number");
@@ -59,12 +59,11 @@ const watch = Command.make(
   {
     streamId: Argument.String("stream-id").pipe(
       Argument.withDescription(
-        "A channel id, or a thread id with --stream-type thread. Default: every stream you can read",
+        "A channel or thread id. Default: every stream you can read",
       ),
       Argument.optional,
       Argument.map((value) => Option.getOrUndefined(value)),
     ),
-    streamType,
     fromSeq,
     notificationLevel: levelOverride,
   },

@@ -5,7 +5,8 @@ import { ResourceNotFoundError, ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
 import { spendGrantInTx } from "./grants-spend.js";
-import { decodeNotificationLevel, storeCreationDefaultInTx } from "./notifications.js";
+import { decodeNotificationLevel } from "./notifications-input.js";
+import { storeCreationDefaultInTx } from "./notifications.js";
 import { decodeVisibility } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
 import { NotificationLevelSchema, VisibilitySchema } from "./schemas.js";
@@ -205,22 +206,29 @@ export const listChannelsOp = (deps: ChannelDeps) =>
 export const listThreadsOp = (deps: ChannelDeps) =>
   Effect.fn("channels.list_threads")(function* (principal: Principal, channelId: string) {
     yield* deps.privacy.assertOrgActor(principal);
-    yield* deps.privacy.assertStreamReadable(principal, channelId, "channel");
 
-    const isMember = yield* deps.privacy.isChannelMember(
-      principal.orgId,
-      principal.actorId,
-      channelId,
-    );
+    // One snapshot, or the threads could be newer than the access check.
+    const rows = yield* deps.db.snapshot((tx) =>
+      Effect.gen(function* () {
+        yield* deps.privacy.assertStreamReadable(principal, channelId, "channel", tx);
 
-    // Hide private threads inside public channels from non-members.
-    const rows = yield* deps.db.queryRows(
-      `SELECT t.id,t.parent_message_id,t.visibility,ns.level AS notification_level,t.created_by_actor_id,t.created_at
-       FROM threads t ${defaultLevelJoin("t")}
-       WHERE t.org_id=? AND t.channel_id=? ${isMember ? "" : "AND t.visibility='public'"}
-       ORDER BY t.created_at ASC`,
-      [principal.orgId, channelId],
-      ThreadSummaryRowSchema,
+        const isMember = yield* deps.privacy.isChannelMember(
+          principal.orgId,
+          principal.actorId,
+          channelId,
+          tx,
+        );
+
+        // Hide private threads inside public channels from non-members.
+        return yield* tx.queryRows(
+          `SELECT t.id,t.parent_message_id,t.visibility,ns.level AS notification_level,t.created_by_actor_id,t.created_at
+           FROM threads t ${defaultLevelJoin("t")}
+           WHERE t.org_id=? AND t.channel_id=? ${isMember ? "" : "AND t.visibility='public'"}
+           ORDER BY t.created_at ASC`,
+          [principal.orgId, channelId],
+          ThreadSummaryRowSchema,
+        );
+      }),
     );
 
     return rows.map((row): ThreadSummary => ({

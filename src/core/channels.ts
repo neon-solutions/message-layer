@@ -15,7 +15,8 @@ import { PermissionDeniedError, ResourceNotFoundError, ValidationFailedError } f
 import { EventBusService, EventEmitterService } from "./events.js";
 import { GrantService } from "./grants.js";
 import { spendGrantInTx } from "./grants-spend.js";
-import { decodeNotificationLevel, storeCreationDefaultInTx } from "./notifications.js";
+import { decodeNotificationLevel } from "./notifications-input.js";
+import { storeCreationDefaultInTx } from "./notifications.js";
 import { PrivacyService, decodeVisibility } from "./privacy.js";
 import type { NotificationLevel, Principal, Visibility } from "./schemas.js";
 import { BlobStorageService } from "./storage.js";

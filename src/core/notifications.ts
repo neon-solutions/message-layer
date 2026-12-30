@@ -11,12 +11,21 @@ import { GrantService } from "./grants.js";
 import type { GrantApi } from "./grants.js";
 import type { GrantLookupInput } from "./grants-ops.js";
 import { spendGrantInTx } from "./grants-spend.js";
+import {
+  decodeSettingInput,
+  SetDefaultNotificationLevelInputSchema,
+  SetNotificationLevelInputSchema,
+} from "./notifications-input.js";
+import type {
+  SetDefaultNotificationLevelInput,
+  SetNotificationLevelInput,
+} from "./notifications-input.js";
 import { addressedActors } from "./notifications-match.js";
 import { buildNotifiedActorsSql, decidingSettingSql } from "./notifications-sql.js";
 import { PrivacyService } from "./privacy.js";
 import type { PrivacyApi } from "./privacy.js";
 import { buildReadableStreamsCte } from "./readable-streams-sql.js";
-import { ActorTypeSchema, decodeJsonValue, NotificationLevelSchema } from "./schemas.js";
+import { ActorTypeSchema, NotificationLevelSchema } from "./schemas.js";
 import type { ActorType, NotificationLevel, Principal } from "./schemas.js";
 import type {
   DomainEvent,
@@ -34,23 +43,9 @@ type NotificationDeps = {
   readonly grants: GrantApi;
 };
 
-export type SetNotificationLevelInput = {
-  /** Null removes the setting, so the next one that applies decides. */
-  readonly level: NotificationLevel | null;
-  /** Left out, the setting covers every stream of the org. */
-  readonly streamId?: string;
-};
-
-export type SetDefaultNotificationLevelInput = SetNotificationLevelInput & {
-  /** Left out, the default is for every type of actor. */
-  readonly actorType?: ActorType;
-};
-
 /** The `kind` of the `audit.logged` event of a change. */
 export const NOTIFICATION_SETTINGS_UPDATED = "notification_settings.updated";
 
-const NullableLevelSchema = Schema.NullOr(NotificationLevelSchema);
-const NullableActorTypeSchema = Schema.NullOr(ActorTypeSchema);
 
 /** The table stores "any" as an empty string, which a unique key compares like a value. */
 const ANY = "";
@@ -151,9 +146,6 @@ export const storeCreationDefaultInTx = (
     ? Effect.succeed([])
     : storeSettingInTx(deps, tx, { ...input, actorId: null, actorType: null });
 
-export const decodeNotificationLevel = (level: NotificationLevel | null | undefined) =>
-  decodeJsonValue(NullableLevelSchema, level ?? null, "notificationLevel");
-
 const setNotificationLevelOp = (deps: NotificationDeps) =>
   Effect.fn("notifications.set_level")(function* (
     principal: Principal,
@@ -161,20 +153,20 @@ const setNotificationLevelOp = (deps: NotificationDeps) =>
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const level = yield* decodeNotificationLevel(input.level);
+    const { level, streamId } = yield* decodeSettingInput(SetNotificationLevelInputSchema, input);
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        if (input.streamId !== undefined) {
-          const streamType = yield* deps.privacy.inferStreamType(input.streamId, tx);
+        if (streamId !== undefined) {
+          const streamType = yield* deps.privacy.inferStreamType(streamId, tx);
 
-          yield* deps.privacy.assertStreamReadable(principal, input.streamId, streamType, tx);
+          yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
         }
 
         return yield* storeSettingInTx(deps, tx, {
           principal,
           level,
-          streamId: input.streamId ?? null,
+          streamId: streamId ?? null,
           actorId: principal.actorId,
           actorType: null,
         });
@@ -253,24 +245,21 @@ const setDefaultNotificationLevelOp = (deps: NotificationDeps) =>
   ) {
     yield* deps.privacy.assertOrgActor(principal);
 
-    const level = yield* decodeNotificationLevel(input.level);
-
-    const actorType = yield* decodeJsonValue(
-      NullableActorTypeSchema,
-      input.actorType ?? null,
-      "actorType",
+    const { level, streamId, actorType } = yield* decodeSettingInput(
+      SetDefaultNotificationLevelInputSchema,
+      input,
     );
 
     const events = yield* deps.db.orgTx(principal.orgId, (tx) =>
       Effect.gen(function* () {
-        const spent = yield* spendDefaultAdminInTx(deps, tx, principal, input.streamId);
+        const spent = yield* spendDefaultAdminInTx(deps, tx, principal, streamId);
 
         const stored = yield* storeSettingInTx(deps, tx, {
           principal,
           level,
-          streamId: input.streamId ?? null,
+          streamId: streamId ?? null,
           actorId: null,
-          actorType,
+          actorType: actorType ?? null,
         });
 
         return [...spent, ...stored];

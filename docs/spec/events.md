@@ -166,7 +166,8 @@ error frame (WebSocket).
   causally consistent state.
 - Replayability: events are durable. Calling subscribe with the same
   `fromSeq` always returns the same prefix of events, up to events created
-  after the call.
+  after the call. With `notified=true` and over the WebSocket, that holds as long
+  as the level stays the same.
 - Gaps: the `streamSeq` values of a stream's events are gap-free. If a client
   that follows events at level `all` sees a gap, it MUST treat that as a bug and
   resynchronize. At another level, a gap is an event that did not notify it.

@@ -68,7 +68,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/webhooks/subscriptions" \
 { "subscriptionId": "sub_01" }
 ```
 
-You get the events of a channel or thread only while you can read it, and only those that [notify you](/concepts/notifications). The server checks both before each delivery. Events of the org, such as `grant.created`, are always sent.
+You get the events of a channel or thread only while you can read it, and only those that [notify you](/concepts/notifications). The server checks both before each delivery. Events of the org, such as `grant.created`, are always sent, except for changes of [notification settings](/reference/notifications), which only the audit log has.
 
 ## List subscriptions
 

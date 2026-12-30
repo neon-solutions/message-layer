@@ -184,11 +184,12 @@ Triggered by `message.appended` events:
 
 1. Select active bound setups for `(org_id, channel_id)`.
 2. Skip messages authored by the bound human actor (echo prevention).
-3. Skip messages that do not [notify](./events.md#notification-levels) the bound
-   human actor.
-4. Build Telegram text by concatenating text parts.
-5. Fallback for non-text messages:
+3. Build Telegram text by concatenating text parts.
+4. Fallback for non-text messages:
    - `[message contains non-text parts; view in message-layer]`
+5. Skip messages that do not [notify](./events.md#notification-levels) the bound
+   human actor. This comes after reading the text, so an edit made after the actor
+   lost access isn't sent.
 6. Send via Telegram `sendMessage`.
 7. Persist/update delivery status in `telegram_bridge_outbound_deliveries`.
 

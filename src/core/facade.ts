@@ -14,7 +14,7 @@ import type { ReplayNotifiedOptions } from "./messages-read.js";
 import type { WriteOptions } from "./messages-write.js";
 import { MessageService } from "./messages.js";
 import { NotificationService } from "./notifications.js";
-import type { SetDefaultNotificationLevelInput, SetNotificationLevelInput } from "./notifications.js";
+import type { SetDefaultNotificationLevelInput, SetNotificationLevelInput } from "./notifications-input.js";
 import { OrgService } from "./orgs.js";
 import { PermissionRequestService } from "./permission-requests.js";
 import { PrivacyService } from "./privacy.js";
