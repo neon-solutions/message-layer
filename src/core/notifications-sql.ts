@@ -1,7 +1,7 @@
 import type { SqlValue } from "../db.js";
 import { channelReadableSql, threadReadableSql } from "./readable-streams-sql.js";
 import type { SqlQuery } from "./readable-streams-sql.js";
-import { ActorTypeSchema } from "./schemas.js";
+import { ActorTypeSchema, NotificationLevelSchema } from "./schemas.js";
 import type { NotificationLevel, Principal } from "./schemas.js";
 
 /** SQL expressions of the enclosing query that name one actor and one stream. */
@@ -108,14 +108,22 @@ const ACTOR_TYPES_SQL = ActorTypeSchema.literals.map((type) => `('${type}')`).jo
 
 /**
  * The level of each reader `r`. Reads the settings of all readers at once, since a lookup for each
- * adds up over thousands. `join` goes to the readers, and `sql` is the level.
+ * adds up over thousands.
+ *
+ * `IN` in a `CASE` is always a hash lookup. For a join, Postgres can compare every reader with
+ * every setting while it has no statistics. `type_levels` is materialized, or it could look the
+ * default of a type up again for every reader.
  */
 const levelsOfReadersSql = ({
   orgId,
   streamId,
   actorIds,
-}: NotifiedActorsQuery): SqlQuery & { readonly ctes: string; readonly join: string } => {
+}: NotifiedActorsQuery): SqlQuery & { readonly ctes: string } => {
   const named = actorIds ?? [];
+
+  const ownLevels = NotificationLevelSchema.literals.map(
+    (level) => `WHEN r.id IN (SELECT actor_id FROM own_levels WHERE level = '${level}') THEN '${level}'`,
+  );
 
   return {
     ctes: `, stream AS (
@@ -129,7 +137,7 @@ const levelsOfReadersSql = ({
     ON ns.org_id = s.org_id AND ns.stream_id IN (s.stream_id, s.channel_id, '')
   WHERE ${actorIds === undefined ? "ns.actor_id <> ''" : isAnyOf("ns.actor_id", actorIds)}
   ORDER BY ns.actor_id, ns.stream_id = '', ns.stream_id <> s.stream_id
-), type_levels AS (
+), type_levels AS MATERIALIZED (
   SELECT types.type, ${levelSql({
       orgId: "s.org_id",
       actorId: "''",
@@ -140,16 +148,14 @@ const levelsOfReadersSql = ({
   FROM stream s CROSS JOIN (VALUES ${ACTOR_TYPES_SQL}) types(type)
 )`,
     params: [streamId, orgId, streamId, orgId, ...named],
-    join: `INNER JOIN type_levels ON type_levels.type = r.type
-LEFT JOIN own_levels ON own_levels.actor_id = r.id`,
-    sql: "COALESCE(own_levels.level, type_levels.level)",
+    sql: `CASE ${ownLevels.join(" ")} ELSE (SELECT level FROM type_levels WHERE type = r.type) END`,
   };
 };
 
 export const buildNotifiedActorsSql = (query: NotifiedActorsQuery): SqlQuery => {
   const { orgId, streamId, addressed, actorIds, limit, notificationLevel } = query;
   const params: SqlValue[] = [streamId, orgId, streamId, orgId];
-  let level = { ctes: "", join: "", sql: "?::text" };
+  let level = { ctes: "", sql: "?::text" };
 
   if (notificationLevel === undefined) {
     const levels = levelsOfReadersSql(query);
@@ -162,7 +168,6 @@ export const buildNotifiedActorsSql = (query: NotifiedActorsQuery): SqlQuery => 
 
   let sql = `WITH ${READERS_SQL}${level.ctes}
 SELECT r.id FROM readers r
-${level.join}
 WHERE CASE ${level.sql} WHEN 'all' THEN TRUE WHEN 'mentions' THEN ${isAnyOf("r.id", addressed)} ELSE FALSE END`;
 
   params.push(...addressed);

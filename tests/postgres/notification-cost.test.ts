@@ -121,6 +121,8 @@ test.each([
   { channel: "none", org: "none", byDefault: "none" },
   { channel: "none", org: "none", byDefault: undefined },
   { channel: "none", org: "all", byDefault: undefined },
+  // Without own settings.
+  { channel: null, org: null, byDefault: "none" },
 ] as const)(
   "finding out that nobody is notified takes no lookup for each reader: %o",
   async ({ channel, org, byDefault }) => {
@@ -147,8 +149,13 @@ test.each([
         await addActorsWithSettings(client, { orgId, streamId, first, last });
         await client.query(
           `UPDATE notification_settings SET level = CASE stream_id WHEN '' THEN $2 ELSE $3 END
-           WHERE org_id = $1 AND actor_id LIKE $1 || '_%'`,
+           WHERE org_id = $1 AND actor_id LIKE $1 || '_%' AND $2::text IS NOT NULL`,
           [orgId, org, channel],
+        );
+        await client.query(
+          `DELETE FROM notification_settings
+           WHERE org_id = $1 AND actor_id LIKE $1 || '_%' AND $2::text IS NULL`,
+          [orgId, org],
         );
         expect((await client.query(query)).rows).toEqual([]);
       },
