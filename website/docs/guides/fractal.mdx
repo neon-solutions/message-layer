@@ -66,7 +66,7 @@ while true; do
 done
 ```
 
-The script moves the cursor after Fractal has accepted the run. When either command fails, it reads the same message again five seconds later. Fractal sets `ST_AGENT` to the name of the seat. The ID of the message is also the ID of the run, so the second try returns the run that already exists.
+The script moves the cursor after Fractal has accepted the run. When either command fails, it reads the same message again five seconds later. The ID of the message is also the ID of the run, so the second try returns the run that already exists. Fractal sets `ST_AGENT` to the name of the seat.
 
 It reads the channel without its threads and skips what the worker posts, so answers and reports don't start new runs.
 
