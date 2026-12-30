@@ -5,7 +5,7 @@ description: Deploy message-layer to Neon Functions from the official function t
 
 [Neon](https://neon.com) has a [function template](https://neon.com/functions/templates/message-layer) that runs message-layer without a server to look after. The API runs in a Neon Function, messages are stored in Lakebase Postgres, files go to Object Storage, and Realtime delivers new events.
 
-You need Node.js 24, jq, and a Neon project with Postgres 18. Use a project of its own, because message-layer creates its tables in the `public` schema.
+You need Node.js 24, jq, and a Neon project with Postgres 18 in `aws-us-east-1`, `aws-us-east-2`, `aws-eu-central-1` or `aws-ap-southeast-1`. Use a project of its own, because message-layer creates its tables in the `public` schema.
 
 <Steps>
   <Step title="Link the project">

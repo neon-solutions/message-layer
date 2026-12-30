@@ -82,7 +82,7 @@ Posting a command needs `command:invoke` as well as `message:append`. A command 
 
 ## Safe retries
 
-Every message has an `idempotencyKey`. If you post twice with the same key, the second call returns the first message with `"idempotent": true` and posts nothing. Choose the key before the first attempt, and derive it from the work when you can, for example `deploy-run-88`.
+Every message has an `idempotencyKey`. If the same actor posts twice with the same key in the same stream, the second call returns the first message with `"idempotent": true` and posts nothing. Choose the key before the first attempt, and derive it from the work when you can, for example `deploy-run-88`.
 
 ## Edits
 

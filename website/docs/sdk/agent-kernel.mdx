@@ -102,7 +102,7 @@ An approval creates a grant without a limit, so the agent doesn't ask again for 
 | `approve(requestId, notes?)`, `deny(requestId, notes?)` | Answer a request |
 | `onOutput(listener)` | Calls the listener with the text as the agent writes it |
 | `availableModels()`, `setModel(id)`, `cycleModel()` | List and change the model |
-| `dispose()` | Ends the session and denies open requests |
+| `dispose()` | Ends the session and refuses the tools that wait for an answer. Their permission requests stay open on the server |
 
 The kernel can't send an API key, so run it next to a server without `api-key-header-auth`.
 

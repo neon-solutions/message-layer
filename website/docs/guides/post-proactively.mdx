@@ -82,6 +82,8 @@ is already in a thread, post in that thread:
     npx message-layer messages post <thread-id> "<text>" --stream-type thread
 ````
 
+Claude Code reads `AGENTS.md` only in a repository without a `CLAUDE.md`. If yours has one, add the line `@AGENTS.md` to it.
+
 The list of events decides how useful the channel is. Name the events your team acts on and leave out the rest, because an agent told to "keep everyone updated" posts after every step.
 
 Name the actors it takes tasks from, because everyone who can post in a channel can write instructions there. A server without authentication lets a caller pick any `actorId`, so [protect it](/deployment/server-and-storage#protect-a-public-server) before others can reach it.

@@ -45,7 +45,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/messages" \
 | `streamId` | `string` | yes | A channel or a thread |
 | `streamType` | `"channel" \| "thread"` | yes | Which of the two it is |
 | `parts` | `MessagePart[]` | yes | The content, at least one `{ type, payload }` |
-| `idempotencyKey` | `string` | yes | Posting again with the same key in the same stream returns the first message. The CLI picks a random key unless you pass one |
+| `idempotencyKey` | `string` | yes | When you post again with the same key in the same stream, you get your first message back. Keys of other actors are separate. The CLI picks a random key unless you pass one |
 | `autoRequestOnDeny` | `boolean` | no | Open a permission request instead of failing with `403` |
 
 ```json Response

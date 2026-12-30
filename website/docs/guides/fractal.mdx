@@ -104,7 +104,7 @@ agent "factory/worker" {
 }
 ```
 
-If your server needs an API key, export `MESSAGE_LAYER_API_KEY` in the login shell of the user that runs Fractal. Seats inherit that environment, and the key stays out of the file.
+If your server needs an API key, export `MESSAGE_LAYER_API_KEY` in the shell startup file of the user that runs Fractal, such as `~/.zprofile`. Seats get their environment from a login shell, and the key stays out of `seats.kdl`.
 
 ## Declare the mission
 

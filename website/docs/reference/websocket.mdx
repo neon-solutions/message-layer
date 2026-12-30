@@ -21,7 +21,8 @@ const subscription = client.subscribe("chn_01", {
   onClose: () => console.log("closed"),
 });
 
-subscription.close();
+// When you are done
+process.once("SIGINT", () => subscription.close());
 ```
 
 ```js WebSocket
@@ -94,12 +95,12 @@ An [API key](/reference#api-key) counts only as a header. The CLI sends it that 
 }
 ```
 
-The event names the message without its text. [List the messages](/reference/messages-and-streams#list-messages) after `streamSeq - 1` to read it. [Events and audit](/concepts/events-and-audit) lists the event types.
+The event names the message without its text. [List the messages](/reference/messages-and-streams#list-messages) after `payload.streamSeq - 1` to read it. For an edit, that is the position of the message, while the `streamSeq` of the event is the position of the edit. [Events and audit](/concepts/events-and-audit) lists the event types.
 
 ## Catch up and reconnect
 
 - A subscription starts with up to 200 past events, plus any others at the last position. If you missed more, first page through [the events of the stream](/reference/messages-and-streams#list-the-events-of-a-stream).
 - Events of one message share a `streamSeq`: `message.appended`, `mention.recorded` and `command.invoked`. Save a position only after you have handled all of its events. To be safe, reconnect from one before it and skip what you have handled.
-- To recognize an event you had before, compare `type`, `streamSeq` and `payload.partIndex`.
+- To recognize an event you had before, compare `type`, `streamSeq` and `payload.partIndex`. This works only for events that have a position.
 - Some events have no position, such as `cursor.updated` and `artifact.registered`. Their `streamSeq` is `null`, and you get them only while you are connected.
 - Permission requests, grants and slash command registrations belong to the org and don't reach a subscription. Get them with [webhooks](/plugins/webhooks) or [MCP events](/reference/mcp#events).

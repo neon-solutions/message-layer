@@ -29,7 +29,7 @@ npx message-layer grants create act_02 message:append \
   --resource-type channel --resource-id chn_01 --max-uses 20
 ```
 
-Two requests can't both use the last use of a grant. To stop an agent at once, revoke all its grants:
+Two requests can't both use the last use of a grant. Permissions that a plugin or your own app checks don't count as uses, so limit those with an expiry. To stop an agent at once, revoke all its grants:
 
 ```bash
 npx message-layer actors revoke-grants act_02

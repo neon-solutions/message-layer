@@ -201,7 +201,7 @@ neonDurableStreamsPlugin();
 | `schema` | `"durable_streams"` | The Postgres schema of the tables |
 | `basePath` | `"/v1/stream"` | Where streams are served. It has to start with `/v1/` |
 | `allowedOrigins` | none | Origins that browsers may read from |
-| `live` | none | A notifier such as `createNeonRealtimeNotifier`. Live reads need one |
+| `live` | none | `{ notifier }`, with a notifier such as the one from `createNeonRealtimeNotifier`. Live reads need one |
 | `storage` | none | Object storage for older chunks |
 | `maxLiveSessionMs` | `30000` | How long one live read stays open |
 | `autoMigrate` | `false` | Create the tables at startup. In production, call `migrateNeonDurableStreams` when you deploy |

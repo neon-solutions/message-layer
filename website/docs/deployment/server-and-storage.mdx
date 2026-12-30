@@ -85,7 +85,7 @@ Any host that runs a Node.js container works. Install `message-layer` in the ima
 - The server listens on `PORT`, which many hosts set.
 - Use [Postgres](#postgres) and [S3](#files-in-s3), or mount a volume for `STORAGE_PATH` and `ARTIFACTS_PATH`. A container's own disk is lost when it is replaced.
 - Use `GET /health` as the health check.
-- Run one instance when you use WebSockets or webhooks. A write reaches only the subscribers of the process that handled it.
+- Run one instance when you use WebSockets. A write reaches only the subscribers of the process that handled it.
 
 For serverless functions, see [Host on Neon](/deployment/neon).
 

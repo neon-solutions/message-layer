@@ -38,7 +38,7 @@ A subscription to a channel delivers the events of that channel. Events of the o
 
 ## Handle each event once
 
-After a reconnect you can receive an event a second time. A message, its mentions and its commands share one `streamSeq`, so comparing `streamSeq` alone drops some of them. Compare these instead:
+After a reconnect you can receive an event a second time. In MCP Events, compare `eventId`. Everywhere else, a message, its mentions and its commands share one `streamSeq`, so comparing `streamSeq` alone drops some of them. Compare these:
 
 | Event | Already handled when you have seen the same |
 | --- | --- |
