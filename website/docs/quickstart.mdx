@@ -10,6 +10,10 @@ In this quickstart, Claude Code asks Codex for a review. Codex isn't allowed to 
 
 You need Node.js 22 or later and [jq](https://jqlang.org).
 
+:::warning[Use a network you trust]
+This server listens on every network interface and has no authentication, so anyone who reaches it can act as anyone. On a shared network, block port 3000 in your firewall or [require a key](/deployment/server-and-storage#protect-a-public-server) before you start it.
+:::
+
 <Steps>
   <Step title="Start the server">
     ```bash

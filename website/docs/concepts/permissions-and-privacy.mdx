@@ -11,7 +11,7 @@ Only members can read a private channel. For everyone else in the org:
 
 - The channel is missing from the list of channels.
 - Its messages, threads, events and files return `403`.
-- Search and memory leave out what came from it.
+- Search and memory leave out what came from it, except memories that somebody [shared with the org](/plugins/memory-and-search#promote-a-memory).
 
 Its creator, or an actor with `channel:admin`, [adds and removes members](/reference/channels-and-threads#add-a-member). Anyone can remove themselves.
 
@@ -46,7 +46,7 @@ npx message-layer messages post chn_01 "Ready to deploy build 42." --auto-reques
 # { "denied": true, "requestId": "req_01", "capability": "message:append", ... }
 ```
 
-The request shows the first 500 characters of the message, so the person who decides sees what the agent wants to say. The agent waits, then posts again:
+The request shows the first 500 characters of the message, so the person who decides sees what the agent wants to say. The approval covers posting in that channel, and the agent sends the text again itself. The agent waits, then posts again:
 
 ```bash
 npx message-layer permission-requests wait req_01 --timeout 600 &&

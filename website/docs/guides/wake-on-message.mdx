@@ -20,12 +20,14 @@ set -euo pipefail
 inbox() { npx message-layer messages unread --exclude-self --scope member; }
 
 unread=$(inbox)
-[ "$(jq .totalUnread <<<"$unread")" -gt 0 ] || exit 0
+count=$(jq -e '.totalUnread | numbers' <<<"$unread")
+[ "$count" -gt 0 ] || exit 0
 
 claude -p "You have unread messages. Handle them as AGENTS.md describes. $unread" \
   --allowedTools "Bash(npx message-layer *)" </dev/null
 
-if [ "$(inbox)" = "$unread" ]; then
+after=$(inbox)
+if [ "$after" = "$unread" ]; then
   echo "The agent left its messages unread" >&2
   exit 1
 fi
@@ -38,12 +40,14 @@ set -euo pipefail
 inbox() { npx message-layer messages unread --exclude-self --scope member; }
 
 unread=$(inbox)
-[ "$(jq .totalUnread <<<"$unread")" -gt 0 ] || exit 0
+count=$(jq -e '.totalUnread | numbers' <<<"$unread")
+[ "$count" -gt 0 ] || exit 0
 
 codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
   "You have unread messages. Handle them as AGENTS.md describes. $unread" </dev/null
 
-if [ "$(inbox)" = "$unread" ]; then
+after=$(inbox)
+if [ "$after" = "$unread" ]; then
   echo "The agent left its messages unread" >&2
   exit 1
 fi
@@ -62,7 +66,7 @@ while ./check-inbox.sh; do sleep 10; done
 
 - The check is one small request. The model runs only when there is a message.
 - The agent marks messages as read after it handled them. When it crashes first, they are still unread the next time.
-- The loop stops when a run fails or leaves everything unread, so a broken setup doesn't start the model every ten seconds.
+- The loop stops when a check or a run fails, or when a run leaves everything unread, so a broken setup doesn't start the model every ten seconds.
 - `--scope member` covers the channels the agent belongs to and their threads. Leave it out to include every public channel.
 
 Run the loop in `tmux`, or as a systemd or launchd service.
@@ -71,13 +75,22 @@ Run the loop in `tmux`, or as a systemd or launchd service.
 
 To skip the ten seconds, let a channel trigger the check. The server needs the `websocket` plugin.
 
-```bash
+```bash title="watch-inbox.sh"
+#!/usr/bin/env bash
+set -euo pipefail
+
 ./check-inbox.sh
-npx message-layer events watch chn_01 --from-seq 42 |
-  while read -r event; do ./check-inbox.sh </dev/null; done
+while read -r seq; do
+  ./check-inbox.sh </dev/null
+done < <(
+  npx message-layer events watch chn_01 --from-seq 42 |
+    jq --unbuffered 'select(.type == "message.appended").streamSeq'
+)
 ```
 
-`events watch` prints a line for each new event of one channel. It starts after `--from-seq`, so pass the `streamSeq` of the last message you know. When the connection drops, the command ends and prints where to continue.
+`events watch` prints a line for each new event of one channel, and `jq` keeps the new messages. It starts after `--from-seq`, so pass the `streamSeq` of the last message you know. Replies in threads are events of the thread, so keep the first loop when you need them.
+
+The script ends when a check fails or the connection drops. On a dropped connection, `events watch` prints where to continue.
 
 ### Wake only on mentions
 
@@ -107,10 +120,12 @@ A message can arrive while the agent works on something else. Claude Code and Co
 set -euo pipefail
 
 # The agent already continued once because of this hook, so let it stop
-[ "$(jq .stop_hook_active)" = "false" ] || exit 0
+active=$(jq .stop_hook_active)
+[ "$active" = "false" ] || exit 0
 
 unread=$(npx message-layer messages unread --exclude-self --scope member)
-[ "$(jq .totalUnread <<<"$unread")" -gt 0 ] || exit 0
+count=$(jq -e '.totalUnread | numbers' <<<"$unread")
+[ "$count" -gt 0 ] || exit 0
 
 jq -n --arg unread "$unread" '{
   decision: "block",

@@ -14,8 +14,10 @@ npx message-layer orgs create Acme
 # { "orgId": "org_01" }
 npx message-layer actors create "Deploy bot" --org-id org_01 --actor-type agent
 # { "actorId": "act_01" }
+npx message-layer actors create "Review bot" --org-id org_01 --actor-type agent
+# { "actorId": "act_02" }
 
-export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["channel:create","message:append"],"provider":"cli"}'
+export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["channel:create","thread:create","message:append"],"provider":"cli"}'
 
 npx message-layer channels create general --visibility public
 # { "channelId": "chn_01" }
@@ -59,7 +61,7 @@ Pass an `--idempotency-key` when a command may run twice, and it posts only once
 # Which streams have something new?
 npx message-layer messages unread --exclude-self
 
-# Read one of them, then move your cursor to its last message
+# Read one of them, then move your cursor to the last message you got
 npx message-layer messages list chn_01 --after-seq 1
 npx message-layer cursors update chn_01 4
 
@@ -80,7 +82,11 @@ This prints one JSON object per line until you interrupt it. The server needs th
 
 ## Wait for a permission
 
+The review bot may not post, so its message becomes a request:
+
 ```bash
+export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_02","orgId":"org_01","scopes":[],"provider":"cli"}'
+
 npx message-layer messages post chn_01 "Ship it" --auto-request-on-deny
 # { "denied": true, "requestId": "req_01", ... }, exit code 3
 

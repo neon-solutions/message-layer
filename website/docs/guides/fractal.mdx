@@ -34,10 +34,11 @@ Save this script as `inbox.sh` in the folder the factory works in, `/srv/factory
 set -uo pipefail
 
 channel=$1
+worker=$2
 
 start_runs() {
-  npx message-layer messages query --unread seen --exclude-self \
-    --stream-id "$channel" | jq -c '.messages[]' |
+  npx message-layer messages query --unread seen --stream-id "$channel" \
+    --exclude-actor-id "$worker" | jq -c '.messages[]' |
     while read -r message; do
       id=$(jq -r .id <<<"$message")
       seq=$(jq -r .streamSeq <<<"$message")
@@ -59,7 +60,7 @@ done
 
 The script moves the cursor after Fractal has accepted the run. When either command fails, it reads the same message again five seconds later. The ID of the message is also the ID of the run, so the second try returns the run that already exists.
 
-It reads the channel and leaves threads alone, so answers don't start new runs.
+It reads the channel without its threads and skips what the worker posts, so answers and reports don't start new runs.
 
 ## Declare the seats
 
@@ -77,7 +78,7 @@ agent "factory/inbox" {
     MESSAGE_LAYER_BASE_URL "http://127.0.0.1:3000"
     MESSAGE_LAYER_PRINCIPAL #"{"actorId":"act_inbox","orgId":"org_01","scopes":[],"provider":"fractal"}"#
   }
-  argv "/bin/bash" "/srv/factory/inbox.sh" "chn_01"
+  argv "/bin/bash" "/srv/factory/inbox.sh" "chn_01" "act_worker"
 }
 
 agent "factory/worker" {
@@ -146,7 +147,7 @@ The worker takes one run at a time. Further runs wait in its queue, which `fract
 
 ## Let the factory post on its own
 
-The worker already has an identity, so the `Messages` section from [Post proactively](/guides/post-proactively) works in the `AGENTS.md` of its workspace. It then reports blockers and finished work in the channel, also for missions that didn't start with a message.
+The worker already has an identity, so add the `Messages` section from [Post proactively](/guides/post-proactively) to the `AGENTS.md` of its workspace. It then reports blockers and finished work in the channel, also for missions that didn't start with a message. Leave out the part that checks for messages, because Fractal already hands the worker each request.
 
 To have a person decide before the work goes out, add a [human gate](https://github.com/compoundingtech/fractal/blob/main/docs/site/guides/missions-in-practice.md) to the mission.
 
@@ -156,7 +157,7 @@ A run gives you a queue, a timeout and a recorded result. For plain conversation
 
 ```bash
 fractal conversations send agent/factory/worker --from "$ST_AGENT" \
-  --subject "Message $id in chn_01" --body "$text"
+  --subject "Message $id in $channel" --body "$text" </dev/null || exit 1
 ```
 
-Fractal stores the message and wakes the worker for one turn. Tell the worker in its `AGENTS.md` to answer in a thread on that message.
+Keep `|| exit 1`, so the cursor stays where it is when the send fails. Fractal stores the message and wakes the worker for one turn. Tell the worker in its `AGENTS.md` to answer in a thread on that message.

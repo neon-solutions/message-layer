@@ -284,6 +284,13 @@ Telegram sends no API key. When the server uses `api-key-header-auth`, let a pro
 
 Registers the bot with Telegram. The first private chat that writes to it is connected. Needs `bridge:telegram:manage`, unless you are the human in `humanActorId`.
 
+The bridge posts for that person with their grants alone, so let them post in the channel first:
+
+```bash
+npx message-layer grants create act_01 message:append \
+  --resource-type channel --resource-id chn_01
+```
+
 <CodeGroup>
 
 ```bash CLI

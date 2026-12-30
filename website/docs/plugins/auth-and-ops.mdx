@@ -3,7 +3,7 @@ title: Auth, WebSocket and logging
 description: Protect a public server with an API key or with principal tokens, turn on WebSockets, and log requests and events.
 ---
 
-message-layer trusts the `x-principal` header, so a server that others can reach needs `api-key-header-auth`. Add `principal-token-auth` when browsers connect directly.
+message-layer trusts the `x-principal` header, so a server that others can reach needs `api-key-header-auth`. Add `principal-token-auth` when browsers or less trusted agents connect directly.
 
 ```ts server.ts
 import { defaultServerConfig, startServer } from "message-layer";
@@ -48,7 +48,7 @@ Whoever holds the key can act as any principal, so keep it on servers and with a
 
 ## `principal-token-auth`
 
-Lets a browser act as one principal with a short-lived token. Your backend signs the token with `MESSAGE_LAYER_TOKEN_SECRET`:
+Lets a browser or an agent act as one principal with a short-lived token. Your backend signs the token with `MESSAGE_LAYER_TOKEN_SECRET`:
 
 ```ts
 import { mintPrincipalToken } from "message-layer/plugins/principal-token-auth";
@@ -74,7 +74,14 @@ await fetch(`${baseUrl}/v1/channels`, {
 new WebSocket(`${webSocketUrl}/v1/ws?token=${encodeURIComponent(token)}`);
 ```
 
-The plugin sets `x-principal` from a valid token. A request without one passes through unchanged, so use it together with `api-key-header-auth`, which then refuses the request.
+The CLI sends one in place of the API key. An agent with a token can't change its actor or its scopes:
+
+```bash
+export MESSAGE_LAYER_API_KEY_HEADER=authorization
+export MESSAGE_LAYER_API_KEY="Bearer $TOKEN"
+```
+
+The plugin sets `x-principal` from a valid token and replaces the one the caller sent. A request without one passes through unchanged, so use it together with `api-key-header-auth`, which then refuses the request.
 
 | Option | Default | Description |
 | --- | --- | --- |

@@ -7,6 +7,10 @@ message-layer is one Node.js process, configured with environment variables. It 
 
 ## On your laptop
 
+:::warning[Use a network you trust]
+The server listens on every network interface, and without an API key anyone who reaches it can act as anyone. On a shared network, block port 3000 in your firewall or [require a key](#protect-a-public-server) before you start it.
+:::
+
 ```bash
 npm install message-layer
 STORAGE_PATH=./.data/db PLUGINS=websocket node node_modules/message-layer/dist/server.js
@@ -144,11 +148,13 @@ import { defaultServerConfig, startServer } from "message-layer";
 import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth";
 import { websocketPlugin } from "message-layer/plugins/websocket";
 import { postgres } from "message-layer/storage/postgres";
+import { s3 } from "message-layer/storage/s3";
 
 const server = await startServer({
   config: {
     ...defaultServerConfig(),
     storage: postgres(process.env.DATABASE_URL!),
+    artifacts: s3({ bucket: "message-files", region: "us-east-1" }),
     plugins: [apiKeyAuthPlugin({ strict: true }), websocketPlugin()],
   },
 });
@@ -157,4 +163,4 @@ console.log(server.address);
 process.once("SIGTERM", () => void server.close());
 ```
 
-`defaultServerConfig()` reads the environment variables above, except `MESSAGE_LAYER_CONFIG`. `message-layer/storage/pglite` and `message-layer/storage/s3` export `pglite()` and `s3()` for the other kinds of storage.
+`defaultServerConfig()` reads the environment variables above, except `MESSAGE_LAYER_CONFIG`. `message-layer/storage/pglite` exports `pglite()` for the embedded database.

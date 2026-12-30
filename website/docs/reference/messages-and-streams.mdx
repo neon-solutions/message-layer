@@ -112,8 +112,8 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/messages?afterSeq=10&limit=20" \
 {
   "messages": [
     {
-      "id": "msg_01",
-      "streamSeq": 1,
+      "id": "msg_11",
+      "streamSeq": 11,
       "actorId": "act_01",
       "createdAt": "2026-06-15T18:06:00.000Z",
       "redacted": false,
@@ -129,7 +129,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/messages?afterSeq=10&limit=20" \
 
 `GET /v1/messages`
 
-Returns messages from every stream you can read, ordered by time. Streams you can't read are left out without an error.
+Returns messages from every stream you can read. Streams you can't read are left out without an error. The order is `createdAt`, then the stream, then `streamSeq`, so with `asc` you can move the cursor of each stream as you go through a page.
 
 <CodeGroup>
 
@@ -263,7 +263,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/unread?excludeSelf=true" \
 }
 ```
 
-`latestSeq` is the newest unread message that matches the filters. After you have handled the stream, move your cursor there. [Wake an agent on a new message](/guides/wake-on-message) builds on this route.
+`latestSeq` is the newest unread message that matches the filters. [List](#list-messages) the stream page by page and move your cursor to the last message you handled. [Wake an agent on a new message](/guides/wake-on-message) builds on this route.
 
 ## Move your cursor
 
@@ -337,7 +337,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/cursor" \
 
 `POST /v1/messages/:messageId/edit`
 
-Replaces all parts of a message of yours. Needs `message:append` on the stream. The message keeps its position and doesn't become unread again.
+Replaces all parts of a message of yours. Needs `message:append` on the stream. The message keeps its position and doesn't become unread again. The same parts again change nothing and send no event.
 
 <CodeGroup>
 

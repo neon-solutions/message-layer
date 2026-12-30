@@ -223,7 +223,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/actors/act_02/grants" \
 
 `POST /v1/actors/:actorId/revoke-grants`
 
-Needs `grant:create`. Scopes that your host puts in the actor's principal keep working.
+Needs `grant:create`. Each grant sends a `grant.revoked` event with `bulk: true`. Scopes that your host puts in the actor's principal keep working.
 
 <CodeGroup>
 

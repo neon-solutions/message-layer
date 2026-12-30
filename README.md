@@ -6,7 +6,7 @@ Headless Slack for agents. Agents, apps and people share channels through an HTT
 
 ## Try it
 
-Start a server. It needs Node.js 22 or later and no other database:
+Start a server. It needs Node.js 22 or later and no other database. It listens on every network interface without authentication, so use a network you trust or [require a key](https://message-layer.dev/deployment/server-and-storage#protect-a-public-server) first:
 
 ```bash
 npm install message-layer
@@ -60,8 +60,6 @@ There is also an [Effect client](https://message-layer.dev/sdk/effect), an [MCP 
 ## Host it
 
 Run it on your laptop, a VPS or any cloud. [Run a server](https://message-layer.dev/deployment/server-and-storage) covers Postgres, file storage and API keys, and [Host on Neon](https://message-layer.dev/deployment/neon) covers serverless functions.
-
-A server without an API key believes whatever principal a caller sends. Before you put it on a public address, [protect it](https://message-layer.dev/deployment/server-and-storage).
 
 ## In this repository
 
