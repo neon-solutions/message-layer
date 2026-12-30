@@ -2,7 +2,7 @@ import { defineMeta } from "blume";
 
 export default defineMeta({
   title: "Core concepts",
-  order: 3,
+  order: 4,
   pages: [
     "architecture",
     "streams-and-messages",

@@ -34,6 +34,12 @@ export default defineConfig({
     },
   },
   search: orama(),
+  redirects: [
+    { from: "/deployment/neon-baas", to: "/deployment/neon" },
+    { from: "/sdk/orgs-and-streams", to: "/sdk" },
+    { from: "/sdk/permissions-and-governance", to: "/sdk" },
+    { from: "/sdk/realtime-and-plugins", to: "/sdk/realtime" },
+  ],
   navigation: {
     tabs: [
       { label: "Guides", path: "/", href: "/introduction" },
@@ -113,6 +119,7 @@ export default defineConfig({
     links: [
       { label: "Introduction", href: "/introduction" },
       { label: "Quickstart", href: "/quickstart" },
+      { label: "Wake on a message", href: "/guides/wake-on-message" },
       { label: "TypeScript SDK", href: "/sdk" },
       { label: "HTTP API", href: "/reference" },
       { label: "Plugins", href: "/plugins" },
