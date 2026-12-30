@@ -35,6 +35,19 @@ const NewestSchema = Schema.Struct({
   messages: Schema.Array(Schema.Struct({ streamSeq: Schema.Finite })),
 });
 
+const readPage = (
+  streamId: string,
+  position: number,
+  notificationLevel: SubscriptionScope["notificationLevel"],
+) =>
+  requestJson(
+    {
+      path: path`/v1/streams/${streamId}/subscribe`,
+      query: { fromSeq: position, notified: true, notificationLevel },
+    },
+    ReplaySchema,
+  );
+
 /** Prints what happened after a position, and returns how far it read. */
 const printFrom = Effect.fnUntraced(function* (
   streamId: string,
@@ -44,13 +57,7 @@ const printFrom = Effect.fnUntraced(function* (
   let position = start;
 
   while (true) {
-    const { events: missed, lastSeq } = yield* requestJson(
-      {
-        path: path`/v1/streams/${streamId}/subscribe`,
-        query: { fromSeq: position, notified: true, notificationLevel },
-      },
-      ReplaySchema,
-    );
+    const { events: missed, lastSeq } = yield* readPage(streamId, position, notificationLevel);
 
     yield* Effect.forEach(missed, printEvent, { concurrency: 1, discard: true });
 
@@ -62,14 +69,19 @@ const printFrom = Effect.fnUntraced(function* (
   }
 });
 
-/** The position of the last event. After the newest message, only edits and redactions follow. */
+/**
+ * The position of the last event. After the newest message, only edits and redactions follow, and
+ * one page of them is enough: to read until nothing follows would skip the events of a busy stream.
+ */
 const currentPosition = Effect.fnUntraced(function* (streamId: string) {
   const { messages } = yield* requestJson(
     { path: "/v1/messages", query: { streamId, order: "desc", limit: 1 } },
     NewestSchema,
   );
 
-  return yield* printFrom(streamId, messages[0]?.streamSeq ?? 0, "none");
+  const { lastSeq } = yield* readPage(streamId, messages[0]?.streamSeq ?? 0, "none");
+
+  return lastSeq;
 });
 
 const watchStream = Effect.fnUntraced(function* (
