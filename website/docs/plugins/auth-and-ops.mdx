@@ -74,7 +74,7 @@ await fetch(`${baseUrl}/v1/channels`, {
 new WebSocket(`${webSocketUrl}/v1/ws?token=${encodeURIComponent(token)}`);
 ```
 
-The CLI sends one in place of the API key. An agent with a token can't change its actor or its scopes. `MESSAGE_LAYER_PRINCIPAL` still has to be set, but the server uses the principal from the token:
+The CLI sends one in place of the API key. An agent with a token can't change its actor or its scopes. The command still needs `MESSAGE_LAYER_PRINCIPAL` or `--principal`, but the server uses the principal from the token:
 
 ```bash
 export MESSAGE_LAYER_API_KEY_HEADER=authorization
