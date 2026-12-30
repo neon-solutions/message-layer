@@ -31,28 +31,33 @@ Save this script as `inbox.sh` in the folder the factory works in, `/srv/factory
 
 ```bash title="inbox.sh"
 #!/usr/bin/env bash
-set -euo pipefail
+set -uo pipefail
 
 channel=$1
 
-while true; do
-  npx message-layer messages query --unread seen --exclude-self --stream-id "$channel" |
-    jq -c '.messages[]' |
+start_runs() {
+  npx message-layer messages query --unread seen --exclude-self \
+    --stream-id "$channel" | jq -c '.messages[]' |
     while read -r message; do
       id=$(jq -r .id <<<"$message")
-      text=$(jq -r '[.parts[] | select(.type == "text") | .payload.text] | join("\n")' <<<"$message")
+      seq=$(jq -r .streamSeq <<<"$message")
+      text=$(jq -r '.parts[] | select(.type == "text").payload.text' <<<"$message")
 
       fractal missions start factory/request --id "$id" \
         --input "message=$id" --input "text=$text" \
-        --workspace "$PWD" --as "$ST_AGENT" </dev/null
+        --workspace "$PWD" --as "$ST_AGENT" </dev/null || exit 1
 
-      npx message-layer cursors update "$channel" "$(jq .streamSeq <<<"$message")" </dev/null
+      npx message-layer cursors update "$channel" "$seq" </dev/null || exit 1
     done
+}
+
+while true; do
+  start_runs || echo "Trying again in 5 seconds" >&2
   sleep 5
 done
 ```
 
-The ID of the message is also the ID of the run. When the script stops between the two commands, it reads the message again after the restart, and Fractal returns the run it already has. The script moves the cursor only after Fractal has accepted the run, so no message gets lost.
+The script moves the cursor after Fractal has accepted the run. When either command fails, it reads the same message again five seconds later. The ID of the message is also the ID of the run, so the second try returns the run that already exists.
 
 It reads the channel and leaves threads alone, so answers don't start new runs.
 
@@ -60,7 +65,7 @@ It reads the channel and leaves threads alone, so answers don't start new runs.
 
 A Fractal seat can run a program or a coding agent. The first seat keeps `inbox.sh` running, and the second is the worker. Each one gets its message-layer identity from `env`.
 
-```text title="seats.kdl"
+```kdl title="seats.kdl"
 version 2
 
 agent "factory/inbox" {
@@ -93,10 +98,11 @@ If your server needs an API key, export `MESSAGE_LAYER_API_KEY` in the login she
 
 ## Declare the mission
 
-```text title="request.kdl"
+```kdl title="request.kdl"
 version 2
 
 mission "factory/request" state="ready" {
+  concurrent-runs
   goal "Carry out one request from the factory channel and answer it there."
   input "message" kind="text"
   input "text" kind="text"
@@ -104,10 +110,14 @@ mission "factory/request" state="ready" {
   step "work" timeout="1h" {
     assigned-to "agent/factory/worker"
     goal "Carry out this request: ${input.text}"
-    goal "Start a thread on message ${input.message} in channel chn_01, and post the result there with `npx message-layer messages post` and the idempotency key ${input.message}."
+    goal "Start a thread on message ${input.message} in channel chn_01."
+    goal "Post the result there with `npx message-layer messages post`."
+    constraint "Use ${input.message} as the idempotency key."
   }
 }
 ```
+
+`concurrent-runs` accepts a new run while another one is active. Without it, Fractal refuses the second message until the first run ends.
 
 Everybody who can post in the channel can give the worker a task, so add only members you trust with it.
 
@@ -132,7 +142,7 @@ fractal missions ls --all
 npx message-layer threads list chn_01
 ```
 
-The worker takes one run at a time. Further messages wait in its queue.
+The worker takes one run at a time. Further runs wait in its queue, which `fractal agents queue agent/factory/worker` shows.
 
 ## Let the factory post on its own
 

@@ -125,7 +125,9 @@ jq -n --arg unread "$unread" '{
   "hooks": {
     "Stop": [
       {
-        "hooks": [{ "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/inbox-hook.sh" }]
+        "hooks": [
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/inbox-hook.sh" }
+        ]
       }
     ]
   }

@@ -11,7 +11,8 @@ You need Node.js 24, jq, and a Neon project with Postgres 18. Use a project of i
   <Step title="Link the project">
     ```bash
     npm install -g neon
-    mkdir my-messages && cd my-messages && npm init -y && npm pkg set type=module
+    mkdir my-messages && cd my-messages
+    npm init -y && npm pkg set type=module
     neon login
     neon link
     ```
@@ -58,14 +59,20 @@ You need Node.js 24, jq, and a Neon project with Postgres 18. Use a project of i
     import { createPostgresDatabaseFromPool } from "message-layer";
     import { Pool } from "pg";
 
-    const pool = new Pool({ connectionString: process.env.DATABASE_URL_UNPOOLED, max: 1 });
+    const pool = new Pool({
+      connectionString: process.env.DATABASE_URL_UNPOOLED,
+      max: 1,
+    });
     const objects = createS3ChunkStorage({
       endpoint: process.env.AWS_ENDPOINT_URL_S3,
       region: process.env.AWS_REGION,
       bucket: "message-layer-streams",
     });
 
-    await createPostgresDatabaseFromPool(pool, { closePool: false, initializeSchema: true });
+    await createPostgresDatabaseFromPool(pool, {
+      closePool: false,
+      initializeSchema: true,
+    });
     await migrate(pool, {
       schema: "message_layer_streams",
       environmentId: process.env.NEON_BRANCH_ID,
@@ -88,7 +95,9 @@ You need Node.js 24, jq, and a Neon project with Postgres 18. Use a project of i
 
     ```bash
     set -a; . ./.env.local; set +a
-    export MESSAGE_LAYER_BASE_URL=$(neon functions get messagelayer -o json | jq -r .invocation_url)
+    export MESSAGE_LAYER_BASE_URL=$(
+      neon functions get messagelayer -o json | jq -r .invocation_url
+    )
 
     curl "${MESSAGE_LAYER_BASE_URL}health" -H "x-api-key: $MESSAGE_LAYER_API_KEY"
 
