@@ -930,6 +930,27 @@ describe("the executable", () => {
     expect(code).toBe(130);
   });
 
+  test("watches a thread by its id", async () => {
+    const { channelId } = await cli("channels", "create", "with-thread");
+    const { messageId: parent } = await cli("messages", "post", channelId, "Topic");
+    const { threadId } = await cli("threads", "create", channelId, parent);
+
+    const { messageId } = await cli(
+      ...["messages", "post", threadId, "Reply", "--stream-type", "thread"],
+    );
+
+    const watch = start("events", "watch", threadId);
+    const lines = createInterface({ input: watch.stdout })[Symbol.asyncIterator]();
+    const line = await lines.next();
+
+    expect(JSON.parse(line.value)).toMatchObject({ streamId: threadId, payload: { messageId } });
+
+    const exited = once(watch, "exit");
+
+    watch.kill("SIGINT");
+    await exited;
+  });
+
   test("a slow reader gets the whole answer of a command that fails", async () => {
     const context = { log: "x".repeat(700_000) };
     const { requestId } = await cli(

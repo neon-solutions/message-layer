@@ -10,6 +10,7 @@ export type SubscriptionScope = {
 };
 
 export type StreamScope = SubscriptionScope & {
+  /** Left out, the server finds it by the id. */
   readonly streamType?: "channel" | "thread";
   readonly fromSeq?: number;
 };
@@ -50,7 +51,7 @@ export const webSocketUrl = (
 
 export const subscribeFrame = (
   streamId: string,
-  { streamType = "channel", fromSeq = 0, notificationLevel }: StreamScope,
+  { streamType, fromSeq = 0, notificationLevel }: StreamScope,
 ): string => JSON.stringify({ type: "subscribe", streamId, streamType, fromSeq, notificationLevel });
 
 export const subscribeAllFrame = ({ notificationLevel }: SubscriptionScope): string =>

@@ -26,7 +26,7 @@ subscription.close();
 | Option | Type | Required | Description |
 | --- | --- | --- | --- |
 | `onEvent` | `(event) => void` | yes | Called with each [event](/concepts/events-and-audit) |
-| `streamType` | `"channel" \| "thread"` | no | Defaults to `"channel"` |
+| `streamType` | `"channel" \| "thread"` | no | What `streamId` is. By default, the server finds out |
 | `fromSeq` | `number` | no | Send the events after this position. Defaults to `0` |
 | `notificationLevel` | `"all" \| "mentions" \| "none"` | no | Replaces your notification settings for this subscription |
 | `onError` | `(error) => void` | no | Called when the connection fails or the server refuses the subscription |
