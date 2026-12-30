@@ -3,7 +3,7 @@ import { actorTypes, anyStreamId, levels, optional, text } from "./params.js";
 import { path, requestAndPrint } from "./request.js";
 
 const level = Argument.Literals("level", levels).pipe(
-  Argument.withDescription("mentions covers calls of your commands"),
+  Argument.withDescription("all, mentions (messages that mention you or call your commands) or none"),
 );
 
 const streamId = text("stream-id", "A channel with its threads, or one thread. Default: the whole org");

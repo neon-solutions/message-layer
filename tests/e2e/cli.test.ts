@@ -949,7 +949,7 @@ describe("the executable", () => {
     );
 
     const listening = server.bus.listenerCount();
-    const watch = start("events", "watch", threadId);
+    const watch = start("events", "watch", threadId, "--from-seq", "0");
     const lines = createInterface({ input: watch.stdout })[Symbol.asyncIterator]();
     const line = await lines.next();
 
@@ -995,7 +995,7 @@ describe("the executable", () => {
 
   test("ends quietly when its reader leaves", async () => {
     const { channelId } = await cli("channels", "create", "piped");
-    const watch = start("events", "watch", channelId);
+    const watch = start("events", "watch", channelId, "--from-seq", "0");
     const errors: string[] = [];
 
     watch.stderr.on("data", (chunk) => errors.push(String(chunk)));
@@ -1087,7 +1087,10 @@ describe("a watched stream", () => {
     };
     const { json: channel } = await run(["channels", "create", "general"], { as: ann, env });
 
-    await run(["messages", "post", channel.channelId, "One"], { as: ann, env });
+    const { json: one } = await run(["messages", "post", channel.channelId, "One"], { as: ann, env });
+
+    // The position is after the edit, which has no message of its own.
+    await run(["messages", "edit", one.messageId, "One, edited"], { as: ann, env });
 
     const watching = run(["events", "watch", channel.channelId], { as: ann, env });
 
@@ -1108,12 +1111,11 @@ describe("a watched stream", () => {
         .map((line) => JSON.parse(line))
         .map(({ type, streamSeq }) => ({ type, streamSeq })),
     ).toStrictEqual([
-      { type: "message.appended", streamSeq: 1 },
       { type: "cursor.updated", streamSeq: null },
-      { type: "message.appended", streamSeq: 2 },
       { type: "message.appended", streamSeq: 3 },
+      { type: "message.appended", streamSeq: 4 },
     ]);
-    expect(err).toContain("Continue with: --from-seq 2");
+    expect(err).toContain("Continue with: --from-seq 3");
   });
 
   test("a mention after more events that don't notify than a subscription replays", async () => {
@@ -1154,7 +1156,7 @@ describe("a watched stream", () => {
     await post(211, [bot.actorId]);
     await post(212, []);
 
-    const watching = run(["events", "watch", log], {
+    const watching = run(["events", "watch", log, "--from-seq", "0"], {
       as: bot,
       env: { MESSAGE_LAYER_BASE_URL: other.address },
     });

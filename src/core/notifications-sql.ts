@@ -110,7 +110,7 @@ const ACTOR_TYPES_SQL = ActorTypeSchema.literals.map((type) => `('${type}')`).jo
  * The level of each reader `r`. Reads the settings of all readers at once, since a lookup for each
  * adds up over thousands.
  *
- * `IN` in a `CASE` is always a hash lookup. For a join, Postgres can compare every reader with
+ * `IN` in a `CASE` is a hash lookup. For a join, Postgres can compare every reader with
  * every setting while it has no statistics. `type_levels` is materialized, or it could look the
  * default of a type up again for every reader.
  */

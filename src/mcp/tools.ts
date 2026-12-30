@@ -298,7 +298,7 @@ const LevelScopeSchema = Schema.optional(Schema.NonEmptyString).annotate({
 
 export const GetNotificationSettingsTool = Tool.make("get_notification_settings", {
   description:
-    "Show what the caller is notified of: its own settings, which go first, and the defaults of the organization, its channels and its threads. The one for the narrowest scope applies, and without any it is all.",
+    "Show what the caller is notified of: its own settings, which go first, and the defaults of the organization, its channels and its threads. Its own setting for the thread, the channel or the organization decides, in this order, then a default in the same order. Without any it is all.",
   parameters: Tool.EmptyParams,
   success: Schema.Struct({
     settings: Schema.Array(

@@ -76,7 +76,7 @@ npx message-layer events watch chn_01 --from-seq 4
 # {"type":"message.appended","streamSeq":5,"payload":{"messageId":"msg_05",...},...}
 ```
 
-This prints the events that [notify you](/concepts/notifications), one JSON object per line, until you interrupt it. It starts with every event after `--from-seq`. The server needs the [`websocket` plugin](/reference/websocket). When the connection closes, the command fails and names the `--from-seq` to continue with. The events of the last message can then be printed again.
+This prints the events that [notify you](/concepts/notifications), one JSON object per line, until you interrupt it. It starts with everything after `--from-seq`, or without it with the next event. The server needs the [`websocket` plugin](/reference/websocket). When the connection closes, the command fails and names the `--from-seq` to continue with. The events of the last message can then be printed again.
 
 Without a channel, `events watch` prints new events of every channel and thread you can read. It takes no `--from-seq`, so after a lost connection, find what you missed with `messages unread`.
 

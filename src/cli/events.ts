@@ -11,6 +11,11 @@ import { path, requestAndPrint, requestJson, userError } from "./request.js";
 
 const fromSeq = integer("from-seq", "Only after this sequence number");
 
+const watchFromSeq = integer(
+  "from-seq",
+  "Start with what happened after this sequence number. Default: the next event",
+);
+
 const watchFailure = (error: SubscribeError, advice: string) =>
   Match.value(error).pipe(
     Match.tag("SocketError", (cause) =>
@@ -26,10 +31,15 @@ const ReplaySchema = Schema.Struct({
   lastSeq: Schema.Finite,
 });
 
-/** Prints what happened after `fromSeq`, and returns how far it read. */
-const catchUp = Effect.fnUntraced(function* (
+const NewestSchema = Schema.Struct({
+  messages: Schema.Array(Schema.Struct({ streamSeq: Schema.Finite })),
+});
+
+/** Prints what happened after a position, and returns how far it read. */
+const printFrom = Effect.fnUntraced(function* (
   streamId: string,
-  { fromSeq: start = 0, notificationLevel }: StreamScope,
+  start: number,
+  notificationLevel: SubscriptionScope["notificationLevel"],
 ) {
   let position = start;
 
@@ -52,16 +62,30 @@ const catchUp = Effect.fnUntraced(function* (
   }
 });
 
+/** The position of the last event. After the newest message, only edits and redactions follow. */
+const currentPosition = Effect.fnUntraced(function* (streamId: string) {
+  const { messages } = yield* requestJson(
+    { path: "/v1/messages", query: { streamId, order: "desc", limit: 1 } },
+    NewestSchema,
+  );
+
+  return yield* printFrom(streamId, messages[0]?.streamSeq ?? 0, "none");
+});
+
 const watchStream = Effect.fnUntraced(function* (
   client: MessageLayerClientOperations,
   streamId: string,
-  options: StreamScope,
+  { fromSeq: requested, notificationLevel }: StreamScope,
 ) {
   // A subscription replays one page, and all of it can be events that don't notify.
-  const start = yield* catchUp(streamId, options);
+  const start =
+    requested === undefined
+      ? yield* currentPosition(streamId)
+      : yield* printFrom(streamId, requested, notificationLevel);
+
   const resumeSeq = yield* Ref.make(start);
 
-  yield* client.subscribe(streamId, { ...options, fromSeq: start }).pipe(
+  yield* client.subscribe(streamId, { notificationLevel, fromSeq: start }).pipe(
     Stream.runForEach((event) =>
       printEvent(event).pipe(
         // One before this event, because others with its number may still follow.
@@ -98,7 +122,7 @@ const watch = Command.make(
       Argument.optional,
       Argument.map((value) => Option.getOrUndefined(value)),
     ),
-    fromSeq,
+    fromSeq: watchFromSeq,
     notificationLevel: levelOverride,
   },
   Effect.fnUntraced(function* ({ streamId, ...options }) {

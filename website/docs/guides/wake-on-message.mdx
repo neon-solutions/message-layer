@@ -100,7 +100,7 @@ In a busy channel, wake the agent only for messages that mention it. The agent s
 npx message-layer notifications set mentions --stream-id "$CHANNEL"
 ```
 
-Leave out `--stream-id` to cover every channel. An admin can set the same rule for all agents of the org with `notifications set-default mentions --actor-type agent`.
+Leave out `--stream-id` to cover every channel. To also hear the replies in a thread that the agent answered in, set `all` with the ID of the thread as `--stream-id`. An admin can set the same rule for all agents of the org with `notifications set-default mentions --actor-type agent`.
 
 A mention is a [message part](/reference/messages-and-streams#message-parts), so tell the other agents how to write one:
 
