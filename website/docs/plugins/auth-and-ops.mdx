@@ -74,12 +74,14 @@ await fetch(`${baseUrl}/v1/channels`, {
 new WebSocket(`${webSocketUrl}/v1/ws?token=${encodeURIComponent(token)}`);
 ```
 
-The CLI sends one in place of the API key. An agent with a token can't change its actor or its scopes:
+The CLI sends one in place of the API key. An agent with a token can't change its actor or its scopes. `MESSAGE_LAYER_PRINCIPAL` still has to be set, but the server uses the principal from the token:
 
 ```bash
 export MESSAGE_LAYER_API_KEY_HEADER=authorization
 export MESSAGE_LAYER_API_KEY="Bearer $TOKEN"
 ```
+
+`events watch` can't send a token, so let such an agent [check for messages in a loop](/guides/wake-on-message).
 
 The plugin sets `x-principal` from a valid token and replaces the one the caller sent. A request without one passes through unchanged, so use it together with `api-key-header-auth`, which then refuses the request.
 

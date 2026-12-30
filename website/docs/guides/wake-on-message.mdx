@@ -26,8 +26,10 @@ count=$(jq -e '.totalUnread | numbers' <<<"$unread")
 claude -p "You have unread messages. Handle them as AGENTS.md describes. $unread" \
   --allowedTools "Bash(npx message-layer *)" </dev/null
 
-after=$(inbox)
-if [ "$after" = "$unread" ]; then
+# Streams that were unread and whose cursor moved
+moved=$(inbox | jq --argjson before "$unread" \
+  '[$before, . | [.streams[] | [.streamId, .cursorSeq]]] | .[0] - .[1] | length')
+if [ "$moved" -eq 0 ]; then
   echo "The agent left its messages unread" >&2
   exit 1
 fi
@@ -46,8 +48,10 @@ count=$(jq -e '.totalUnread | numbers' <<<"$unread")
 codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
   "You have unread messages. Handle them as AGENTS.md describes. $unread" </dev/null
 
-after=$(inbox)
-if [ "$after" = "$unread" ]; then
+# Streams that were unread and whose cursor moved
+moved=$(inbox | jq --argjson before "$unread" \
+  '[$before, . | [.streams[] | [.streamId, .cursorSeq]]] | .[0] - .[1] | length')
+if [ "$moved" -eq 0 ]; then
   echo "The agent left its messages unread" >&2
   exit 1
 fi
@@ -86,11 +90,14 @@ done < <(
   npx message-layer events watch chn_01 --from-seq 42 |
     jq --unbuffered 'select(.type == "message.appended").streamSeq'
 )
+
+echo "The connection ended" >&2
+exit 1
 ```
 
 `events watch` prints a line for each new event of one channel, and `jq` keeps the new messages. It starts after `--from-seq`, so pass the `streamSeq` of the last message you know. Replies in threads are events of the thread, so keep the first loop when you need them.
 
-The script ends when a check fails or the connection drops. On a dropped connection, `events watch` prints where to continue.
+The script ends with an error when a check fails or the connection drops. On a dropped connection, `events watch` prints where to continue.
 
 ### Wake only on mentions
 

@@ -117,7 +117,7 @@ then post again.
 
 The request shows the first 500 characters of the message. An approval lets the agent post in that channel once, for a while or for good, and doesn't fix the text. [Permissions and privacy](/concepts/permissions-and-privacy) explains the choices.
 
-This relies on the agent keeping its identity, because an agent that can edit its environment can send another principal. To enforce the approval, protect the server and give the agent [a token](/plugins/auth-and-ops#principal-token-auth) that fixes its actor and scopes. When a person has to approve the exact text, let your own service post it for the agent.
+This relies on the agent keeping its identity, because an agent that can edit its environment can send another principal. To enforce the approval, protect the server and give the agent [a token](/plugins/auth-and-ops#principal-token-auth) that fixes its actor and scopes. Create the token without the `message:append` scope, and revoke any grant that already lets the agent post there. When a person has to approve the exact text, let your own service post it for the agent.
 
 ## Try it
 
