@@ -117,33 +117,47 @@ test("unread counts of one actor cost the same as other actors add settings", as
   expect(reads[1]?.buffers).toBeLessThan((reads[0]?.buffers ?? 0) + 40);
 });
 
-test("finding out that nobody is notified takes no lookup for each reader", async () => {
-  const { admin, orgId } = await bootstrapOrg(service);
-  const streamId = await service.createChannel(admin, "deploys", "public", "none");
+test.each([
+  { channel: "none", org: "none", byDefault: "none" },
+  { channel: "none", org: "none", byDefault: undefined },
+  { channel: "none", org: "all", byDefault: undefined },
+] as const)(
+  "finding out that nobody is notified takes no lookup for each reader: %o",
+  async ({ channel, org, byDefault }) => {
+    const { admin, orgId } = await bootstrapOrg(service);
+    const streamId = await service.createChannel(admin, "deploys", "public", byDefault);
 
-  const query = toPgQuery(
-    buildNotifiedActorsSql({
-      orgId,
-      streamId,
-      addressed: [],
-      actorIds: undefined,
-      limit: 1,
-      notificationLevel: undefined,
-    }),
-  );
+    await service.setNotificationLevel(admin, { level: "none", streamId });
 
-  const reads = await buffersRead(pool, {
-    query,
-    sizes: [100, 10_000],
-    seed: async (client, first, last) => {
-      await addActorsWithSettings(client, { orgId, streamId, first, last });
-      expect((await client.query(query)).rows).toEqual([]);
-    },
-  });
+    const query = toPgQuery(
+      buildNotifiedActorsSql({
+        orgId,
+        streamId,
+        addressed: [],
+        actorIds: undefined,
+        limit: 1,
+        notificationLevel: undefined,
+      }),
+    );
 
-  // A lookup reads several pages, so this many readers would take far more than one each.
-  expect(reads[1]?.buffers).toBeLessThan(10_000);
-});
+    const reads = await buffersRead(pool, {
+      query,
+      sizes: [100, 10_000],
+      seed: async (client, first, last) => {
+        await addActorsWithSettings(client, { orgId, streamId, first, last });
+        await client.query(
+          `UPDATE notification_settings SET level = CASE stream_id WHEN '' THEN $2 ELSE $3 END
+           WHERE org_id = $1 AND actor_id LIKE $1 || '_%'`,
+          [orgId, org, channel],
+        );
+        expect((await client.query(query)).rows).toEqual([]);
+      },
+    });
+
+    // A lookup reads several pages, so this many readers would take far more than one each.
+    expect(reads[1]?.buffers).toBeLessThan(10_000);
+  },
+);
 
 test("unread counts take no settings lookup for each thread", async () => {
   const { admin, orgId } = await bootstrapOrg(service);
