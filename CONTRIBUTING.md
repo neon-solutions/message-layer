@@ -126,7 +126,7 @@ agents/
 docs/
   spec/                 HTTP API spec, authentication, hero-flow narrative
 
-website/                Blume documentation site (guides, SDK, API reference and plugins)
+website/                Blume documentation site (guides, API reference, SDK and plugins)
 ```
 
 ## Conventions
@@ -152,7 +152,7 @@ website/                Blume documentation site (guides, SDK, API reference and
 1. Add the service method to the appropriate Effect service under `src/core/` and expose it on `MessageLayer` in `src/core/facade.ts` with privacy and permission checks.
 2. Emit a `DomainEvent` for every state change (inside the same DB transaction as the write).
 3. Wire up an Effect HTTP route in `src/http/` with an `effect/Schema` schema for the request body.
-4. Add the endpoint to the HTTP API table in `README.md`, `docs/spec/http-api.md` and `website/docs/reference/`.
+4. Add the endpoint to `docs/spec/http-api.md` and to its page in `website/docs/reference/`, with CLI, SDK and HTTP examples.
 5. Add a unit test (service-level against PGlite) and an e2e test (HTTP-level).
 
 ## Adding a public SDK method
@@ -162,4 +162,4 @@ If you add a new HTTP endpoint that should be accessible from the SDK:
 1. Add the operation to the matching `build*Operations` in `src/sdk/client-*.ts`. The Effect client in `src/sdk/effect.ts` has it from there.
 2. Add the Promise method to `MessageLayerClient` in `src/sdk/index.ts`.
 3. Export any new public types from `src/sdk/index.ts`.
-4. Document the method in `website/docs/sdk/` and rebuild: `pnpm run build`.
+4. Add the method to the SDK example of its endpoint in `website/docs/reference/` and to the method table in `website/docs/sdk/index.mdx`, and rebuild: `pnpm run build`.

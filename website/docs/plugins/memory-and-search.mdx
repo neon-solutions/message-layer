@@ -1,214 +1,439 @@
 ---
-title: Memory and search plugins
-description: Derive privacy-scoped memory units from messages, and search messages, people and channels by keyword and by meaning.
+title: Memory and search
+description: Derive short facts from messages, and find messages, people and channels by keyword and by meaning.
 ---
 
-## `memory`
+Both plugins return only what the principal may read, and check that again for each result. They search by keyword on any Postgres. With an [embedder](#search-by-meaning), they also search by meaning.
 
-Import: `import { memoryPlugin, sentenceMemory, registerMemoryIndexProvider, type MemoryEngine } from "message-layer/plugins/memory"`
-Name: `"memory"`
-
-The `memory` plugin turns messages into **memory units**: short texts that are found by keyword and, with an embedder, by meaning. Each unit keeps the messages it was made from in `sourceMessageIds`. When one of them is redacted or edited, the unit is gone from every response at once, and the plugin makes new ones from what is left. A unit whose text was also made from other messages alone comes back with those.
-
-Source `streamId`, `streamType` and `visibility` are snapshotted on insert so derived knowledge respects the same privacy boundary as its source stream. Reads delegate to core's `assertCanReadStream`.
-
-Promoting a memory unit org-wide goes through `MessageLayer.recordMemoryPromotion` (requiring `memory:promote`), which writes `memory.promoted` into the per-org audit log before the plugin flips `promoted: true`. A promoted unit takes no more messages: when someone writes the same text again, that is a unit of its own, for readers of the stream.
-
-```typescript
+```ts server.ts
 import { defaultServerConfig, startServer } from "message-layer";
 import { memoryPlugin } from "message-layer/plugins/memory";
-import { lakebaseSearch } from "message-layer/plugins/search";
-import { postgres } from "message-layer/storage/postgres";
+import { searchPlugin } from "message-layer/plugins/search";
 
 await startServer({
   config: {
     ...defaultServerConfig(),
-    storage: postgres(process.env.DATABASE_URL!), // a Neon database
-    plugins: [
-      memoryPlugin({ index: lakebaseSearch({ embedder }) }), // embedder: see `search` below
-    ],
+    plugins: [memoryPlugin(), searchPlugin()],
   },
 });
 ```
 
-`memoryPlugin()` finds memories by keyword on any Postgres. `index` takes the same indexes as the `search` plugin.
+## `search`
 
-### Engines
+Searches messages, actors, channels and threads, and memories when the `memory` plugin is on too. Existing messages are indexed when the server starts.
 
-An engine decides what is worth keeping. The default, `sentenceMemory()`, runs without a model: a short message becomes one unit, and a longer one a unit per sentence.
+| Option | Default | Description |
+| --- | --- | --- |
+| `index` | `postgresSearch()` | What finds and ranks the results. See [Search by meaning](#search-by-meaning) |
 
-`mastraMemory()` uses the [Observational Memory](https://mastra.ai/docs/memory/observational-memory) of Mastra. A model reads a stretch of a conversation and writes dated observations, such as `Dec 28, 2026 10:00: Ada prefers async standups.`
+### Search
+
+`GET /v1/search`
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer search query "deploy" --entity-type message --entity-type channel
+```
+
+```ts SDK
+const { hits } = await client.search("deploy", {
+  entityTypes: ["message", "channel"],
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/search?q=deploy&entityTypes=message,channel" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `q` | `string` | required | What to search for. Words match in their other English forms too |
+| `entityTypes` | comma-separated | all | Any of `actor`, `channel`, `thread`, `message` and `memory` |
+| `streamId` | `string` | all | Only results of this channel or thread |
+| `actorType` | `"human" \| "agent" \| "app"` | all | Only actors of this type |
+| `limit` | `integer` | `20` | 1 to 100 |
+
+```json Response
+{
+  "query": "deploy",
+  "hits": [
+    {
+      "documentId": "doc_01",
+      "entityType": "message",
+      "entityId": "msg_01",
+      "score": 0.016393,
+      "title": "Ready to deploy build 42.",
+      "snippet": "Ready to deploy build 42.",
+      "highlights": ["Ready to deploy build"],
+      "sourceStreamId": "chn_01",
+      "sourceStreamType": "channel",
+      "sourceVisibility": "public",
+      "promoted": false,
+      "actorType": null,
+      "metadata": {
+        "messageId": "msg_01",
+        "actorId": "act_01",
+        "streamId": "chn_01",
+        "streamType": "channel",
+        "streamSeq": 4,
+        "createdAt": "2026-06-15T18:06:00.000Z"
+      },
+      "updatedAt": "2026-06-15T18:06:00.000Z"
+    }
+  ],
+  "degraded": false
+}
+```
+
+`score` orders the hits of one response, and can't be compared between responses. `degraded` is `true` when the embedding provider failed or took more than 3 seconds, so the hits were found by keyword only.
+
+### Suggest names
+
+`GET /v1/search/suggest`
+
+Completes the name of an actor, a channel or a thread, for example in a mention picker.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer search suggest dep
+```
+
+```ts SDK
+const { suggestions } = await client.searchSuggest("dep");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/search/suggest?q=dep" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `q` | `string` | required | A part of the name |
+| `limit` | `integer` | `8` | 1 to 20 |
+
+```json Response
+{
+  "query": "dep",
+  "suggestions": [
+    { "entityType": "actor", "entityId": "act_02", "label": "Deploy Bot", "actorType": "agent" }
+  ]
+}
+```
+
+## `memory`
+
+Turns messages into memories: short texts that an agent can look up later. A memory keeps the IDs of its messages. When one of them is edited or redacted, the memory is removed and made again from the messages that are left.
+
+Readers of a channel or thread can read its memories. To share one with the whole org, [promote it](#promote-a-memory).
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `engine` | `sentenceMemory()` | What turns messages into memories. See [Write memories with a model](#write-memories-with-a-model) |
+| `index` | `postgresSearch()` | What finds and ranks memories. See [Search by meaning](#search-by-meaning) |
+
+### Search memories
+
+`GET /v1/memory/search`
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer memory search "Postgres failover" --limit 10
+```
+
+```ts SDK
+const { hits } = await client.searchMemory("Postgres failover", { limit: 10 });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/memory/search?q=Postgres%20failover&limit=10" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `q` | `string` | required | What to search for |
+| `streamId` | `string` | all | Only memories of this channel or thread |
+| `limit` | `integer` | `20` | Up to 100 |
+
+```json Response
+{
+  "query": "Postgres failover",
+  "hits": [
+    {
+      "unit": {
+        "id": "mem_01",
+        "orgId": "org_01",
+        "sourceStreamId": "chn_01",
+        "sourceStreamType": "channel",
+        "sourceVisibility": "public",
+        "canonicalText": "The Postgres failover took 40 seconds.",
+        "summary": "The Postgres failover took 40 seconds.",
+        "keywords": ["postgres", "failover", "took", "seconds"],
+        "createdByActorId": "act_01",
+        "sourceMessageIds": ["msg_01"],
+        "promoted": false,
+        "promotedAt": null,
+        "promotedByActorId": null,
+        "promotionSummary": null,
+        "createdAt": "2026-06-15T18:06:00.000Z",
+        "updatedAt": "2026-06-15T18:06:00.000Z"
+      },
+      "score": 0.016393,
+      "highlights": ["Postgres failover took 40 seconds"]
+    }
+  ],
+  "degraded": false
+}
+```
+
+### List memories
+
+`GET /v1/memory`
+
+Returns the memories of one channel or thread, or those that are shared with the org.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer memory list --stream-id chn_01
+npx message-layer memory list --promoted
+```
+
+```ts SDK
+const units = await client.listMemory("chn_01");
+const shared = await client.listPromotedMemory();
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/memory?streamId=chn_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Description |
+| --- | --- | --- |
+| `streamId` | `string` | The channel or thread. Required without `promoted` |
+| `promoted` | `"true"` | Only memories that are shared with the org |
+
+The response is `{ "units": [...] }`, with units as in [Search memories](#search-memories).
+
+### Get a memory
+
+`GET /v1/memory/:memoryId`
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer memory get mem_01
+```
+
+```ts SDK
+const unit = await client.getMemory("mem_01");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/memory/mem_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+The response is `{ "unit": {...} }`.
+
+### Promote a memory
+
+`POST /v1/memory/:memoryId/promote`
+
+Makes a memory readable for the whole org, and records that in the audit log. Needs `memory:promote` and read access to the channel or thread it came from.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer memory promote mem_01 --summary "Failover runbook"
+```
+
+```ts SDK
+await client.promoteMemory("mem_01", "Failover runbook");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/memory/mem_01/promote" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"summary":"Failover runbook"}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `summary` | `string` | no | A note on what is shared, up to 500 characters |
+
+The response is `{ "unit": {...} }`.
+
+### Write memories with a model
+
+By default, a short message becomes one memory and a longer one a memory per sentence, without a model. `mastraMemory()` uses [Observational Memory](https://mastra.ai/docs/memory/observational-memory) of Mastra instead. A model reads a stretch of a conversation and writes observations, such as `Dec 28, 2026 10:00: Ada prefers async standups.`
 
 ```bash
 npm install @mastra/core @mastra/memory
 ```
 
-```typescript
+```ts
 import { memoryPlugin } from "message-layer/plugins/memory";
 import { mastraMemory } from "message-layer/plugins/memory/mastra";
-import { lakebaseSearch } from "message-layer/plugins/search";
 
 memoryPlugin({
-  engine: mastraMemory({
-    model: "openai/gpt-5-mini", // any Mastra model, or { id, url, apiKey }
-    batch: { maxMessages: 50, maxChars: 24_000, idleMs: 600_000 }, // the defaults
-  }),
-  index: lakebaseSearch({ embedder }),
+  engine: mastraMemory({ model: "openai/gpt-5-mini" }),
 });
 ```
 
-A model named by a string takes its API key from the environment, such as `OPENAI_API_KEY` for `openai/...`. Without it the server starts, and the log says which variable is missing.
+| Option | Default | Description |
+| --- | --- | --- |
+| `model` | required | Any Mastra model, or `{ id, url, apiKey }`. A model named by a string reads its key from the environment, such as `OPENAI_API_KEY` |
+| `batch` | `{ maxMessages: 50, maxChars: 24_000, idleMs: 600_000 }` | The model reads a channel or thread once it has that many new messages or characters, or none came for `idleMs` |
+| `id` | `"observations"` | A new `id` makes all memories again, for example after you change the model |
 
-The model reads the messages of a channel or thread once there are `maxMessages` or `maxChars` of new ones, or none came for `idleMs`. Times in observations are in UTC.
+:::warning[Cost and privacy]
+The text of messages goes to the provider of the model, private channels included. The first start reads every stored message, which costs tokens for the whole history.
+:::
 
-- **The text of messages goes to the provider of the model**, private channels included.
-- **The first start with an engine reads every stored message**, and so does the first one with another `id`. With a model, that costs tokens for the whole history. Promoted units stay. Another `model` alone changes only what is read from then on; pass a new `id` as well to make all memories again.
-- An observation has all messages of its batch as sources. Redacting one of them removes the observations of the batch, and the model reads the other messages again.
-- When the model fails, the plugin reads fewer messages at a time. A message that fails on its own is tried again after 10 minutes, also after a restart with a corrected key, and the others go on before that.
-- Mastra writes errors of the model to the console itself, besides the line in the log of the server.
-- While servers are replaced, only those with the engine that started last read messages. What arrives on another server is read after the next message of its channel on a new one, or when one starts.
+An observation has all messages of its batch as sources. When one is redacted, the observations of the batch are removed and the model reads the rest again. When the model fails, the server logs it and tries again.
 
-For another library or prompt, implement `MemoryEngine`:
+To use another library or prompt, pass an object with the exported type `MemoryEngine`:
 
-```typescript
-type MemoryEngine = {
-  id: string; // a new id makes the memories again
-  batch: { maxMessages: number; maxChars: number; idleMs: number };
-  derive: (
-    messages: readonly { id: string; text: string; createdAt: string; author: { id: string; name: string; type: string } }[],
-    signal: AbortSignal,
-  ) => Promise<{ text: string; sourceMessageIds: string[] }[]>;
+```ts
+import { memoryPlugin, type MemoryEngine } from "message-layer/plugins/memory";
+
+const decisions: MemoryEngine = {
+  id: "decisions",
+  batch: { maxMessages: 1, maxChars: 10_000, idleMs: 0 },
+  derive: async (messages) =>
+    messages
+      .filter((message) => message.text.startsWith("Decision:"))
+      .map((message) => ({ text: message.text, sourceMessageIds: [message.id] })),
 };
+
+memoryPlugin({ engine: decisions });
 ```
 
-`derive` gets messages of one channel or thread, in order. A memory without a source from that batch is refused, since nothing would remove it after a redaction. What `derive` throws is logged, so keep the text of messages out of the error.
+`derive` gets the messages of one channel or thread, oldest first. Each memory needs the IDs of the messages it came from.
 
-### Routes added
+## Search by meaning
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/v1/memory?streamId=...` | List memory units bound to a readable stream |
-| `GET` | `/v1/memory?promoted=true` | List org-wide promoted memory units (combine with `streamId` to filter within one stream) |
-| `GET` | `/v1/memory/search?q=...&streamId=...&limit=...` | Search readable and promoted memory by keyword, and by meaning with an embedder (default `limit: 20`, max `100`). Returns `{ query, hits, degraded }` as `/v1/search` does |
-| `GET` | `/v1/memory/:memoryId` | Fetch one memory unit with provenance and keywords |
-| `POST` | `/v1/memory/:memoryId/promote` | Promote a memory unit org-wide (`{ summary?: string }`, requires `memory:promote`) |
+Pass an `index` with an `embedder` to either plugin. A search for "car" then also finds "the automobile is parked outside".
 
-### Composing with `search`
-
-`registerMemoryIndexProvider(handler)` lets other plugins subscribe to `MemoryIndexEvent` updates. When both `memory` and `search` are enabled, `search` indexes memory units automatically. Neither plugin requires the other. With an embedder in both, each memory is embedded twice, once for `/v1/memory/search` and once for `/v1/search`.
-
-## `search`
-
-Import: `import { searchPlugin } from "message-layer/plugins/search"`
-Name: `"search"`
-
-Maintains a `search_documents` table from domain events (`membership.updated`, `channel.created`, `channel.deleted`, `thread.created`, `message.appended`, `message.edited`, `message.redacted` and optional `MemoryIndexEvent`s). An index ranks only the documents that the principal may read, and each hit is checked against core `assertCanReadStream` again before it is returned.
-
-### Choose an index
-
-| `index` | Needs | Keyword search | Search by meaning, with an `embedder` |
+| Index | Database | By keyword | By meaning |
 | --- | --- | --- | --- |
-| `postgresSearch()`, the default | Any Postgres, or PGlite | Postgres full-text search, ranked like BM25 | pgvector 0.8 or later, HNSW |
-| `lakebaseSearch()` | Neon or Databricks Lakebase, Postgres 16 or later | `lakebase_text`, BM25 | `lakebase_vector`, ANN |
+| `postgresSearch()` | Any Postgres, or PGlite | Full-text search | pgvector 0.8 or later |
+| `lakebaseSearch()` | Neon or Databricks Lakebase with Postgres 16 or later | `lakebase_text`, BM25 | `lakebase_vector` |
 
-Without an `embedder`, search is by keyword. With one, it is hybrid: both rankings are combined with reciprocal rank fusion, so a search for "car" also finds "the automobile is parked outside".
+`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint:
 
-```typescript
+```ts server.ts
 import { defaultServerConfig, startServer } from "message-layer";
-import { lakebaseSearch, openAiEmbedder, searchPlugin } from "message-layer/plugins/search";
+import { memoryPlugin } from "message-layer/plugins/memory";
+import { openAiEmbedder, postgresSearch, searchPlugin } from "message-layer/plugins/search";
 import { postgres } from "message-layer/storage/postgres";
 
-const { NEON_AI_GATEWAY_BASE_URL, NEON_AI_GATEWAY_TOKEN } = process.env;
-
-if (!NEON_AI_GATEWAY_BASE_URL || !NEON_AI_GATEWAY_TOKEN) {
-  throw new Error("NEON_AI_GATEWAY_BASE_URL and NEON_AI_GATEWAY_TOKEN are required");
-}
-
-const embedder = openAiEmbedder({
-  baseUrl: `${NEON_AI_GATEWAY_BASE_URL}/v1`,
-  apiKey: NEON_AI_GATEWAY_TOKEN,
-  model: "qwen3-embedding-0-6b",
-  dimensions: 1024,
-  queryPrefix: "Instruct: Given a question, retrieve the chat messages that answer it\nQuery: ",
+const index = postgresSearch({
+  embedder: openAiEmbedder({
+    baseUrl: "https://api.openai.com/v1",
+    apiKey: process.env.OPENAI_API_KEY!,
+    model: "text-embedding-3-small",
+    dimensions: 1536,
+  }),
 });
 
 await startServer({
   config: {
     ...defaultServerConfig(),
-    storage: postgres(process.env.DATABASE_URL!), // a Neon database
-    plugins: [searchPlugin({ index: lakebaseSearch({ embedder }) })],
+    storage: postgres(process.env.DATABASE_URL!),
+    plugins: [memoryPlugin({ index }), searchPlugin({ index })],
   },
 });
 ```
 
-The plugin creates the extensions, columns and indexes when it starts. It then embeds messages and memory units in the background, the existing ones included, and sends their text to the embedding provider. That includes private channels, and the text of each search query. A new message is found by keyword at once and by meaning after it is embedded. Changing the model, `dimensions` or `maxInputChars` embeds everything again. While servers are replaced, those with the model from before search by keyword. A message that such a server receives is found by meaning only after a server with the new model receives another one.
+| Option | Default | Description |
+| --- | --- | --- |
+| `baseUrl` | required | The endpoint, up to and with the version |
+| `apiKey` | required | Its key |
+| `model` | required | The embedding model |
+| `dimensions` | required | The length of its vectors. `postgresSearch` takes up to 2,000 |
+| `requestDimensions` | `false` | Ask for vectors of that length, for models that can shorten theirs |
+| `queryPrefix` | none | Put before search queries, for models that expect an instruction |
+| `maxInputChars` | `6000` | Longer texts are cut |
+| `batchSize` | `64` | Texts per request |
 
-While the provider fails or takes over 3 seconds, `GET /v1/search` returns the keyword results with `"degraded": true`. Texts that the provider refuses are logged and stay findable by keyword.
+The server creates the extensions and indexes at startup, then embeds existing and new messages in the background. A new message is found by keyword at once, and by meaning once it's embedded.
 
-Every index ranks only what the principal may read. `lakebaseSearch()` weighs a word by how rare it is in the whole table, other orgs included, so the order of hits can hint at how common a word is there. `postgresSearch()` counts only what the principal may read.
+:::note[What the provider sees]
+The text of every message and search query goes to the embedding provider, private channels included.
+:::
 
-To run hybrid search on PGlite, pass a database with pgvector:
+### Neon and Lakebase
 
-```typescript
+On Neon, use `lakebaseSearch` with an embedding model of the Neon AI Gateway:
+
+```ts
+import { lakebaseSearch, openAiEmbedder } from "message-layer/plugins/search";
+
+const index = lakebaseSearch({
+  embedder: openAiEmbedder({
+    baseUrl: `${process.env.NEON_AI_GATEWAY_BASE_URL}/v1`,
+    apiKey: process.env.NEON_AI_GATEWAY_TOKEN!,
+    model: "qwen3-embedding-0-6b",
+    dimensions: 1024,
+    queryPrefix:
+      "Instruct: Given a question, retrieve the chat messages that answer it\nQuery: ",
+  }),
+});
+```
+
+`lakebaseSearch` weighs a word by how rare it is in the whole table, other orgs included, so the order of hits can hint at how common a word is there. `postgresSearch` counts only what the principal may read.
+
+### PGlite
+
+PGlite needs the pgvector extension to search by meaning:
+
+```ts
 import { defaultServerConfig, startServer } from "message-layer";
-import { postgresSearch, searchPlugin } from "message-layer/plugins/search";
+import { searchPlugin } from "message-layer/plugins/search";
 import { createPgliteDatabase, vector } from "message-layer/storage/pglite";
 
 const db = await createPgliteDatabase("./.data/db", { extensions: { vector } });
 
-await startServer({ db, config: { ...defaultServerConfig(), plugins: [searchPlugin({ index: postgresSearch({ embedder }) })] } });
+await startServer({
+  db,
+  config: { ...defaultServerConfig(), plugins: [searchPlugin({ index })] },
+});
 ```
 
-### Bring your own
+### Another provider or search engine
 
-`openAiEmbedder` works with any OpenAI-compatible `/embeddings` endpoint. For fewer `dimensions` than the model has by default, also pass `requestDimensions: true`, if the model can shorten its vectors. `text-embedding-3-large` needs that with `postgresSearch`, since pgvector's index takes up to 2,000 dimensions. Texts are cut after `maxInputChars`, 6,000 by default, and sent `batchSize` at a time, 64 by default.
+For an API that isn't OpenAI-compatible, pass an object with the exported type `Embedder`. For another search engine, write a `SearchIndexFactory`. It ranks the rows of the plugin's table, and the plugin loads the hits and checks access.
 
-For another provider, implement `Embedder`:
+```ts
+import type { Embedder } from "message-layer/plugins/search";
 
-```typescript
-type Embedder = {
-  id: string; // a new id embeds everything again
-  dimensions: number;
-  batchSize: number;
-  embed: (texts: readonly string[], input: "document" | "query", signal: AbortSignal) => Promise<number[][]>;
+const embedder: Embedder = {
+  id: "my-model/768",
+  dimensions: 768,
+  batchSize: 32,
+  embed: async (texts, input, signal) => embedWithMyProvider(texts, input, signal),
 };
 ```
 
-Throw `EmbeddingRejectedError` for texts that the provider will never accept. After other errors it tries again, first after a second, then at longer intervals of up to a minute.
-
-For another search engine, implement `SearchIndexFactory`. `search` and `memory` both take one. It ranks rows of the plugin's table, and the plugin loads, checks and formats the hits:
-
-```typescript
-type SearchIndexFactory = (ctx: {
-  db: SqlDatabase;
-  logger: PluginLogger;
-  table: SearchTable; // its name, its text column, and conditions for the rows to embed
-}) => Promise<{
-  // `where` is a condition on the table as `d`: what the principal may read and asked for.
-  search: (request: { query: string; where: { sql: string; params: SqlValue[] }; limit: number }) => Promise<{
-    documents: { documentId: string; score: number }[];
-    degraded: boolean;
-  }>;
-  documentsChanged: () => void; // called after documents were written
-  dispose: () => Promise<void>; // called when the server stops
-}>;
-```
-
-### Routes added
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `GET` | `/v1/search?q=...` | Mixed-entity ranked search across `actor`, `channel`, `thread`, `message` and `memory` |
-| `GET` | `/v1/search/suggest?q=...` | Lightweight autosuggest for actors, channels and threads (capped at `20` items) |
-
-### Query parameters on `GET /v1/search`
-
-| Param | Type | Default | Description |
-| --- | --- | --- | --- |
-| `q` | `string` | required | Search query |
-| `entityTypes` | comma-separated | all | Subset of `actor,channel,thread,message,memory` |
-| `streamId` | `string` | all | Restrict stream-scoped hits to one stream |
-| `actorType` | `"human" \| "agent" \| "app"` | all | Restrict `actor` hits by type |
-| `limit` | `integer` | `20` (max `100`) | Maximum hits returned |
-
-The response is `{ query, hits, degraded }`. `score` orders the hits of one response and can't be compared with the scores of another. Words are matched by their English stem.
+`embed` returns one vector per text, and `input` is `"document"` or `"query"`. Throw `EmbeddingRejectedError` for texts that the provider will never accept. The plugin tries again after any other error. A new `id` embeds everything again.

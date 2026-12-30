@@ -78,9 +78,10 @@ driving external runtimes.
 ```
 
 The outer `streamSeq` is the position of the edit. `payload.streamSeq` is the
-position of the message. Events don't contain message content, except the `label`
-of a mention, which stays in `mention.recorded` after an edit or a redaction. Read
-the latest version with
+position of the message. Message events don't contain message content. Two other events do:
+`mention.recorded` has the `label` of the mention, and `permission_request.created`
+can have a preview of the message in `payload.context`. Both stay after an edit or a
+redaction. Read the latest version with
 `GET /v1/streams/:streamId/messages?afterSeq=<payload.streamSeq - 1>&limit=1`.
 For `message.redacted`, drop the content of `payload.messageId`.
 
@@ -126,8 +127,10 @@ error frame (WebSocket).
   Message lists have gaps where a message was edited or redacted.
 - At-least-once vs exactly-once: replay is exactly-once from the server side
   (the same event has the same `streamSeq` forever). Clients that combine
-  subscribe with push-based delivery MUST be prepared to deduplicate by
-  `streamSeq`.
+  subscribe with push-based delivery MUST be prepared to deduplicate. Compare
+  `streamSeq` for `message.*` events, and `(streamSeq, payload.messageId,
+  payload.partIndex)` for `mention.recorded` and `command.invoked`, which share
+  the `streamSeq` of their message.
 
 ## Audit log
 

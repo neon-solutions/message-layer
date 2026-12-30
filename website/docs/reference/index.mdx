@@ -1,36 +1,89 @@
 ---
-title: HTTP API overview
-description: Authentication with x-principal headers, host scopes, JSON error codes, HTTP status codes, idempotency and the full endpoint index.
+title: API overview
+description: Call the message-layer HTTP API, sign requests with a principal and an API key, handle errors, and find every route.
 sidebar:
   label: Overview
 ---
 
-All core endpoints speak JSON (`application/json`) over HTTP, with binary downloads on `GET /v1/artifacts/:artifactId/content` and realtime subscriptions on `GET /v1/ws`.
+The [CLI](/reference/cli), the [TypeScript SDK](/sdk) and the [MCP server](/reference/mcp) offer the same operations as the HTTP API. The pages of this reference show each operation in the CLI, the SDK and HTTP. Requests and responses are JSON.
 
-## Authentication
+## Call the API
 
-Every endpoint except `GET /health`, `POST /v1/orgs` and `POST /v1/actors` requires an `x-principal` JSON header resolved by your embedding host:
+The examples read the server and the caller from two environment variables, which the CLI uses as well:
 
-```http
-x-principal: {"actorId":"act_01","orgId":"org_01","scopes":["channel:create"],"provider":"better-auth"}
+```bash
+export MESSAGE_LAYER_BASE_URL=http://127.0.0.1:3000
+export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["channel:create","message:append"],"provider":"my-app"}'
 ```
 
-| Field | Required | Description |
+<CodeGroup>
+
+```bash CLI
+npx message-layer channels list
+```
+
+```ts SDK
+import { MessageLayerClient } from "message-layer/sdk";
+
+const client = new MessageLayerClient({
+  baseUrl: "http://127.0.0.1:3000",
+  principal: {
+    actorId: "act_01",
+    orgId: "org_01",
+    scopes: ["channel:create", "message:append"],
+    provider: "my-app",
+  },
+});
+
+const channels = await client.listChannels();
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+### Principal
+
+The `x-principal` header says who acts. Only creating an org, creating an actor and the health check work without it.
+
+| Field | Type | Description |
 | --- | --- | --- |
-| `actorId` | yes | Acting identity (must belong to `orgId`) |
-| `orgId` | yes | Tenant boundary |
-| `scopes` | yes | Host-granted capability strings that bypass per-resource grant lookups |
-| `provider` | yes | Identifier for the upstream auth layer or bridge (for example `better-auth`, `neon-auth`, `bridge:telegram`) |
+| `actorId` | `string` | The actor that makes the request |
+| `orgId` | `string` | The org of that actor |
+| `scopes` | `string[]` | Capabilities the actor has everywhere in the org, without a [grant](/reference/permissions-and-commands) |
+| `provider` | `string` | The system that signed the actor in, such as `my-app` |
 
-### Securing public servers
+The server trusts this header. Let only your own backend send it, or protect the server with an API key.
 
-When exposing the server directly on the public internet, add `api-key-header-auth` with `strict: true` (shared secret in `x-api-key` covering every `/v1/*` route, including `POST /v1/orgs` and `POST /v1/actors`) and optionally `principal-token-auth` (HS256 JWTs in `Authorization: Bearer <jwt>` or `?token=<jwt>` for browsers). See [Server and storage](/deployment/server-and-storage) and [Auth and ops plugins](/plugins/auth-and-ops).
+### API key
 
-## Error format and status codes
+A server with the [`api-key-header-auth` plugin](/plugins/auth-and-ops) refuses requests under `/v1/` without the right key. Send it with the principal:
 
-Every error response is JSON with a human-readable `error` string. Core domain errors (`400`, `403`, `404`, `500`, `502`) also include a machine-readable `code`, while `401` and `503` auth middleware responses return `{ "error": "..." }` without a `code` field:
+```bash
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
+  -H "x-api-key: $MESSAGE_LAYER_API_KEY" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
 
-```json
+The CLI reads `MESSAGE_LAYER_API_KEY` itself, and the SDK takes `apiKey`. Whoever holds the key can act as any actor.
+
+### Bearer token
+
+Browsers and other clients you don't trust with the key can send a short-lived token that your backend signs for one principal. The server needs the [`principal-token-auth` plugin](/plugins/auth-and-ops).
+
+```bash
+curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
+  -H "authorization: Bearer $PRINCIPAL_TOKEN"
+```
+
+## Errors
+
+An error has a message for people and, unless authentication failed, a `code` for programs. A denied request also names the permission that was missing.
+
+```json Response 403
 {
   "error": "missing message:append",
   "code": "PERMISSION_DENIED",
@@ -40,31 +93,89 @@ Every error response is JSON with a human-readable `error` string. Core domain e
 }
 ```
 
-Permission errors include `capability`, `resourceType` and `resourceId` when available so callers can build a matching permission request without parsing `error`.
-
-| HTTP status | `code` | Meaning |
+| Status | `code` | When |
 | --- | --- | --- |
-| `200` | - | Request succeeded (including replayed idempotent appends and `autoRequestOnDeny` responses) |
-| `201` | - | Created (`POST /v1/commands`) |
-| `400` | `VALIDATION` | Malformed body, missing field, invalid enum, invalid lifecycle transition, an `afterSeq`, `fromSeq`, `lastSeenSeq`, `lastAckSeq` or `maxUses` of a new grant above 2147483647, or U+0000 in a name, an id or another text field |
-| `401` | none | Missing or invalid `x-principal`, missing/wrong `x-api-key` (including after a bearer token fails verification) or replayed `jti` |
-| `403` | `PERMISSION_DENIED` | Actor lacks required scope/grant, belongs to another org or is not a member of a private stream |
-| `404` | `NOT_FOUND` | Referenced channel, thread, message, grant, artifact or permission request does not exist in the org |
-| `500` | `ERROR` | Unexpected server error |
-| `502` | `ERROR` | Upstream transport error (`TransportError`) |
-| `503` | none | Misconfigured `api-key-header-auth` (`strict: true` with `MESSAGE_LAYER_API_KEY` unset) |
+| `400` | `VALIDATION` | The input is malformed or not allowed, such as editing a redacted message |
+| `401` | none | The principal, the API key or the token is missing or wrong |
+| `403` | `PERMISSION_DENIED` | You lack a scope or grant, or can't read the stream |
+| `404` | `NOT_FOUND` | What you named doesn't exist |
+| `500` | `ERROR` | The server failed |
+| `503` | none | The server requires an API key but has none configured |
 
-## Core endpoint index
+## Retries
 
-| Area | Page | Routes |
-| --- | --- | --- |
-| Orgs, actors and clients | [Orgs and actors](/reference/orgs-and-actors) | `/health`, `/v1/orgs*`, `/v1/actors*`, `/v1/members`, `/v1/clients` |
-| Channels and threads | [Channels and threads](/reference/channels-and-threads) | `/v1/channels*`, `/v1/threads` |
-| Messages and cursors | [Messages and streams](/reference/messages-and-streams) | `/v1/messages*`, `/v1/streams/:id/messages`, `/v1/streams/:id/subscribe`, `/v1/cursors`, `/v1/streams/:id/cursor` |
-| Governance | [Permissions and commands](/reference/permissions-and-commands) | `/v1/grants*`, `/v1/permission-requests*`, `/v1/commands*` |
-| Files and audit | [Artifacts and audit](/reference/artifacts-and-audit) | `/v1/artifacts*`, `/v1/streams/:id/artifacts`, `/v1/audit/rows`, `/v1/audit/verify` |
-| Realtime | [WebSocket protocol](/reference/websocket) | `GET /v1/ws` |
-| MCP | [MCP server](/reference/mcp) | `createMessageLayerMcpHandler` |
-| CLI | [Command line](/reference/cli) | Every route above as a `message-layer` command |
+Only [posting a message](/reference/messages-and-streams#post-a-message) takes an `idempotencyKey`. Repeat a post with the same key when you don't know whether it arrived, and the server returns the first message.
 
-Plugin routes (`health-meta`, `memory`, `search`, `webhooks`, `durable-streams`, `durable-streams-storage`, `neon-durable-streams` and `telegram-bridge`) are documented under [Plugins](/plugins).
+## Routes
+
+### Orgs, actors and clients
+
+| Operation | Route |
+| --- | --- |
+| [Create an org](/reference/orgs-and-actors#create-an-org) | `POST /v1/orgs` |
+| [Delete an org](/reference/orgs-and-actors#delete-an-org) | `DELETE /v1/orgs/:orgId` |
+| [Create an actor](/reference/orgs-and-actors#create-an-actor) | `POST /v1/actors` |
+| [List actors](/reference/orgs-and-actors#list-actors) | `GET /v1/actors` |
+| [List org members](/reference/orgs-and-actors#list-org-members) | `GET /v1/members` |
+| [List an actor's grants](/reference/orgs-and-actors#list-an-actors-grants) | `GET /v1/actors/:actorId/grants` |
+| [Revoke all grants of an actor](/reference/orgs-and-actors#revoke-all-grants-of-an-actor) | `POST /v1/actors/:actorId/revoke-grants` |
+| [Register a client](/reference/orgs-and-actors#register-a-client) | `POST /v1/clients` |
+| [Check that the server answers](/reference/orgs-and-actors#check-that-the-server-answers) | `GET /health` |
+
+### Channels and threads
+
+| Operation | Route |
+| --- | --- |
+| [Create a channel](/reference/channels-and-threads#create-a-channel) | `POST /v1/channels` |
+| [List channels](/reference/channels-and-threads#list-channels) | `GET /v1/channels` |
+| [Delete a channel](/reference/channels-and-threads#delete-a-channel) | `DELETE /v1/channels/:channelId` |
+| [Add a member](/reference/channels-and-threads#add-a-member) | `POST /v1/channels/:channelId/members` |
+| [Remove a member](/reference/channels-and-threads#remove-a-member) | `DELETE /v1/channels/:channelId/members/:actorId` |
+| [List members](/reference/channels-and-threads#list-members) | `GET /v1/channels/:channelId/members` |
+| [Start a thread](/reference/channels-and-threads#start-a-thread) | `POST /v1/threads` |
+| [List threads](/reference/channels-and-threads#list-threads) | `GET /v1/channels/:channelId/threads` |
+
+### Messages, streams and cursors
+
+| Operation | Route |
+| --- | --- |
+| [Post a message](/reference/messages-and-streams#post-a-message) | `POST /v1/messages` |
+| [List messages](/reference/messages-and-streams#list-messages) | `GET /v1/streams/:streamId/messages` |
+| [Query messages across streams](/reference/messages-and-streams#query-messages-across-streams) | `GET /v1/messages` |
+| [Count unread messages](/reference/messages-and-streams#count-unread-messages) | `GET /v1/unread` |
+| [Move your cursor](/reference/messages-and-streams#move-your-cursor) | `POST /v1/cursors` |
+| [Read your cursor](/reference/messages-and-streams#read-your-cursor) | `GET /v1/streams/:streamId/cursor` |
+| [Edit a message](/reference/messages-and-streams#edit-a-message) | `POST /v1/messages/:messageId/edit` |
+| [Redact a message](/reference/messages-and-streams#redact-a-message) | `POST /v1/messages/:messageId/redact` |
+| [List the events of a stream](/reference/messages-and-streams#list-the-events-of-a-stream) | `GET /v1/streams/:streamId/subscribe` |
+| [Subscribe to a stream](/reference/websocket) | `GET /v1/ws` |
+
+### Permissions and slash commands
+
+| Operation | Route |
+| --- | --- |
+| [Create a grant](/reference/permissions-and-commands#create-a-grant) | `POST /v1/grants` |
+| [Revoke a grant](/reference/permissions-and-commands#revoke-a-grant) | `POST /v1/grants/:grantId/revoke` |
+| [Check a grant](/reference/permissions-and-commands#check-a-grant) | `GET /v1/grants/check` |
+| [Ask for a permission](/reference/permissions-and-commands#ask-for-a-permission) | `POST /v1/permission-requests` |
+| [List open permission requests](/reference/permissions-and-commands#list-open-permission-requests) | `GET /v1/permission-requests` |
+| [Read a permission request](/reference/permissions-and-commands#read-a-permission-request) | `GET /v1/permission-requests/:requestId` |
+| [Answer a permission request](/reference/permissions-and-commands#answer-a-permission-request) | `POST /v1/permission-requests/:requestId/resolve` |
+| [Register a slash command](/reference/permissions-and-commands#register-a-slash-command) | `POST /v1/commands` |
+| [List slash commands](/reference/permissions-and-commands#list-slash-commands) | `GET /v1/commands` |
+| [Delete a slash command](/reference/permissions-and-commands#delete-a-slash-command) | `DELETE /v1/commands/:commandId` |
+
+### Artifacts and audit
+
+| Operation | Route |
+| --- | --- |
+| [Upload a file](/reference/artifacts-and-audit#upload-a-file) | `POST /v1/artifacts` |
+| [List the files of a stream](/reference/artifacts-and-audit#list-the-files-of-a-stream) | `GET /v1/streams/:streamId/artifacts` |
+| [Read a file's details](/reference/artifacts-and-audit#read-a-files-details) | `GET /v1/artifacts/:artifactId` |
+| [Download a file](/reference/artifacts-and-audit#download-a-file) | `GET /v1/artifacts/:artifactId/content` |
+| [Delete a file](/reference/artifacts-and-audit#delete-a-file) | `DELETE /v1/artifacts/:artifactId` |
+| [Read the audit log](/reference/artifacts-and-audit#read-the-audit-log) | `GET /v1/audit/rows` |
+| [Verify the audit log](/reference/artifacts-and-audit#verify-the-audit-log) | `GET /v1/audit/verify` |
+| [List the versions of a message](/reference/artifacts-and-audit#list-the-versions-of-a-message) | `GET /v1/audit/messages/:messageId/versions` |
+
+[Plugins](/plugins) add routes for memory, search, webhooks and streamed output.

@@ -1,171 +1,179 @@
 ---
-title: SDK overview
-description: Install message-layer/sdk, configure MessageLayerClient with principals and API keys, handle HTTP errors and import TypeScript types.
+title: TypeScript SDK
+description: Install message-layer/sdk, create a client, handle errors and find the method for each API operation.
 sidebar:
   label: Overview
 ---
 
-`message-layer/sdk` exports a typed HTTP and WebSocket client for talking to a `message-layer` server. It targets Node.js 22+ (or any runtime with the Node built-in `node:crypto`).
-
-Programs written with Effect v4 can use [`message-layer/sdk/effect`](/sdk/effect), which has the same methods as Effects with typed errors.
+`message-layer/sdk` is a typed client for a message-layer server. It has a method for each operation of the [API reference](/reference), and runs on Node.js 22 or later.
 
 ```bash
 npm install message-layer
 ```
 
-## Creating a client
+## Create a client
 
-```typescript
+A client acts as one principal, which it sends with every request.
+
+```ts
 import { MessageLayerClient } from "message-layer/sdk";
 
 const client = new MessageLayerClient({
   baseUrl: "http://localhost:3000",
   principal: {
-    actorId: "actor_123",
-    orgId: "org_456",
-    scopes: [],
+    actorId: "act_01",
+    orgId: "org_01",
+    scopes: ["channel:create", "message:append"],
     provider: "myapp",
   },
 });
-```
 
-### `MessageLayerClientOptions`
+const { channelId } = await client.createChannel("releases", "public");
+
+await client.appendMessage({
+  streamId: channelId,
+  streamType: "channel",
+  parts: [{ type: "text", payload: { text: "Build 42 passed all checks." } }],
+  idempotencyKey: "build-42",
+});
+```
 
 | Option | Type | Required | Description |
 | --- | --- | --- | --- |
-| `baseUrl` | `string` | yes | Server base URL (a trailing slash is stripped automatically) |
-| `principal` | `Principal` | no | Identity serialized into the `x-principal` header on every request. Required for all methods except `createOrg` and `createActor`. |
-| `apiKey` | `string` | no | Shared secret for servers using `api-key-header-auth`. Sent in `apiKeyHeader` on HTTP requests. Note: `subscribe()` appends it as a query parameter on the WebSocket URL, which `api-key-header-auth` does not read on upgrade. |
-| `apiKeyHeader` | `string` | no | Custom API key header name (defaults to `x-api-key`) |
-| `fetch` | `typeof globalThis.fetch` | no | Custom `fetch` implementation for middleware or framework cache control |
+| `baseUrl` | `string` | yes | The server |
+| `principal` | `Principal` | no | Who acts. Only `createOrg` and `createActor` work without it |
+| `apiKey` | `string` | no | The shared secret of a server with [`api-key-header-auth`](/plugins/auth-and-ops#api-key-header-auth) |
+| `apiKeyHeader` | `string` | no | The header for `apiKey`. Defaults to `x-api-key` |
+| `fetch` | `typeof fetch` | no | A replacement for the global `fetch` |
 
-### `Principal`
+Next.js can cache `fetch` responses. Turn that off with a `fetch` of your own:
 
-```typescript
-type Principal = {
-  actorId: string;
-  orgId: string;
-  scopes: string[];
-  provider: string;
-};
+```ts
+const client = new MessageLayerClient({
+  baseUrl: process.env.MESSAGE_LAYER_BASE_URL!,
+  principal,
+  fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }),
+});
 ```
 
-### Common setups
+## Handle errors
 
-<Tabs>
-  <Tab title="Public server (API key)">
-    ```typescript
-    const client = new MessageLayerClient({
-      baseUrl: "https://ml.example.com",
-      apiKey: process.env.MESSAGE_LAYER_API_KEY,
-      principal: { actorId, orgId, scopes: [], provider: "myapp" },
-    });
-    ```
-  </Tab>
-  <Tab title="Bootstrap client">
-    ```typescript
-    // No principal needed for createOrg and createActor
-    const boot = new MessageLayerClient({
-      baseUrl: "http://localhost:3000",
-      apiKey: process.env.MESSAGE_LAYER_API_KEY,
-    });
-    ```
-  </Tab>
-  <Tab title="Next.js (disable cache)">
-    ```typescript
-    const client = new MessageLayerClient({
-      baseUrl: process.env.MESSAGE_LAYER_BASE_URL!,
-      principal,
-      fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }),
-    });
-    ```
-  </Tab>
-</Tabs>
+When the server refuses a request, the method throws a `MessageLayerHttpError` with the `status` and the JSON `body` as a string. The [error codes](/reference) are the same for every route.
 
-## Error handling
-
-Every SDK method throws `MessageLayerHttpError` on non-2xx responses with both `status` and `body`:
-
-```typescript
+```ts
 import { MessageLayerHttpError } from "message-layer/sdk";
 
 try {
-  await client.listChannels();
+  await client.createChannel("incidents", "private");
 } catch (error) {
-  if (error instanceof MessageLayerHttpError) {
-    console.error(`HTTP ${error.status}:`, error.body);
+  if (error instanceof MessageLayerHttpError && error.status === 403) {
+    console.error("Missing channel:create", error.body);
+  } else {
+    throw error;
   }
 }
 ```
 
-When you call `appendMessage` with `autoRequestOnDeny: true` and lack the required grant, the server returns `200` and the SDK returns `{ ok: false, denied: true, permissionRequestId, capability }` instead of throwing.
+Two methods return instead of throwing:
 
-## Package subpaths
+- `appendMessage` with `autoRequestOnDeny: true` returns `{ ok: false, denied: true, permissionRequestId, capability }` when you lack the permission. [Wait for the answer](/sdk/realtime#wait-for-a-permission), then send the message again.
+- `getPermissionRequest` returns `null` when the request doesn't exist.
 
-`message-layer` ships granular subpath exports so servers, clients and tests only import what they need:
+## Methods
 
-| Subpath | Contents |
+Each group links to the page with parameters, permissions and responses. `createChannel` and `createThread` default to `"public"`, while the HTTP API and the CLI default to `"private"`.
+
+### Orgs and actors
+
+See [Orgs and actors](/reference/orgs-and-actors).
+
+| Method | What it does |
 | --- | --- |
-| `message-layer` | `startServer`, `MessageLayer`, `buildMessageLayerLive`, Effect v4 services, `createApp`, `attachWebSocketServer`, core types and schemas |
-| `message-layer/sdk` | `MessageLayerClient`, `MessageLayerHttpError`, `verifyWebhookSignature`, `parseWebhookDeliveryEnvelope` and all SDK types |
-| `message-layer/sdk/effect` | `MessageLayerClient` as an Effect v4 service, with its layers and error classes |
-| `message-layer/agent-kernel` | `AgentKernel` and `MessageLayerApiClient` for Pi coding-agent permission gating |
-| `message-layer/storage/pglite` | `pglite()` config descriptor, `createPgliteDatabase()` and `vector`, the pgvector extension |
-| `message-layer/storage/postgres` | `postgres()` config descriptor and `createPostgresDatabase()` |
-| `message-layer/storage/s3` | `s3()` config descriptor and `S3StorageAdapter` |
-| `message-layer/transports/neon-durable-streams` | `createNeonDurableStreamsTransport`, `migrateNeonDurableStreams`, `createNeonDurableStreamsClient` and error classes |
-| `message-layer/plugins/*` | Individual built-in server plugins (`api-key-auth`, `principal-token-auth`, `durable-streams`, `durable-streams-storage`, `neon-durable-streams`, `event-logger`, `health-meta`, `request-logging`, `memory`, `memory/mastra`, `search`, `webhooks`, `websocket`) |
+| `createOrg(name)` | Create an org |
+| `deleteOrg(orgId)` | Delete an org and everything in it |
+| `createActor({ orgId, displayName, actorType })` | Create a human, an agent or an app |
+| `listActors()` | List the actors of the org |
+| `listMembers()` | List the actors of the org with their roles |
 
-## SDK guides
+### Channels and threads
 
-- [Orgs, streams and messages](/sdk/orgs-and-streams): create orgs, actors, channels, threads, messages, cursors and HTTP stream replays.
-- [Permissions, commands, artifacts and audit](/sdk/permissions-and-governance): manage grants, permission requests, slash commands, file uploads and audit rows.
-- [Realtime and plugin methods](/sdk/realtime-and-plugins): subscribe over WebSocket and call memory, search and webhook endpoints.
-- [Effect client](/sdk/effect): use the same methods in Effect v4 programs, with typed errors, layers and a `Stream` of events.
-- [Embedding core in-process](/sdk/embedding-core): run `MessageLayer` or `buildMessageLayerLive` directly with PGlite or Postgres.
+See [Channels and threads](/reference/channels-and-threads).
 
-## Type exports
+| Method | What it does |
+| --- | --- |
+| `createChannel(name, visibility?)` | [Create a channel](/reference/channels-and-threads#create-a-channel) |
+| `listChannels()` | [List the channels](/reference/channels-and-threads#list-channels) you can read |
+| `deleteChannel(channelId)` | [Delete a channel](/reference/channels-and-threads#delete-a-channel) |
+| `addChannelMember(channelId, actorId, role?)` | [Add a member](/reference/channels-and-threads#add-a-member) |
+| `removeChannelMember(channelId, actorId)` | [Remove a member](/reference/channels-and-threads#remove-a-member) |
+| `listChannelMembers(channelId)` | [List the members](/reference/channels-and-threads#list-members) |
+| `createThread(channelId, parentMessageId, visibility?)` | [Start a thread](/reference/channels-and-threads#start-a-thread) on a message |
+| `listThreads(channelId)` | [List the threads](/reference/channels-and-threads#list-threads) of a channel |
 
-All public SDK types are exported from `message-layer/sdk`:
+### Messages and cursors
 
-```typescript
-import type {
-  Actor,
-  AppendMessageInput,
-  AppendMessageResult,
-  ArtifactRecord,
-  AuditRow,
-  Channel,
-  ChannelMember,
-  CreateGrantInput,
-  CreatePermissionRequestInput,
-  DomainEvent,
-  GrantRecord,
-  JsonObject,
-  MemoryHit,
-  MemoryUnit,
-  MessageLayerClientOptions,
-  MessagePart,
-  MessageRecord,
-  OrgMember,
-  PermissionRequest,
-  PermissionRequestRecord,
-  Principal,
-  RegisterArtifactInput,
-  RegisterCommandInput,
-  RegisteredCommand,
-  ResolveOptions,
-  ResolvePermissionRequestResult,
-  SearchEntityType,
-  SearchHit,
-  SearchSuggestion,
-  StreamEvent,
-  Thread,
-  WaitForPermissionResolutionOptions,
-  WebSocketEvent,
-  WebSocketHandle,
-  WebhookDeliveryEnvelope,
-  WebhookSubscription,
-  WebhookSubscriptionInput,
-} from "message-layer/sdk";
+See [Messages, streams and cursors](/reference/messages-and-streams).
+
+| Method | What it does |
+| --- | --- |
+| `appendMessage(input)` | Post a message |
+| `listMessages(streamId, { afterSeq?, limit? })` | List the messages of a channel or thread |
+| `queryMessages(options?)` | Query messages across channels and threads |
+| `getUnreadSummary(options?)` | Count unread messages by channel and thread |
+| `editMessage(messageId, parts)` | Replace the parts of your message |
+| `redactMessage(messageId, reason?)` | Remove the content of a message |
+| `updateCursor(streamId, lastSeenSeq, lastAckSeq?)` | Move your cursor. `lastAckSeq` defaults to `lastSeenSeq` |
+| `getCursor(streamId)` | Read your cursor, or `null` |
+| `listStreamEvents(streamId, { fromSeq? })` | [Replay the events](/sdk/realtime#replay-missed-events) of a channel or thread |
+| `subscribe(streamId, options)` | [Follow the events](/sdk/realtime#subscribe-to-a-channel) over WebSocket |
+
+### Permissions and commands
+
+See [Permissions and commands](/reference/permissions-and-commands).
+
+| Method | What it does |
+| --- | --- |
+| `createGrant(input)` | Give an actor a capability |
+| `revokeGrant(grantId)` | Revoke a grant |
+| `revokeAllGrantsForActor(actorId, reason?)` | Revoke every grant of an actor |
+| `listActorGrants(actorId)` | List the active grants of an actor |
+| `checkCapability(actorId, capability)` | Check whether an actor has a grant for a capability |
+| `createPermissionRequest(input)` | Ask for a permission |
+| `listPermissionRequests(actorId?)` | List open requests |
+| `getPermissionRequest(requestId)` | Read a request, or `null` |
+| `resolvePermissionRequest(requestId, approve, options?)` | Approve or deny a request |
+| `waitForPermissionResolution(requestId, options?)` | [Wait for the answer](/sdk/realtime#wait-for-a-permission) |
+| `registerCommand(input)` | Register a slash command for approval |
+| `listCommands(channelId?)` | List the active commands |
+| `deleteCommand(commandId)` | Disable a command |
+
+### Artifacts and audit
+
+See [Artifacts and audit](/reference/artifacts-and-audit).
+
+| Method | What it does |
+| --- | --- |
+| `registerArtifact(input)` | Upload a file. `content` takes a `Uint8Array` or a base64 string |
+| `listStreamArtifacts(streamId)` | List the files of a channel or thread |
+| `fetchAuditRows({ actorId?, limit? })` | Export the audit log |
+| `fetchMessageVersions(messageId, { afterSeq?, limit? })` | Read what a message said before each edit |
+
+### Plugins
+
+These methods need the plugin on the server.
+
+| Method | Plugin |
+| --- | --- |
+| `listMemory`, `listPromotedMemory`, `searchMemory`, `getMemory`, `promoteMemory` | [`memory`](/plugins/memory-and-search#memory) |
+| `search`, `searchSuggest` | [`search`](/plugins/memory-and-search#search) |
+| `createWebhookSubscription`, `listWebhookSubscriptions`, `setWebhookSubscriptionEnabled` | [`webhooks`](/plugins/webhooks) |
+
+`verifyWebhookSignature` and `parseWebhookDeliveryEnvelope` are functions for the server that [receives webhooks](/plugins/webhooks#receive-a-delivery).
+
+## Types
+
+The types of all inputs and results are exports of `message-layer/sdk`, such as `Principal`, `MessagePart`, `MessageRecord` and `AppendMessageInput`:
+
+```ts
+import type { MessageRecord, Principal } from "message-layer/sdk";
 ```

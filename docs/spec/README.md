@@ -36,7 +36,7 @@ Non-goals:
 
 ### Client SDK
 
-- [../sdk.md](../sdk.md) — TypeScript `MessageLayerClient` reference
+- [message-layer.dev/sdk](https://message-layer.dev/sdk) — TypeScript `MessageLayerClient` reference
 
 ## Versioning
 

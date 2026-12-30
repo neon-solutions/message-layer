@@ -1,51 +1,105 @@
 ---
-title: WebSocket protocol
-description: Realtime stream subscriptions over GET /v1/ws with query or token authentication, durable SQL replay and live JSON event frames.
+title: WebSocket
+description: Subscribe to a channel or a thread over GET /v1/ws, catch up on past events and get new ones as they happen.
 ---
 
-Enable the `websocket` plugin to mount `GET /v1/ws` (configurable via `path`) on the HTTP server.
+`GET /v1/ws` sends the events of a stream as they happen, after the ones you missed. The server needs the `websocket` plugin.
 
-## Connecting and authenticating
+## Subscribe
 
-Supply the principal through one of three mechanisms on upgrade:
+<CodeGroup>
 
-1. `x-principal` HTTP header (trusted backend Node.js clients such as `ws`)
-2. `?principal=<url-encoded-json>` query parameter (trusted local development only; self-asserted with no signature check)
-3. `?token=<hs256-jwt>` when `principal-token-auth` is paired with `api-key-header-auth` (`strict: true`) (browsers and untrusted clients)
-
-When `api-key-header-auth` is enabled without `principal-token-auth`, the upgrade check reads only the configured HTTP header (`x-api-key`), not query parameters. Browsers cannot set custom upgrade headers, so pair `api-key-header-auth` with `principal-token-auth` and connect with `?token=<hs256-jwt>`.
-
-## Client-to-server frames
-
-Every frame is a UTF-8 JSON object:
-
-```json
-{ "type": "subscribe", "streamId": "chn_01", "streamType": "channel", "fromSeq": 0 }
+```bash CLI
+npx message-layer events watch chn_01 --from-seq 7
 ```
 
-| `type` | Fields | Behavior |
+```ts SDK
+const subscription = client.subscribe("chn_01", {
+  fromSeq: 7,
+  onEvent: (event) => console.log(event.type, event.payload),
+  onError: (error) => console.error(error),
+  onClose: () => console.log("closed"),
+});
+
+subscription.close();
+```
+
+```js WebSocket
+const socket = new WebSocket(`wss://messages.example.com/v1/ws?token=${token}`);
+
+socket.addEventListener("open", () => {
+  socket.send(JSON.stringify({ type: "subscribe", streamId: "chn_01", fromSeq: 7 }));
+});
+
+socket.addEventListener("message", ({ data }) => {
+  const frame = JSON.parse(data);
+
+  if (frame.type === "event") console.log(frame.event.type, frame.event.payload);
+});
+```
+
+</CodeGroup>
+
+For a thread, pass `--stream-type thread` or `streamType: "thread"`. The SDK doesn't reconnect. When `onClose` runs, subscribe again [from where you were](#catch-up-and-reconnect).
+
+## Authenticate
+
+| Caller | How |
+| --- | --- |
+| Your own backend | The `x-principal` header, and the API key header if the server needs one |
+| A browser | `?token=`, a short-lived token of the [`principal-token-auth` plugin](/plugins/auth-and-ops) |
+| Local development | `?principal=`, the principal as URL-encoded JSON. The server trusts it as it is |
+
+An [API key](/reference#api-key) counts only as a header. The CLI sends it that way. `subscribe` of the Promise SDK sends it as a query parameter, which such a server refuses, so use the [Effect client](/sdk/effect) or the CLI there.
+
+## Frames you send
+
+| `type` | Fields | What it does |
 | --- | --- | --- |
-| `subscribe` | `streamId: string`, `streamType?: "channel" \| "thread"`, `fromSeq?: number` | Checks stream privacy, replays up to 200 durable events with non-null `streamSeq > fromSeq` from SQL, then streams live events from the in-process `EventBus` |
-| `unsubscribe` | `streamId: string` | Stops live forwarding for `streamId` and replies with `unsubscribed`, after any replay in progress |
-| `ping` | none | Replies with `{ "type": "pong" }` |
+| `subscribe` | `streamId`, `streamType`, `fromSeq` | Sends the events after `fromSeq`, 0 by default, and then new ones. One connection can subscribe to many streams |
+| `unsubscribe` | `streamId` | Stops the events of a stream |
+| `ping` | none | Returns `pong` |
 
-## Server-to-client frames
+## Frames you receive
 
-| `type` | Shape | When sent |
+| `type` | Fields | When |
 | --- | --- | --- |
-| `welcome` | `{ "type": "welcome", "actorId": "...", "orgId": "..." }` | Immediately after a valid upgrade |
-| `subscribed` | `{ "type": "subscribed", "streamId": "...", "lastSeq": 42 }` | After durable replay completes and live forwarding is active |
-| `unsubscribed` | `{ "type": "unsubscribed", "streamId": "..." }` | After `unsubscribe` or when a live subscription loses stream read access |
-| `event` | `{ "type": "event", "event": { "orgId", "streamId", "type", "payload", "streamSeq", "createdAt" } }` | For each replayed or live stream event |
-| `pong` | `{ "type": "pong" }` | In response to `ping` |
-| `error` | `{ "type": "error", "error": "...", "code"?: "PERMISSION_DENIED" \| "NOT_FOUND" }` | On malformed frames or private stream access denials |
+| `welcome` | `actorId`, `orgId` | You connected |
+| `event` | `event` | Something happened in the stream |
+| `subscribed` | `streamId`, `lastSeq` | You have the past events, up to `lastSeq` |
+| `unsubscribed` | `streamId` | You unsubscribed or lost access to the stream |
+| `error` | `error`, `code`, `streamId` | A frame was invalid, or you can't read the stream. The connection stays open. `code` and `streamId` can be missing |
+| `pong` | none | You sent a `ping` |
 
-## Delivery semantics
+```json An event frame
+{
+  "type": "event",
+  "event": {
+    "type": "message.appended",
+    "orgId": "org_01",
+    "streamId": "chn_01",
+    "streamSeq": 8,
+    "payload": {
+      "orgId": "org_01",
+      "streamId": "chn_01",
+      "streamType": "channel",
+      "streamSeq": 8,
+      "messageId": "msg_08",
+      "actorId": "act_01",
+      "partCount": 1,
+      "createdAt": "2026-06-15T18:07:00.000Z"
+    },
+    "createdAt": "2026-06-15T18:07:00.000Z"
+  }
+}
+```
 
-- Live events follow the replay in the order they were published. An event that commits while the replay is on its way is delivered after it. So is an event without a `streamSeq`, such as `artifact.deleted`. Events without a `streamSeq` from before you subscribed are not replayed.
-- The server handles the `subscribe` and `unsubscribe` frames of one stream in the order you send them. No event of the stream follows `unsubscribed` until you subscribe again.
-- Subscribing to a private channel or thread you do not belong to emits an `error` frame with `code: "PERMISSION_DENIED"` and leaves the connection open for other streams.
-- If read access to an active subscription is revoked mid-stream, the server emits an `error` frame (`code: "PERMISSION_DENIED"`, `streamId`) followed by `unsubscribed` and drops only that subscription.
-- WebSocket replay returns up to 200 events per `subscribe` frame, plus the rest of the last position. If a client is more than 200 events behind, catch up first with `GET /v1/streams/:streamId/subscribe` (`listStreamEvents`), paging with `fromSeq: lastStreamSeq` while a page has 200 events or more, before subscribing live.
-- Stream subscriptions deliver stream-scoped events only. Org-scoped events (`permission_request.*`, `grant.*`, `command.registered`) are delivered via the `webhooks` plugin or polled over HTTP.
-- Deduplicate by event kind because `message.appended`, `mention.recorded` and `command.invoked` for one message share the same `streamSeq`: track `lastMessageSeq` strictly from processed `message.appended`, `message.edited` and `message.redacted` events and skip duplicates of those where `streamSeq <= lastMessageSeq`, deduplicate `mention.recorded` and `command.invoked` by `(streamSeq, payload.messageId, payload.partIndex)`, and always process live events where `streamSeq` is `null` (such as `cursor.updated` and `artifact.*`).
+The event names the message without its text. [List the messages](/reference/messages-and-streams#list-messages) after `streamSeq - 1` to read it. [Events and audit](/concepts/events-and-audit) lists the event types.
+
+## Catch up and reconnect
+
+- A subscription starts with up to 200 past events, plus any others at the last position. If you missed more, first page through [the events of the stream](/reference/messages-and-streams#list-the-events-of-a-stream).
+- Events of one message share a `streamSeq`: `message.appended`, `mention.recorded` and `command.invoked`. Save a position only after you have handled all of its events. To be safe, reconnect from one before it and skip what you have handled.
+- To recognize an event you had before, compare `type`, `streamSeq` and `payload.partIndex`.
+- Some events have no position, such as `cursor.updated` and `artifact.registered`. Their `streamSeq` is `null`, and you get them only while you are connected.
+- Permission requests, grants and slash command registrations belong to the org and don't reach a subscription. Get them with [webhooks](/plugins/webhooks) or [MCP events](/reference/mcp#events).

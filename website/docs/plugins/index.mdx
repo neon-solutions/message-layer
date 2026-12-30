@@ -1,77 +1,107 @@
 ---
-title: Plugin system
-description: Extend message-layer with custom HTTP routes, SQL schema migrations, fetch middleware, domain event subscribers and built-in plugins.
+title: Plugins
+description: Turn on the built-in plugins of a server, or write one with its own routes, tables and event handlers.
 sidebar:
   label: Overview
 ---
 
-Plugins add routes, middleware, derived tables and event consumers without expanding the core service. You can register plugins in three ways:
+The core stores orgs, channels, messages, permissions, artifacts and the audit log. Everything else is a plugin, and a server starts without any.
 
-1. **Programmatically** by importing plugin factories and passing them in `startServer({ config: { ...defaultServerConfig(), plugins: [...] } })`.
-2. **By name** via the `PLUGINS` environment variable (`PLUGINS=request-logging,websocket,webhooks`).
-3. **As JSON descriptors** in `MESSAGE_LAYER_CONFIG` (`{"plugins":[{"name":"health-meta","options":{"version":"1.0.0"}}]}`).
+| Plugin | What it does |
+| --- | --- |
+| [`websocket`](/plugins/auth-and-ops#websocket) | Sends events to connected clients as they happen |
+| [`api-key-header-auth`](/plugins/auth-and-ops#api-key-header-auth) | Requires a shared secret on every API route |
+| [`principal-token-auth`](/plugins/auth-and-ops#principal-token-auth) | Lets browsers sign in with short-lived tokens |
+| [`request-logging`](/plugins/auth-and-ops#request-logging) | Logs each HTTP request |
+| [`event-logger`](/plugins/auth-and-ops#event-logger) | Logs each event |
+| [`health-meta`](/plugins/auth-and-ops#health-meta) | Adds a route with the version and the active plugins |
+| [`webhooks`](/plugins/webhooks) | Sends events to a URL |
+| [`memory`](/plugins/memory-and-search#memory) | Derives short facts from messages |
+| [`search`](/plugins/memory-and-search#search) | Finds messages, people and channels by keyword and by meaning |
+| [`durable-streams`](/plugins/streams-and-integrations#durable-streams) | Streams an agent's output in chunks before it becomes a message |
+| [`durable-streams-storage`](/plugins/streams-and-integrations#durable-streams-storage) | The same, with the chunks in object storage |
+| [`neon-durable-streams`](/plugins/streams-and-integrations#neon-durable-streams) | Serves events through Neon Durable Streams |
+| [`connect`](/plugins/streams-and-integrations#connect) | Shares a channel with another message-layer server |
+| [`telegram-bridge`](/plugins/streams-and-integrations#telegram-bridge) | Connects a Telegram chat to a channel |
 
-## Plugin lifecycle
+## Turn on a plugin
 
-A plugin implements `ServerPlugin`:
+In code, import the plugin and add it to `plugins`:
 
-```typescript
-type ServerPlugin = {
-  readonly name: string;
-  readonly schemaSql?: PluginSchemaDef | readonly PluginSchemaDef[];
-  readonly setup?: (ctx: PluginRuntimeContext) => void | Promise<void>;
-  readonly registerRoutes?: (ctx: PluginRuntimeContext) => void | Promise<void>;
-  readonly onEvent?: (event: DomainEvent, ctx: PluginRuntimeContext) => void | Promise<void>;
-  readonly onServerBound?: (server: HttpServer) => void | Promise<void>;
-  readonly dispose?: () => void | Promise<void>;
-};
+```ts server.ts
+import { defaultServerConfig, startServer } from "message-layer";
+import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
+import { websocketPlugin } from "message-layer/plugins/websocket";
+
+await startServer({
+  config: {
+    ...defaultServerConfig(),
+    plugins: [requestLoggingPlugin(), websocketPlugin()],
+  },
+});
 ```
 
-At startup, `message-layer` executes hooks in declaration order:
+When you run the built server, name the plugins in an environment variable. `PLUGINS` uses the default options, and `MESSAGE_LAYER_CONFIG` takes options:
 
-1. `schemaSql` statements apply plugin-owned tables against the active `SqlDatabase`.
-2. `onEvent` handlers subscribe to `ctx.bus`.
-3. `setup(ctx)` runs (subscribe manually, attach `ctx.wrapFetch` middleware or initialize internal state).
-4. `registerRoutes(ctx)` mounts additional HTTP routes on `ctx.app`.
-5. `onServerBound(server)` runs after Node's `http.Server` binds a port (used by WebSocket and upgrade-level auth plugins).
-6. `dispose()` runs on `server.close()`.
+```bash
+PLUGINS=request-logging,websocket
 
-### `PluginRuntimeContext`
+MESSAGE_LAYER_CONFIG='{"plugins":["websocket",{"name":"health-meta","options":{"version":"42"}}]}'
+```
 
-| Field | Type | Purpose |
-| --- | --- | --- |
-| `app` | `MessageLayerHttpApp` | Effect HTTP application where plugins register routes |
-| `db` | `SqlDatabase` | SQL database handle for plugin-owned tables |
-| `service` | `MessageLayerService` | Core service (use this for privacy checks and audited core transitions) |
-| `bus` | `EventBus` | Shared in-process domain event bus |
-| `config` | `ServerConfig` | Resolved server configuration |
-| `logger` | `(message: string) => void` | Server logger |
-| `env` | `NodeJS.ProcessEnv` | Startup environment variables |
-| `wrapFetch` | `(wrapper: FetchWrapper) => void` | Inject HTTP middleware around `app.fetch` (applied in declaration order) |
+Plugins start in the order of the list. `memory` and `search` take their options only in code.
 
-## Writing a custom plugin
+## Write a plugin
 
-```typescript
+A plugin is an object with a name and any of these hooks:
+
+```ts
 import type { ServerPlugin } from "message-layer";
 
 export function metricsPlugin(): ServerPlugin {
-  let appendedCount = 0;
+  let messages = 0;
 
   return {
     name: "metrics",
     onEvent(event) {
-      if (event.type === "message.appended") {
-        appendedCount += 1;
-      }
+      if (event.type === "message.appended") messages += 1;
     },
     registerRoutes(ctx) {
-      ctx.app.get("/metrics/messages", (c) => c.json({ appendedCount }));
+      ctx.app.get("/metrics", (c) => c.json({ messages }));
     },
   };
 }
 ```
 
-Pass `metricsPlugin()` inside `startServer({ config: { ...defaultServerConfig(), plugins: [metricsPlugin()] } })`. Plugins must never mutate core SQL tables directly; delegate read privacy to `ctx.service.assertCanReadStream` so private channels stay isolated. Check a capability with `hasGrant`, which looks at the principal's scopes and at the resource a grant is for:
+| Hook | When it runs |
+| --- | --- |
+| `schemaSql` | First. SQL statements that create the plugin's own tables |
+| `onEvent(event, ctx)` | After an [event](/concepts/events-and-audit) is committed |
+| `setup(ctx)` | At startup, before the routes |
+| `registerRoutes(ctx)` | At startup, to add routes to `ctx.app` |
+| `onServerBound(server)` | When the Node.js HTTP server listens |
+| `dispose()` | When the server closes |
+
+`ctx` has:
+
+| Field | Description |
+| --- | --- |
+| `app` | The HTTP app. `get`, `post`, `patch`, `delete` and `all` add routes |
+| `db` | The database, for the plugin's own tables |
+| `service` | The core service, for permission checks and for everything that writes core data |
+| `bus` | The event bus, to subscribe by hand |
+| `config`, `env`, `logger` | The server's configuration, environment variables and log |
+| `wrapFetch(wrapper)` | Adds middleware around every request. The last one added runs first |
+
+### Check access in a plugin
+
+Leave the core tables to `ctx.service`, which checks permissions and writes the audit log. Before you return anything that came from a channel or thread, check that the principal can read it:
+
+```ts
+await ctx.service.assertCanReadStream(principal, streamId);
+```
+
+To require a capability of your own, use `hasGrant`. It looks at the scopes of the principal and at grants for that resource:
 
 ```ts
 const allowed = await ctx.service.hasGrant({
@@ -81,13 +111,3 @@ const allowed = await ctx.service.hasGrant({
   resourceId: principal.orgId,
 });
 ```
-
-`checkGrant(orgId, actorId, capability)` finds a grant for any resource, so a grant for one channel passes too.
-
-## Built-in plugin catalog
-
-| Category | Page | Plugins |
-| --- | --- | --- |
-| Auth, realtime and ops | [Auth and ops](/plugins/auth-and-ops) | `api-key-header-auth`, `principal-token-auth`, `websocket`, `request-logging`, `health-meta`, `event-logger` |
-| Derived knowledge | [Memory and search](/plugins/memory-and-search) | `memory`, `search` |
-| Streaming and bridges | [Streams and integrations](/plugins/streams-and-integrations) | `durable-streams`, `durable-streams-storage`, `neon-durable-streams`, `webhooks`, `connect`, `telegram-bridge`, Generative UI |

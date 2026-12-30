@@ -76,7 +76,7 @@ connect.stop();         // on shutdown, before the database closes
 
 `createConnect` also takes `maxArtifactBytes`, `timeoutMs` and `retryIntervalMs` from the table above and a `logger`. Set `retryIntervalMs` to how often you call `retry`.
 
-`flush` never rejects. A failure is logged, shown in `status()` and retried by the next `flush`. `lastError` stays after the connection recovers; everything was delivered when `pendingStreams` is 0.
+`flush` never rejects. A failure is logged, shown in `status()` and retried by the next `flush`. `lastError` stays after the connection recovers. When `pendingStreams` is 0, every message was delivered or rejected, and `rejectedMessages` counts the rejected ones.
 
 Received attachments go to the service's storage adapter. `MessageLayer` keeps files in memory unless you pass one, so a serverless host needs durable storage such as `S3StorageAdapter`:
 

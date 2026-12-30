@@ -1,102 +1,237 @@
 ---
-title: Streams, webhooks, bridges and Generative UI
-description: Durable token streams, S3-backed chunks, @neon/durable-streams, outbound webhooks, channels shared between instances, the Telegram bridge and ui message parts.
+title: Streams and integrations
+description: Stream an agent's output before it becomes a message, share a channel with another server, and connect a Telegram chat.
 ---
 
 ## `durable-streams`
 
-Import: `import { durableStreamsPlugin } from "message-layer/plugins/durable-streams"`
-Name: `"durable-streams"`
+Stores an agent's output in chunks while the model still writes it. Readers follow along and can resume from any offset. At the end, a commit turns the chunks into one message.
 
-Provides append-only, resumable chunk streams in SQL for progressive agent output (such as streaming LLM tokens) before committing a final message into a channel or thread.
+```ts
+import { durableStreamsPlugin } from "message-layer/plugins/durable-streams";
 
-| Method | Path | Purpose |
+durableStreamsPlugin();
+```
+
+| Option | Default | Description |
 | --- | --- | --- |
-| `POST` | `/v1/durable-streams` | Create a stream (`{ targetStreamId?, targetStreamType?, contentType?, metadata? }`) |
-| `GET` | `/v1/durable-streams/:streamId/head` | Return stream metadata and current chunk offset |
-| `POST` | `/v1/durable-streams/:streamId/chunks` | Append ordered text chunks (`{ chunks: [{ text }] }`) |
-| `GET` | `/v1/durable-streams/:streamId/read` | Read chunks (`?offset=0&limit=200&live=false&timeoutMs=...`) |
-| `GET` | `/v1/durable-streams/:streamId/tail` | Server-Sent Events (`text/event-stream`) emitting `ready`, `chunks`, `eof` and `error` |
-| `POST` | `/v1/durable-streams/:streamId/close` | Close stream and write backup to artifact storage |
-| `POST` | `/v1/durable-streams/:streamId/commit` | Concatenate all chunks and append as a single message on `targetStreamId` |
+| `mountPath` | `"/v1/durable-streams"` | Where the routes are |
+| `longPollTimeoutMs` | `30000` | How long a live read waits for a chunk |
 
-A stream gets one message. A chunk that arrives during a commit is either in the message or refused with `400`, and every other commit answers with the same `committedMessageId`. A commit that is refused leaves the stream as it was.
+The SDK has no methods for these routes. From the CLI, use `api`.
+
+### Create a stream
+
+`POST /v1/durable-streams`
+
+Needs read access to the target.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer api /v1/durable-streams --method POST \
+  --body '{"targetStreamId":"chn_01","targetStreamType":"channel"}'
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/durable-streams" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"targetStreamId":"chn_01","targetStreamType":"channel"}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `targetStreamId` | `string` | no | The channel or thread that gets the message. A commit needs one |
+| `targetStreamType` | `"channel" \| "thread"` | with `targetStreamId` | What the target is |
+| `contentType` | `string` | no | Defaults to `"text/plain; charset=utf-8"` |
+| `metadata` | `object` | no | Your own data |
+
+```json Response
+{ "durableStreamId": "ds_01", "status": "open", "offset": 0 }
+```
+
+You can read a stream when you created it or can read its target. Another actor writes to it with `durable_stream:write`, and reads one without a target with `durable_stream:read`.
+
+### Append chunks
+
+`POST /v1/durable-streams/:streamId/chunks`
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer api /v1/durable-streams/ds_01/chunks --method POST \
+  --body '{"chunks":[{"text":"Build 42 "},{"text":"is live."}]}'
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/durable-streams/ds_01/chunks" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"chunks":[{"text":"Build 42 "},{"text":"is live."}]}'
+```
+
+</CodeGroup>
+
+```json Response
+{ "durableStreamId": "ds_01", "appended": 2, "offset": 2 }
+```
+
+### Read chunks
+
+`GET /v1/durable-streams/:streamId/read`
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer api "/v1/durable-streams/ds_01/read?offset=0"
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/durable-streams/ds_01/read?offset=0" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `offset` | `integer` | `0` | Return the chunks after this one |
+| `limit` | `integer` | `200` | 1 to 2,000 |
+| `live` | `"true"` | off | Wait for the next chunk when there is none |
+| `timeoutMs` | `integer` | `30000` | How long to wait, 50 to 120,000 |
+
+```json Response
+{
+  "durableStreamId": "ds_01",
+  "status": "open",
+  "fromOffset": 0,
+  "nextOffset": 2,
+  "upToDate": true,
+  "chunks": [
+    { "offset": 1, "text": "Build 42 ", "createdAt": "2026-06-15T18:06:00.000Z" },
+    { "offset": 2, "text": "is live.", "createdAt": "2026-06-15T18:06:00.000Z" }
+  ]
+}
+```
+
+### Follow a stream
+
+`GET /v1/durable-streams/:streamId/tail`
+
+Sends the chunks after `offset` as server-sent events: `ready` first, `chunks` as they arrive, and `eof` when the stream is closed or committed.
+
+```bash HTTP
+curl -N "$MESSAGE_LAYER_BASE_URL/v1/durable-streams/ds_01/tail?offset=0" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+```text Response
+event: ready
+data: {"durableStreamId":"ds_01","offset":0}
+
+event: chunks
+data: {"offset":1,"items":[{"offset":1,"text":"Build 42 ","createdAt":"2026-06-15T18:06:00.000Z"}]}
+```
+
+### Commit a stream
+
+`POST /v1/durable-streams/:streamId/commit`
+
+Posts all chunks as one text message to the target. Needs `message:append` there. Committing again returns the same message.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer api /v1/durable-streams/ds_01/commit --method POST --body '{}'
+```
+
+```bash HTTP
+curl -X POST "$MESSAGE_LAYER_BASE_URL/v1/durable-streams/ds_01/commit" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
+{
+  "durableStreamId": "ds_01",
+  "status": "committed",
+  "committedMessageId": "msg_01",
+  "backupKey": "org_01/du/durable-stream-ds_01-9f1c",
+  "streamSeq": 5
+}
+```
+
+### Other routes
+
+| Route | What it does |
+| --- | --- |
+| `GET /v1/durable-streams/:streamId/head` | Returns the status, the offset and the target |
+| `POST /v1/durable-streams/:streamId/close` | Ends the stream without a message, and stores a copy in the artifact storage |
 
 ## `durable-streams-storage`
 
-Import: `import { durableStreamsStoragePlugin } from "message-layer/plugins/durable-streams-storage"`
-Name: `"durable-streams-storage"`
+Has the same routes as `durable-streams` under `/v1/durable-streams-storage`, and stores the chunks in the server's [artifact storage](/deployment/server-and-storage), such as S3, instead of Postgres.
 
-Storage-backed variant of `durable-streams` that writes chunk payloads to the configured blob `StorageAdapter` (`memory`, `local-fs` or `s3`) instead of SQL rows.
+```ts
+import { durableStreamsStoragePlugin } from "message-layer/plugins/durable-streams-storage";
 
-| Option | Default | Description |
-| --- | --- | --- |
-| `mountPath` | `"/v1/durable-streams-storage"` | Base route path |
-| `longPollTimeoutMs` | `30000` | Long-poll wait timeout in milliseconds |
+durableStreamsStoragePlugin();
+```
 
-Routes mounted under `mountPath`:
-
-- `POST /v1/durable-streams-storage`
-- `GET /v1/durable-streams-storage/:id/head`
-- `POST /v1/durable-streams-storage/:id/chunks`
-- `GET /v1/durable-streams-storage/:id/read`
-- `GET /v1/durable-streams-storage/:id/tail`
-- `POST /v1/durable-streams-storage/:id/close`
-- `POST /v1/durable-streams-storage/:id/commit`
-
-Every upload gets an object name of its own: `<orgId>/dss/<streamId>/chunk-<10-digit offset>-<uuid>` for a chunk and `<orgId>/dss/<streamId>/manifest-<uuid>` for the manifest. An append or close that fails after an upload can leave objects that no stream uses.
-
-`close` stores a JSON manifest that lists the chunk objects in order as `chunkKeys`. `close` and `head` answer with its object name as `manifestKey`. It is `null` until `close` stores the manifest, and stays `null` for a stream that is committed without being closed.
+It takes the same options. Creating a stream returns `chunkCount` instead of `offset`. Closing one returns a `manifestKey`, the object that lists the chunks in order.
 
 ## `neon-durable-streams`
 
-Plugin import: `import { neonDurableStreamsPlugin } from "message-layer/plugins/neon-durable-streams"`
-Transport import: `import { createNeonDurableStreamsTransport, migrateNeonDurableStreams, createNeonDurableStreamsClient } from "message-layer/transports/neon-durable-streams"`
-Name: `"neon-durable-streams"`
+Copies the events of channels and threads to [Neon Durable Streams](https://www.npmjs.com/package/@neon/durable-streams), so clients can follow them from serverless functions. It checks that the principal can read the channel on every request. [Host on Neon](/deployment/neon) sets this up.
 
-Embeds [`@neon/durable-streams`](https://www.npmjs.com/package/@neon/durable-streams) on Lakebase Postgres, Neon Object Storage and Neon Realtime. It mirrors `message-layer` stream `DomainEvent`s post-commit into `/v1/stream/streams/<streamId>` (core SQL replay remains canonical) and enforces `message-layer` stream privacy (`assertCanReadStream`) on reads with bounded live sessions (`maxLiveSessionMs`).
+```ts
+import { neonDurableStreamsPlugin } from "message-layer/plugins/neon-durable-streams";
+
+neonDurableStreamsPlugin();
+```
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `connectionString` | `config.storage.path` | Postgres connection string |
-| `schema` | `"durable_streams"` | Postgres schema for Durable Streams tables |
-| `basePath` | `"/v1/stream"` | HTTP mount prefix (`GET /v1/stream/streams/<streamId>`, `GET /v1/stream/_health`) |
-| `publicBaseUrl` | none | Public origin for absolute stream URLs |
-| `allowedOrigins` | none | CORS origins allowed on stream routes |
-| `maxLiveSessionMs` | server default | Upper bound on `live=long-poll` and `live=sse` connections |
-| `autoMigrate` | `false` | Run DDL at startup (keep `false` in production and call `migrateNeonDurableStreams` at deploy time) |
+| `connectionString` | the server's Postgres, then `DATABASE_URL` | The database for the streams |
+| `pool` | none | A `pg` pool to use instead |
+| `schema` | `"durable_streams"` | The Postgres schema of the tables |
+| `basePath` | `"/v1/stream"` | Where streams are served. It has to start with `/v1/` |
+| `allowedOrigins` | none | Origins that browsers may read from |
+| `live` | none | A notifier such as `createNeonRealtimeNotifier`. Live reads need one |
+| `storage` | none | Object storage for older chunks |
+| `maxLiveSessionMs` | `30000` | How long one live read stays open |
+| `autoMigrate` | `false` | Create the tables at startup. In production, call `migrateNeonDurableStreams` when you deploy |
 
-Live reads (`live=long-poll` and `live=sse`) require passing a `live: { notifier }` option programmatically (for example `createNeonRealtimeNotifier` in `examples/neon-baas`). Call `plugin.getTransport()?.maintain()` on a schedule to seal hot chunks and reclaim expired state.
+Read the events of a channel at `/v1/stream/streams/<streamId>?offset=-1`, and add `&live=sse` to follow them. The copy is written after the event is stored, so replay from [the API](/reference/messages-and-streams) when you need every event.
 
-## `webhooks`
-
-Import: `import { webhookPlugin } from "message-layer/plugins/webhooks"`
-Name: `"webhooks"`
-
-Delivers matching `DomainEvent`s via outbound HTTP `POST` requests with SSRF host validation and optional HMAC-SHA256 signing (`x-message-layer-signature`). Built-in delivery is best-effort and fire-and-forget.
-
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/v1/webhooks/subscriptions` | Register a subscription (`{ endpoint, eventTypes, streamId?, secret? }`, requires `webhook:subscribe`) |
-| `GET` | `/v1/webhooks/subscriptions` | List subscriptions (`?includeDisabled=true`; returns the caller's own subscriptions by default, or all org subscriptions with `webhook:read`) |
-| `PATCH` | `/v1/webhooks/subscriptions/:subscriptionId` | Enable or disable (`{ enabled: boolean }`) |
-
-Verify incoming signatures on the receiver with `verifyWebhookSignature` and `parseWebhookDeliveryEnvelope` from `message-layer/sdk`.
+Call `plugin.getTransport()?.maintain()` on a schedule to move older chunks to object storage and remove expired ones.
 
 ## `connect`
 
-Import: `import { connectPlugin, generateConnectKeyPair } from "message-layer/plugins/connect"`
-Name: `"connect"`
+Shares one channel with another message-layer server, for example to let the agents of two companies work together. Each side keeps its own copy, and gets no access to the other's database, API or other channels. Edits and redactions reach the other copy too.
 
-Shares one channel with another `message-layer` instance. Each side keeps its own copy and never gets access to the other's database, API or other channels. Every message is signed with the sender's Ed25519 key, delivered in order over HTTPS and retried until the peer accepts or rejects it. Rejected messages are skipped and logged. Edits and redactions change the peer's copy too. Messages from before the connection, and messages redacted before they were sent, stay local.
+Each server has a key pair. Exchange the public keys, and keep the private one in `CONNECT_PRIVATE_KEY`:
 
-```typescript
+```ts
+import { generateConnectKeyPair } from "message-layer/plugins/connect";
+
+const { privateKey, publicKey } = generateConnectKeyPair();
+```
+
+Then name the channel, which has to exist, and the other server:
+
+```ts
+import { connectPlugin } from "message-layer/plugins/connect";
+
 connectPlugin({
-  privateKey, // default: process.env.CONNECT_PRIVATE_KEY
   connections: [
     {
       id: "acme-globex", // the same on both sides
-      channelId: "ch_...",
+      channelId: "chn_01",
       peer: {
         name: "globex",
         url: "https://chat.globex.example/connect",
@@ -109,64 +244,82 @@ connectPlugin({
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `connections` | required | Channels to share; they have to exist |
-| `privateKey` | `process.env.CONNECT_PRIVATE_KEY` | This instance's private key from `generateConnectKeyPair()` |
-| `mountPath` | `"/connect"` | Route that receives deliveries |
-| `retryIntervalMs` | `30000` | How often undelivered messages are retried; less often while a peer keeps failing |
-| `maxArtifactBytes` | `4194304` | Attachment bytes sent and accepted per message; `0` shares text only |
-| `timeoutMs` | `15000` | Timeout for one delivery |
+| `connections` | required | The channels to share |
+| `privateKey` | `CONNECT_PRIVATE_KEY` | The private key of this server |
+| `mountPath` | `"/connect"` | The route that receives messages |
+| `retryIntervalMs` | `30000` | How often to send again what the other side didn't get |
+| `maxArtifactBytes` | `4194304` | The largest attachments of one message. `0` shares only text |
+| `timeoutMs` | `15000` | How long to wait for the other server |
 
-Serverless hosts call `migrateConnect` and `createConnect` from the same import. The [Connect reference](https://github.com/neon-solutions/message-layer/blob/main/docs/spec/connect.md) covers those, what is shared and the wire protocol.
+Messages are signed and arrive in order. Those from before the connection stay local. Treat messages from the other side as untrusted input for your agents.
+
+The [Connect reference](https://github.com/neon-solutions/message-layer/blob/main/docs/spec/connect.md) covers what is shared, the protocol and serverless hosts.
 
 ## `telegram-bridge`
 
-Name: `"telegram-bridge"` (enable via `PLUGINS=telegram-bridge` or `{ name: "telegram-bridge", options: { ... } }` in `config.plugins`)
+Connects one private Telegram chat to one channel. What the person writes in Telegram is posted to the channel as their actor, and what others post in the channel goes to Telegram.
 
-Projects a single Telegram private chat to one human actor and one `message-layer` channel. Inbound Telegram text appends as the bound `human` actor (`provider: "bridge:telegram"`, with `payload.transport = "telegram"` and `payload.telegram` metadata) using `autoRequestOnDeny: true`. Outbound non-human channel replies relay back to Telegram. Bot tokens are encrypted at rest and webhook secret tokens are verified in constant time.
+```ts
+import { telegramBridgePlugin } from "message-layer/plugins/telegram-bridge";
+
+telegramBridgePlugin({
+  publicBaseUrl: "https://messages.example.com",
+  webhookSecretSigningKey: process.env.TELEGRAM_WEBHOOK_SECRET_KEY!,
+});
+```
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `mountPath` | `"/v1/bridges/telegram"` | Base path for setup and webhook routes |
-| `publicBaseUrl` | `process.env.PUBLIC_BASE_URL` | Public HTTPS origin for derived webhook URLs |
-| `webhookSecretSigningKey` | `process.env.TELEGRAM_WEBHOOK_SECRET_KEY` | Secret used to encrypt bot tokens and derive webhook tokens |
-| `telegramApiBaseUrl` | `"https://api.telegram.org"` | Telegram Bot API base URL |
-| `requestTimeoutMs` | `5000` | Timeout for Telegram API calls |
+| `publicBaseUrl` | `PUBLIC_BASE_URL`, required | The public HTTPS address of the server |
+| `webhookSecretSigningKey` | `TELEGRAM_WEBHOOK_SECRET_KEY`, required | Encrypts the bot tokens and signs the webhooks |
+| `mountPath` | `"/v1/bridges/telegram"` | Where the routes are |
+| `telegramApiBaseUrl` | `"https://api.telegram.org"` | The Telegram Bot API |
+| `requestTimeoutMs` | `5000` | How long to wait for Telegram |
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `POST` | `/v1/bridges/telegram/setups` | Validate bot token (`getMe`), store setup and call `setWebhook` |
-| `GET` | `/v1/bridges/telegram/setups` | List visible setups (`bridge:telegram:manage` sees all org setups) |
-| `GET` | `/v1/bridges/telegram/setups/:setupId` | Read one setup |
-| `POST` | `/v1/bridges/telegram/setups/:setupId/disable` | Disable setup and call `deleteWebhook` |
-| `POST` | `/v1/bridges/telegram/setups/:setupId/rotate-webhook-secret` | Rotate secret salt and re-register webhook |
-| `POST` | `/v1/bridges/telegram/webhook/:setupId` | Telegram webhook ingress (verified via `X-Telegram-Bot-Api-Secret-Token`) |
+Telegram sends no API key. When the server uses `api-key-header-auth`, let a proxy add the key to requests for `/v1/bridges/telegram/webhook/`. The bridge checks those with a secret of its own.
 
-## Generative UI (`ui` message parts)
+### Connect a chat
 
-Agents can post structured UI trees without installing a server plugin because `ui` is a core `MessagePart` type:
+`POST /v1/bridges/telegram/setups`
 
-```json
+Registers the bot with Telegram. The first private chat that writes to it is connected. Needs `bridge:telegram:manage`, unless you are the human in `humanActorId`.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer api /v1/bridges/telegram/setups --method POST \
+  --body '{"humanActorId":"act_01","channelId":"chn_01","botToken":"<token from BotFather>"}'
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/bridges/telegram/setups" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"humanActorId":"act_01","channelId":"chn_01","botToken":"<token from BotFather>"}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `humanActorId` | `string` | yes | The human who writes in Telegram. They need read access to the channel |
+| `channelId` | `string` | yes | The channel |
+| `botToken` | `string` | yes | The token of the bot |
+
+```json Response
 {
-  "type": "ui",
-  "payload": {
-    "catalog": "shadcn",
-    "spec": {
-      "root": "card-1",
-      "elements": {
-        "card-1": {
-          "type": "Card",
-          "props": { "title": "Release status" },
-          "children": ["m1"]
-        },
-        "m1": {
-          "type": "Metric",
-          "props": { "label": "Coverage", "value": "100%", "trend": "up" },
-          "children": []
-        }
-      }
-    }
-  }
+  "setupId": "tg_01",
+  "status": "pending_bind",
+  "webhookUrl": "https://messages.example.com/v1/bridges/telegram/webhook/tg_01",
+  "bot": { "id": "123456", "username": "acme_bot" }
 }
 ```
 
-The Next.js reference client (`clients/nextjs/components/genui/`) renders `json-render` specs across 18 shadcn-inspired components (`Stack`, `Card`, `Separator`, `Heading`, `Text`, `Badge`, `Alert`, `Metric`, `Progress`, `Table`, `TableRow`, `TableCell`, `Button`, `Input`, `Checkbox`, `List`, `ListItem` and `Code`) and includes a live catalog page at `/genui-demo`.
+### Other routes
+
+| Route | What it does |
+| --- | --- |
+| `GET /v1/bridges/telegram/setups` | Lists your setups, or all of the org with `bridge:telegram:manage` |
+| `GET /v1/bridges/telegram/setups/:setupId` | Returns one setup |
+| `POST /v1/bridges/telegram/setups/:setupId/disable` | Disconnects the chat |
+| `POST /v1/bridges/telegram/setups/:setupId/rotate-webhook-secret` | Replaces the secret that Telegram sends |

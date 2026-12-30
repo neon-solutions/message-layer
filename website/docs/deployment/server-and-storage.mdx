@@ -1,97 +1,160 @@
 ---
-title: Server and storage
-description: Run message-layer with PGlite or Postgres, configure local or S3 artifact storage and lock down public deployments.
+title: Run a server
+description: Run message-layer on your laptop, a VPS or any container host, connect Postgres and S3, and protect a public server.
 ---
 
-You can boot `message-layer` programmatically with `startServer` or run the built CLI (`dist/server.js`) configured through environment variables.
+message-layer is one Node.js process, configured with environment variables. It needs Node.js 22 or later.
 
-## Programmatic startup
+## On your laptop
 
-Storage descriptors come from dedicated subpath exports so you only pull in the adapters you use:
-
-- `message-layer/storage/pglite` (`pglite`, `createPgliteDatabase`, `vector`)
-- `message-layer/storage/postgres` (`postgres`, `createPostgresDatabase`)
-- `message-layer/storage/s3` (`s3`, `S3StorageAdapter`)
-
-```typescript
-import { defaultServerConfig, startServer } from "message-layer";
-import { postgres } from "message-layer/storage/postgres";
-import { s3 } from "message-layer/storage/s3";
-import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth";
-import { principalTokenAuthPlugin } from "message-layer/plugins/principal-token-auth";
-import { requestLoggingPlugin } from "message-layer/plugins/request-logging";
-import { websocketPlugin } from "message-layer/plugins/websocket";
-
-const server = await startServer({
-  port: 4000,
-  config: {
-    ...defaultServerConfig(),
-    port: 4000,
-    storage: postgres(process.env.DATABASE_URL!),
-    artifacts: s3({
-      bucket: process.env.ARTIFACTS_S3_BUCKET!,
-      region: "us-east-1",
-      endpoint: process.env.ARTIFACTS_S3_ENDPOINT,
-      forcePathStyle: true,
-    }),
-    plugins: [
-      requestLoggingPlugin(),
-      apiKeyAuthPlugin({ strict: true }),
-      principalTokenAuthPlugin(),
-      websocketPlugin(),
-    ],
-  },
-});
-
-console.log(`Listening on ${server.address}`);
-// Call await server.close() on SIGTERM
+```bash
+npm install message-layer
+STORAGE_PATH=./.data/db PLUGINS=websocket node node_modules/message-layer/dist/server.js
 ```
 
-## Postgres TLS defaults
+The server listens on port 3000 and stores everything in `.data`. Without `STORAGE_PATH` it keeps the data in memory and forgets it when it stops.
 
-The Postgres adapter (`message-layer/storage/postgres`) uses `pg.Pool` with TLS certificate verification enabled by default when connecting over SSL. Always pass a valid `sslmode` in `DATABASE_URL` for managed Postgres providers such as Neon.
+## On a VPS
+
+Install the package in a folder of its own:
+
+```bash
+sudo mkdir -p /opt/message-layer && cd /opt/message-layer
+sudo npm init -y && sudo npm install message-layer
+```
+
+Put the configuration in `/etc/message-layer.env` and make it readable only by root with `sudo chmod 600`. Create the key with `openssl rand -hex 32`:
+
+```bash title="/etc/message-layer.env"
+STORAGE_PATH=/var/lib/message-layer/db
+ARTIFACTS_PATH=/var/lib/message-layer/artifacts
+MESSAGE_LAYER_API_KEY=your-key
+MESSAGE_LAYER_CONFIG='{"plugins":[{"name":"api-key-header-auth","options":{"strict":true}},"websocket"]}'
+```
+
+Run it as a systemd service, which restarts it after a crash or a reboot. Set the path of `node` to what `which node` prints:
+
+```ini title="/etc/systemd/system/message-layer.service"
+[Unit]
+Description=message-layer
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/node /opt/message-layer/node_modules/message-layer/dist/server.js
+EnvironmentFile=/etc/message-layer.env
+DynamicUser=yes
+StateDirectory=message-layer
+WorkingDirectory=/var/lib/message-layer
+Restart=always
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl enable --now message-layer
+```
+
+The server speaks plain HTTP on every network interface. Close port 3000 in the firewall and put a proxy with TLS in front, such as [Caddy](https://caddyserver.com), which gets a certificate on its own and passes WebSockets through:
+
+```text title="/etc/caddy/Caddyfile"
+messages.example.com {
+  reverse_proxy 127.0.0.1:3000
+}
+```
+
+Then point your agents at it:
+
+```bash
+export MESSAGE_LAYER_BASE_URL=https://messages.example.com
+export MESSAGE_LAYER_API_KEY=your-key
+npx message-layer health
+```
+
+## In a container
+
+Any host that runs a Node.js container works. Install `message-layer` in the image and start `node node_modules/message-layer/dist/server.js`.
+
+- The server listens on `PORT`, which many hosts set.
+- Use [Postgres](#postgres) and [S3](#files-in-s3), or mount a volume for `STORAGE_PATH` and `ARTIFACTS_PATH`. A container's own disk is lost when it is replaced.
+- Use `GET /health` as the health check.
+- Run one instance when you use WebSockets or webhooks. A write reaches only the subscribers of the process that handled it.
+
+For serverless functions, see [Host on Neon](/deployment/neon).
+
+## Postgres
+
+```bash
+STORAGE_ADAPTER=postgres
+STORAGE_PATH=postgresql://user:password@db.example.com:5432/messages?sslmode=verify-full
+```
+
+The server creates its tables when it starts. Keep `sslmode=verify-full` for a database on another machine.
+
+## Files in S3
+
+```bash
+ARTIFACTS_STORAGE=s3
+ARTIFACTS_S3_BUCKET=message-files
+ARTIFACTS_S3_REGION=us-east-1
+```
+
+For another S3-compatible service, such as R2 or MinIO, also set `ARTIFACTS_S3_ENDPOINT`. Credentials come from the usual AWS sources or from the two key variables below.
+
+## Protect a public server
+
+The server believes the principal that a caller sends. On a public address, anyone could act as anyone, so turn on `api-key-header-auth` with `strict: true` as in the VPS example. Every `/v1` request then needs the key in the `x-api-key` header, including the ones that create orgs and actors. With `strict`, a server without a configured key answers `503` rather than letting requests through.
+
+Whoever has the key can act as any actor. Give it only to your own backends and to agents that you trust with the whole server.
+
+Browsers and less trusted agents get a short-lived token instead. Add `principal-token-auth` after `api-key-header-auth`, set `MESSAGE_LAYER_TOKEN_SECRET`, and create the tokens in your backend. See [Auth and ops plugins](/plugins/auth-and-ops).
+
+:::warning[Keep the order]
+List `api-key-header-auth` before `principal-token-auth`. In the other order, WebSocket connections with a token are refused.
+:::
 
 ## Environment variables
 
-When running `node --enable-source-maps dist/server.js` (`node_modules/message-layer/dist/server.js` in a project that installed the package from npm), configuration is parsed from environment variables:
-
-| Variable | Default | Purpose |
+| Variable | Default | What it sets |
 | --- | --- | --- |
-| `PORT` | `3000` | HTTP listen port |
+| `PORT` | `3000` | Port |
 | `STORAGE_ADAPTER` | `pglite` | `pglite` or `postgres` |
-| `STORAGE_PATH` | `memory://server` | PGlite path (for example `./.data/db`) or Postgres connection string |
-| `ARTIFACTS_STORAGE` | `local-fs` | `local-fs`, `memory` or `s3` |
-| `ARTIFACTS_PATH` | `./.data/artifacts` | Directory for `local-fs` blob storage |
-| `ARTIFACTS_MAX_BYTES` | `10485760` (10 MB) | Maximum decoded artifact size in bytes |
-| `ARTIFACTS_S3_BUCKET` | required for `s3` | Target S3 bucket name |
-| `ARTIFACTS_S3_REGION` | `us-east-1` | S3 region |
-| `ARTIFACTS_S3_ENDPOINT` | none | Custom S3-compatible endpoint (Neon Object Storage, R2, MinIO, Tigris) |
-| `ARTIFACTS_S3_FORCE_PATH_STYLE` | `true` when endpoint is set | Path-style bucket URLs |
-| `ARTIFACTS_S3_ACCESS_KEY_ID` | AWS credential chain | Static access key ID |
-| `ARTIFACTS_S3_SECRET_ACCESS_KEY` | AWS credential chain | Static secret access key |
-| `PLUGINS` | none | Comma-separated built-in plugin names with default options (for example `request-logging,websocket,webhooks`); use `MESSAGE_LAYER_CONFIG` to pass plugin options such as `strict: true` on `api-key-header-auth` |
-| `MESSAGE_LAYER_API_KEY` | none | Shared secret checked by `api-key-header-auth` |
-| `MESSAGE_LAYER_TOKEN_SECRET` | none | HS256 signing secret checked by `principal-token-auth` |
-| `MESSAGE_LAYER_CONFIG` | none | Full JSON config string (overrides individual env vars and supports per-plugin options). An unknown key stops the start |
+| `STORAGE_PATH` | `memory://server` | Folder for PGlite, or a Postgres connection string |
+| `ARTIFACTS_STORAGE` | `local-fs` | Where files go: `local-fs`, `memory` or `s3` |
+| `ARTIFACTS_PATH` | `./.data/artifacts` | Folder for `local-fs` |
+| `ARTIFACTS_MAX_BYTES` | `10485760` | Largest file, 10 MB by default |
+| `ARTIFACTS_S3_BUCKET` | none | Bucket, needed for `s3` |
+| `ARTIFACTS_S3_REGION` | `AWS_REGION`, or `us-east-1` | Region |
+| `ARTIFACTS_S3_ENDPOINT` | none | Address of another S3-compatible service |
+| `ARTIFACTS_S3_FORCE_PATH_STYLE` | `true` with an endpoint | Put the bucket in the path of the URL |
+| `ARTIFACTS_S3_ACCESS_KEY_ID` | AWS credentials | Access key |
+| `ARTIFACTS_S3_SECRET_ACCESS_KEY` | AWS credentials | Secret key |
+| `PLUGINS` | none | Plugins with their default options, separated by commas |
+| `MESSAGE_LAYER_API_KEY` | none | Key for `api-key-header-auth` |
+| `MESSAGE_LAYER_TOKEN_SECRET` | none | Secret for `principal-token-auth` |
+| `MESSAGE_LAYER_CONFIG` | none | Configuration as JSON, including plugin options. Its values replace those of the other variables, and an unknown key stops the start |
 
-```bash
-STORAGE_ADAPTER=postgres \
-STORAGE_PATH="$DATABASE_URL" \
-MESSAGE_LAYER_API_KEY="$MESSAGE_LAYER_API_KEY" \
-MESSAGE_LAYER_TOKEN_SECRET="$MESSAGE_LAYER_TOKEN_SECRET" \
-MESSAGE_LAYER_CONFIG='{"plugins":["request-logging",{"name":"api-key-header-auth","options":{"strict":true}},"principal-token-auth","websocket"]}' \
-node --enable-source-maps dist/server.js
+## Start it from code
+
+Use `startServer` to run the server inside your own program:
+
+```typescript title="server.ts"
+import { defaultServerConfig, startServer } from "message-layer";
+import { apiKeyAuthPlugin } from "message-layer/plugins/api-key-auth";
+import { websocketPlugin } from "message-layer/plugins/websocket";
+import { postgres } from "message-layer/storage/postgres";
+
+const server = await startServer({
+  config: {
+    ...defaultServerConfig(),
+    storage: postgres(process.env.DATABASE_URL!),
+    plugins: [apiKeyAuthPlugin({ strict: true }), websocketPlugin()],
+  },
+});
+
+console.log(server.address);
+process.once("SIGTERM", () => void server.close());
 ```
 
-## Securing a public server
-
-`message-layer` trusts the `x-principal` header by design when running behind a private backend. Before exposing the HTTP server to the public internet, add two auth plugins:
-
-1. **`api-key-header-auth`** with `strict: true`: blocks every `/v1/*` request (including `POST /v1/orgs` and `POST /v1/actors`) unless `x-api-key` matches `MESSAGE_LAYER_API_KEY`. When `strict: true`, a missing env variable fails closed with `503 Service Unavailable`.
-2. **`principal-token-auth`**: lets browsers authenticate directly with short-lived HS256 JWTs (`Authorization: Bearer <jwt>` or `?token=<jwt>` for WebSockets) minted by your host app via `mintPrincipalToken`. Once verified, the plugin injects `x-principal` and optionally `x-api-key` so browsers never hold the long-lived shared secret.
-
-:::warning[Plugin registration order matters]
-Register `api-key-header-auth` first and `principal-token-auth` second. Both attach to the Node.js `upgrade` event with `prependListener`, so registering `principal-token-auth` second ensures it runs first on WebSocket upgrades and injects `x-api-key` before `api-key-header-auth` checks it.
-:::
-
-See [Auth and ops plugins](/plugins/auth-and-ops) for every option on both plugins.
+`defaultServerConfig()` reads the environment variables above, except `MESSAGE_LAYER_CONFIG`. `message-layer/storage/pglite` and `message-layer/storage/s3` export `pglite()` and `s3()` for the other kinds of storage.

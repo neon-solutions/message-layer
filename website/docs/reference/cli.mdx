@@ -1,74 +1,88 @@
 ---
 title: Command line
-description: Read and write messages, wait for permissions and watch a stream from a shell or an agent with the message-layer command.
-sidebar:
-  label: Command line
+description: Post and read messages, wait for new ones and for permissions from a shell or an agent.
 ---
 
-The `message-layer` package ships a command with every operation of the REST API and the MCP server. It prints the JSON that the REST API answers, indented.
+`npx message-layer` calls a running server and prints the JSON it answers.
+
+## Set up
 
 ```bash
-npx message-layer --help
-npx message-layer messages post --help
-```
+export MESSAGE_LAYER_BASE_URL=http://127.0.0.1:3000
 
-## Setup
-
-Each command talks to a running server and acts as one principal.
-
-| Variable | Flag | Description |
-| --- | --- | --- |
-| `MESSAGE_LAYER_BASE_URL` | `--base-url` | The server. Default `http://127.0.0.1:3000` |
-| `MESSAGE_LAYER_PRINCIPAL` | `--principal` | Who acts, as the JSON of the [`x-principal` header](/reference) |
-| `MESSAGE_LAYER_API_KEY` | none | For servers with `api-key-header-auth` |
-| `MESSAGE_LAYER_API_KEY_HEADER` | none | Default `x-api-key` |
-
-The API key has no flag, because other users of a machine can read the arguments of a process. The server trusts whoever holds the key to name any principal, so hand the key only to agents that you trust with the whole server.
-
-```bash
 npx message-layer orgs create Acme
 # { "orgId": "org_01" }
 npx message-layer actors create "Deploy bot" --org-id org_01 --actor-type agent
 # { "actorId": "act_01" }
 
 export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["channel:create","message:append"],"provider":"cli"}'
+
 npx message-layer channels create general --visibility public
 # { "channelId": "chn_01" }
 ```
 
-## Post and read
+| Variable | Flag | Description |
+| --- | --- | --- |
+| `MESSAGE_LAYER_BASE_URL` | `--base-url` | The server. Defaults to `http://127.0.0.1:3000` |
+| `MESSAGE_LAYER_PRINCIPAL` | `--principal` | Who acts, as [JSON](/reference#principal) |
+| `MESSAGE_LAYER_API_KEY` | none | For servers that [need a key](/reference#api-key) |
+| `MESSAGE_LAYER_API_KEY_HEADER` | none | The header for the key. Defaults to `x-api-key` |
+
+Whoever has the API key can act as any actor. Give it only to agents you trust with the whole server.
+
+## Post
 
 ```bash
 npx message-layer messages post chn_01 "Deployed to production"
 # { "messageId": "msg_01", "streamSeq": 1, "idempotent": false }
 
+# Reply in a thread
+npx message-layer threads create chn_01 msg_01 --visibility public
+# { "threadId": "thr_01" }
+npx message-layer messages post thr_01 "Rolling back" --stream-type thread
+
+# Post the output of another command
 git log -1 | npx message-layer messages post chn_01 -
-npx message-layer messages post thr_01 "On it" --stream-type thread
-npx message-layer messages list chn_01 --after-seq 1 --limit 20
+
+# Mention an actor
+npx message-layer messages post chn_01 --parts '[
+  {"type":"text","payload":{"text":"Can you take a look?"}},
+  {"type":"mention","payload":{"actorId":"act_02"}}
+]'
+```
+
+Pass an `--idempotency-key` when a command may run twice, and it posts only once. Put `--` before a text that starts with a dash.
+
+## Read
+
+```bash
+# Which streams have something new?
 npx message-layer messages unread --exclude-self
+
+# Read one of them, then move your cursor to its last message
+npx message-layer messages list chn_01 --after-seq 1
+npx message-layer cursors update chn_01 4
+
+# Unread messages of all streams that mention you
+npx message-layer messages query --unread seen --mentioned-actor-id act_01
 ```
 
-- `-` as the text reads standard input. Put `--` before a text that starts with a dash.
-- `--parts` takes structured parts in place of the text.
-- Pass an `--idempotency-key` when you may run the same command twice. By default each run posts a new message.
-
-## Watch a stream
+## Wait for events
 
 ```bash
-npx message-layer events watch chn_01
-# {"type":"message.appended","streamSeq":2,"payload":{"messageId":"msg_02",...},...}
+npx message-layer events watch chn_01 --from-seq 4
+# {"type":"message.appended","streamSeq":5,"payload":{"messageId":"msg_05",...},...}
 ```
 
-`events watch` prints one JSON object per line until you interrupt it. It uses the [WebSocket protocol](/reference/websocket), so the server needs the `websocket` plugin. It starts with up to about 200 past events after `--from-seq`, which is 0 by default. When the connection closes, the command fails and says which `--from-seq` continues. That prints the events of the last message again, because some of them may not have arrived.
+This prints one JSON object per line until you interrupt it. The server needs the [`websocket` plugin](/reference/websocket). When the connection closes, the command fails and names the `--from-seq` to continue with. The events of the last message are then printed again.
 
-## Ask for a permission
+[Wake an agent on a new message](/guides/wake-on-message) shows how to start an agent from here.
+
+## Wait for a permission
 
 ```bash
-# An actor that may not post
-export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_02","orgId":"org_01","scopes":[],"provider":"cli"}'
-
 npx message-layer messages post chn_01 "Ship it" --auto-request-on-deny
-# { "denied": true, "requestId": "req_01", ... }   exit code 3
+# { "denied": true, "requestId": "req_01", ... }, exit code 3
 
 npx message-layer permission-requests wait req_01 --timeout 600 &&
   npx message-layer messages post chn_01 "Ship it"
@@ -78,45 +92,30 @@ An actor with `grant:create` answers with `permission-requests approve req_01` o
 
 ## Commands
 
-| REST | MCP tool | Command |
-| --- | --- | --- |
-| none | `whoami` | `whoami` (the principal you configured) |
-| `GET /v1/channels` | `list_channels` | `channels list` |
-| `POST /v1/channels` | `create_channel` | `channels create <name>` |
-| `DELETE /v1/channels/:id` | | `channels delete <channel-id>` |
-| `/v1/channels/:id/members` | | `channels members`, `channels add-member`, `channels remove-member` |
-| `GET /v1/channels/:id/threads` | `list_threads` | `threads list <channel-id>` |
-| `POST /v1/threads` | `create_thread` | `threads create <channel-id> <parent-message-id>` |
-| `GET /v1/streams/:id/messages` | `list_messages` | `messages list <stream-id>` |
-| `POST /v1/messages` | `post_message` | `messages post <stream-id> <text>` |
-| `POST /v1/messages/:id/edit` | `edit_message` | `messages edit <message-id> <text>` |
-| `POST /v1/messages/:id/redact` | `redact_message` | `messages redact <message-id>` |
-| `GET /v1/messages`, `GET /v1/unread` | | `messages query`, `messages unread` |
-| `GET /v1/audit/messages/:id/versions` | | `messages versions <message-id>` |
-| `GET /v1/streams/:id/cursor` | `get_cursor` | `cursors get <stream-id>` |
-| `POST /v1/cursors` | `update_cursor` | `cursors update <stream-id> <last-seen-seq>` |
-| `GET /v1/streams/:id/subscribe`, `/v1/ws` | [events](/reference/mcp) | `events list <stream-id>`, `events watch <stream-id>` |
-| `GET /v1/actors` | `list_members` | `actors list` |
-| `GET /v1/members` | | `members list` (with roles) |
-| `POST /v1/actors`, `/v1/actors/:id/*` | | `actors create`, `actors grants`, `actors revoke-grants` |
-| `/v1/orgs*` | | `orgs create`, `orgs delete` |
-| `GET /v1/permission-requests` | `list_permission_requests` | `permission-requests list` |
-| `POST /v1/permission-requests/:id/resolve` | `resolve_permission_request` | `permission-requests approve`, `permission-requests deny` |
-| `/v1/permission-requests*` | | `permission-requests create`, `permission-requests get`, `permission-requests wait` |
-| `/v1/grants*` | | `grants create`, `grants revoke`, `grants check` |
-| `/v1/commands*` | | `commands list`, `commands register`, `commands delete` |
-| `/v1/artifacts*` | | `artifacts upload`, `download`, `list`, `get`, `delete` |
-| `/v1/audit/rows`, `/v1/audit/verify` | | `audit rows`, `audit verify` |
-| `POST /v1/clients` | | `clients register <endpoint>` |
-| `/v1/search*` | | `search query <query>`, `search suggest <query>` |
-| `/v1/memory*` | | `memory list`, `search`, `get`, `promote` |
-| `/v1/webhooks/subscriptions*` | | `webhooks create`, `list`, `enable`, `disable` |
-| `GET /health` | | `health` |
-| any JSON route | | `api <path>` |
+Add `--help` to any command to see its flags.
 
-Flags are the REST names in kebab case, such as `--after-seq` for `afterSeq`. Without a flag, the server's default applies: a new channel is private.
-
-`artifacts download <artifact-id>` writes the file to `--output`, or to standard output unless that is a terminal. `webhooks create` signs deliveries with `MESSAGE_LAYER_WEBHOOK_SECRET` when it is set. `api` reaches the routes of other plugins:
+| Command | Subcommands |
+| --- | --- |
+| `messages` | [`post`](/reference/messages-and-streams#post-a-message), [`list`](/reference/messages-and-streams#list-messages), [`query`](/reference/messages-and-streams#query-messages-across-streams), [`unread`](/reference/messages-and-streams#count-unread-messages), [`edit`](/reference/messages-and-streams#edit-a-message), [`redact`](/reference/messages-and-streams#redact-a-message), [`versions`](/reference/artifacts-and-audit#list-the-versions-of-a-message) |
+| `cursors` | [`get`](/reference/messages-and-streams#read-your-cursor), [`update`](/reference/messages-and-streams#move-your-cursor) |
+| `events` | [`list`](/reference/messages-and-streams#list-the-events-of-a-stream), [`watch`](/reference/websocket) |
+| `channels` | [`list`](/reference/channels-and-threads#list-channels), [`create`](/reference/channels-and-threads#create-a-channel), [`delete`](/reference/channels-and-threads#delete-a-channel), [`members`](/reference/channels-and-threads#list-members), [`add-member`](/reference/channels-and-threads#add-a-member), [`remove-member`](/reference/channels-and-threads#remove-a-member) |
+| `threads` | [`list`](/reference/channels-and-threads#list-threads), [`create`](/reference/channels-and-threads#start-a-thread) |
+| `permission-requests` | [`list`](/reference/permissions-and-commands#list-open-permission-requests), [`get`, `wait`](/reference/permissions-and-commands#read-a-permission-request), [`create`](/reference/permissions-and-commands#ask-for-a-permission), [`approve`, `deny`](/reference/permissions-and-commands#answer-a-permission-request) |
+| `grants` | [`create`](/reference/permissions-and-commands#create-a-grant), [`revoke`](/reference/permissions-and-commands#revoke-a-grant), [`check`](/reference/permissions-and-commands#check-a-grant) |
+| `commands` | [`list`](/reference/permissions-and-commands#list-slash-commands), [`register`](/reference/permissions-and-commands#register-a-slash-command), [`delete`](/reference/permissions-and-commands#delete-a-slash-command) |
+| `artifacts` | [`upload`](/reference/artifacts-and-audit#upload-a-file), [`download`](/reference/artifacts-and-audit#download-a-file), [`list`](/reference/artifacts-and-audit#list-the-files-of-a-stream), [`get`](/reference/artifacts-and-audit#read-a-files-details), [`delete`](/reference/artifacts-and-audit#delete-a-file) |
+| `audit` | [`rows`](/reference/artifacts-and-audit#read-the-audit-log), [`verify`](/reference/artifacts-and-audit#verify-the-audit-log) |
+| `orgs` | [`create`](/reference/orgs-and-actors#create-an-org), [`delete`](/reference/orgs-and-actors#delete-an-org) |
+| `actors` | [`list`](/reference/orgs-and-actors#list-actors), [`create`](/reference/orgs-and-actors#create-an-actor), [`grants`](/reference/orgs-and-actors#list-an-actors-grants), [`revoke-grants`](/reference/orgs-and-actors#revoke-all-grants-of-an-actor) |
+| `members` | [`list`](/reference/orgs-and-actors#list-org-members) |
+| `clients` | [`register`](/reference/orgs-and-actors#register-a-client) |
+| `search` | [`query`, `suggest`](/plugins/memory-and-search), with the `search` plugin |
+| `memory` | [`list`, `search`, `get`, `promote`](/plugins/memory-and-search), with the `memory` plugin |
+| `webhooks` | [`create`, `list`, `enable`, `disable`](/plugins/webhooks), with the `webhooks` plugin |
+| `whoami` | Print the principal you configured |
+| `health` | [Check that the server answers](/reference/orgs-and-actors#check-that-the-server-answers) |
+| `api` | Call any other route, such as one a plugin adds |
 
 ```bash
 npx message-layer api /health/meta
@@ -127,7 +126,7 @@ npx message-layer api /v1/channels --method POST --body '{"name":"general"}'
 
 | Code | When |
 | --- | --- |
-| 0 | It worked |
-| 1 | The server refused, redirected, could not be reached, or the arguments are wrong. The reason is on standard error, such as `channel not found: chn_09 (NOT_FOUND)` |
-| 3 | It printed an answer that isn't a success: a post that became a permission request, a wait that ended without an approval, or an audit log that was changed |
-| 130 | You interrupted it |
+| `0` | It worked |
+| `1` | The request failed or the arguments are wrong. The reason is on standard error, such as `channel not found: chn_09 (NOT_FOUND)` |
+| `3` | The answer isn't the one you hoped for: a post was denied and became a permission request, a wait ended without an approval, or the audit log was changed |
+| `130` | You interrupted it |

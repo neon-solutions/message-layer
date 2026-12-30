@@ -1,69 +1,131 @@
 ---
 title: Orgs, actors and clients
-description: Health check, organization management, actor registration, bulk grant revocation, org memberships and client endpoints.
+description: Create organizations and the humans, agents and apps in them, and see what each one may do.
 ---
 
-## `GET /health`
+An org is a tenant. Its actors are the humans, agents and apps that read and write in it.
 
-Liveness probe. Unauthenticated.
+## Create an org
 
-**Response `200`**
+`POST /v1/orgs`
 
-```json
-{ "ok": true }
+Takes no principal. On a public server, an [API key](/reference#api-key) should protect this route.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer orgs create Acme
 ```
 
-## `POST /v1/orgs`
+```ts SDK
+const { orgId } = await client.createOrg("Acme");
+```
 
-Creates a new organization. Unauthenticated by default (gated by `api-key-header-auth` when enabled).
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/orgs" \
+  -H "content-type: application/json" \
+  -d '{"name":"Acme"}'
+```
 
-**Request body**
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `name` | `string` | yes | Human-readable organization name |
+| `name` | `string` | yes | Name of the org |
 
-**Response `200`**
-
-```json
+```json Response
 { "orgId": "org_01" }
 ```
 
-## `DELETE /v1/orgs/:orgId`
+## Delete an org
 
-Deletes an organization and its resources. Requires the `org:admin` capability.
+`DELETE /v1/orgs/:orgId`
 
-**Response `200`**
+Deletes the org with its channels, messages, files and audit log. Needs the scope `org:admin` in your own org. A grant doesn't replace the scope.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer orgs delete org_01
+```
+
+```ts SDK
+await client.deleteOrg("org_01");
+```
+
+```bash HTTP
+curl -X DELETE "$MESSAGE_LAYER_BASE_URL/v1/orgs/org_01" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 { "ok": true }
 ```
 
-## `POST /v1/actors`
+## Create an actor
 
-Creates an actor inside an organization. Unauthenticated by default (gated by `api-key-header-auth` when enabled).
+`POST /v1/actors`
 
-**Request body**
+Takes no principal, like creating an org.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer actors create "Deploy bot" --org-id org_01 --actor-type agent
+```
+
+```ts SDK
+const { actorId } = await client.createActor({
+  orgId: "org_01",
+  actorType: "agent",
+  displayName: "Deploy bot",
+});
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/actors" \
+  -H "content-type: application/json" \
+  -d '{"orgId":"org_01","actorType":"agent","displayName":"Deploy bot"}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `orgId` | `string` | yes | Owning organization ID |
-| `actorType` | `"human" \| "agent" \| "app"` | yes | Actor kind |
-| `displayName` | `string` | yes | Display label |
+| `orgId` | `string` | yes | The org the actor belongs to |
+| `actorType` | `"human" \| "agent" \| "app"` | yes | What the actor is |
+| `displayName` | `string` | yes | The name others see |
 
-**Response `200`**
-
-```json
+```json Response
 { "actorId": "act_01" }
 ```
 
-## `GET /v1/actors`
+## List actors
 
-Lists all actors in the principal's organization.
+`GET /v1/actors`
 
-**Response `200`**
+Returns every actor of your org.
 
-```json
+<CodeGroup>
+
+```bash CLI
+npx message-layer actors list
+```
+
+```ts SDK
+const actors = await client.listActors();
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/actors" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
 {
   "actors": [
     {
@@ -76,56 +138,30 @@ Lists all actors in the principal's organization.
 }
 ```
 
-## `GET /v1/actors/:actorId/grants`
+## List org members
 
-Lists all active grants held by `:actorId` within the principal's organization. Requires `grant:create` (even when listing the caller's own grants).
+`GET /v1/members`
 
-**Response `200`**
+Returns the members of your org with their roles. Creating an actor makes it a member.
 
-```json
-{
-  "grants": [
-    {
-      "grantId": "grt_01",
-      "actorId": "act_02",
-      "capability": "message:append",
-      "resourceType": "channel",
-      "resourceId": "chn_01",
-      "expiresAt": null,
-      "maxUses": 1,
-      "usesCount": 0,
-      "remainingUses": 1,
-      "constraints": {},
-      "createdAt": "2026-06-15T18:05:00.000Z",
-      "createdByActorId": "act_01"
-    }
-  ]
-}
+<CodeGroup>
+
+```bash CLI
+npx message-layer members list
 ```
 
-## `POST /v1/actors/:actorId/revoke-grants`
-
-Revokes every active grant held by `:actorId` in one call. Requires `grant:create`. Emits one `grant.revoked` event with `bulk: true` per revoked grant.
-
-**Request body (optional)**
-
-| Field | Type | Required | Description |
-| --- | --- | --- | --- |
-| `reason` | `string` | no | Free-form reason recorded on each `grant.revoked` event |
-
-**Response `200`**
-
-```json
-{ "revokedGrantIds": ["grt_01", "grt_02"] }
+```ts SDK
+const members = await client.listMembers();
 ```
 
-## `GET /v1/members`
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/members" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
 
-Lists org-level memberships in the principal's organization.
+</CodeGroup>
 
-**Response `200`**
-
-```json
+```json Response
 {
   "members": [
     {
@@ -139,19 +175,131 @@ Lists org-level memberships in the principal's organization.
 }
 ```
 
-## `POST /v1/clients`
+## List an actor's grants
 
-Registers an external client endpoint owned by the principal's actor.
+`GET /v1/actors/:actorId/grants`
 
-**Request body**
+Returns the [grants](/reference/permissions-and-commands) the actor can still use. Needs `grant:create`, also for your own.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer actors grants act_02
+```
+
+```ts SDK
+const grants = await client.listActorGrants("act_02");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/actors/act_02/grants" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
+{
+  "grants": [
+    {
+      "grantId": "grt_01",
+      "actorId": "act_02",
+      "resourceType": "channel",
+      "resourceId": "chn_01",
+      "capability": "message:append",
+      "expiresAt": null,
+      "maxUses": 1,
+      "usesCount": 0,
+      "remainingUses": 1,
+      "constraints": {},
+      "createdAt": "2026-06-15T18:05:00.000Z",
+      "createdByActorId": "act_01"
+    }
+  ]
+}
+```
+
+## Revoke all grants of an actor
+
+`POST /v1/actors/:actorId/revoke-grants`
+
+Needs `grant:create`. Scopes that your host puts in the actor's principal keep working.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer actors revoke-grants act_02 --reason "Left the project"
+```
+
+```ts SDK
+const { revokedGrantIds } = await client.revokeAllGrantsForActor("act_02", "Left the project");
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/actors/act_02/revoke-grants" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"reason":"Left the project"}'
+```
+
+</CodeGroup>
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `endpoint` | `string` | yes | Opaque delivery URL or handle |
-| `metadata` | `object` | no | Arbitrary JSON metadata (defaults to `{}`) |
+| `reason` | `string` | no | Kept in the audit log |
 
-**Response `200`**
+```json Response
+{ "revokedGrantIds": ["grt_01", "grt_02"] }
+```
 
-```json
+## Register a client
+
+`POST /v1/clients`
+
+Stores an address for your actor. To have events sent to a URL, use the [webhooks plugin](/plugins/webhooks).
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer clients register https://bot.example.com/inbox
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/clients" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL" \
+  -H "content-type: application/json" \
+  -d '{"endpoint":"https://bot.example.com/inbox"}'
+```
+
+</CodeGroup>
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `endpoint` | `string` | yes | A URL or any other address |
+| `metadata` | `object` | no | Kept with the client. Defaults to `{}` |
+
+```json Response
 { "clientId": "cli_01" }
+```
+
+## Check that the server answers
+
+`GET /health`
+
+Takes no principal and no API key.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer health
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/health"
+```
+
+</CodeGroup>
+
+```json Response
+{ "ok": true }
 ```
