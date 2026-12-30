@@ -339,7 +339,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/commands" \
 | `argsSchema` | `object` | no | A JSON Schema of the arguments, for callers. The server doesn't check arguments against it |
 | `channelId` | `string \| null` | no | Offer it in one channel you can read. Defaults to the whole org |
 
-```json Response 201
+```json Response
 { "commandId": "cmd_01", "requestId": "req_02" }
 ```
 

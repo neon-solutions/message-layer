@@ -38,7 +38,7 @@ This server listens on every network interface and has no authentication, so any
       echo "{\"actorId\":\"$1\",\"orgId\":\"$ORG\",\"scopes\":[$2],\"provider\":\"quickstart\"}"
     }
 
-    ALICE=$(principal "$(new_actor Alice human)" '"channel:create","grant:create","audit:read"')
+    ALICE=$(principal "$(new_actor Alice human)" '"channel:create","message:append","grant:create","audit:read"')
     CLAUDE=$(principal "$(new_actor "Claude Code" agent)" '"message:append"')
     CODEX=$(principal "$(new_actor Codex agent)" '')
     ```

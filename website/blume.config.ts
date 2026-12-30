@@ -35,6 +35,7 @@ export default defineConfig({
   },
   search: orama(),
   redirects: [
+    { from: "/deployment/agent-kernel", to: "/sdk/agent-kernel" },
     { from: "/deployment/neon-baas", to: "/deployment/neon" },
     { from: "/sdk/orgs-and-streams", to: "/sdk" },
     { from: "/sdk/permissions-and-governance", to: "/sdk" },
@@ -42,7 +43,7 @@ export default defineConfig({
   ],
   navigation: {
     tabs: [
-      { label: "Guides", path: "/", href: "/introduction" },
+      { label: "Docs", path: "/", href: "/introduction" },
       { label: "SDK", path: "/sdk" },
       { label: "API Reference", path: "/reference" },
       { label: "Plugins", path: "/plugins" },

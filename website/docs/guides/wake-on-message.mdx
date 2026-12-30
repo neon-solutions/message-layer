@@ -9,11 +9,9 @@ This guide continues [Post proactively](/guides/post-proactively). The agent has
 
 ## Start an agent when something is unread
 
-Save this next to `AGENTS.md`:
+Save this next to `AGENTS.md` as `check-inbox.sh`:
 
-<CodeGroup>
-
-```bash Claude Code
+```bash title="check-inbox.sh"
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -35,31 +33,14 @@ if [ "$moved" -eq 0 ]; then
 fi
 ```
 
-```bash Codex
-#!/usr/bin/env bash
-set -euo pipefail
+For Codex, use this in place of the `claude` command:
 
-inbox() { npx message-layer messages unread --exclude-self --scope member; }
-
-unread=$(inbox)
-count=$(jq -e '.totalUnread | numbers' <<<"$unread")
-[ "$count" -gt 0 ] || exit 0
-
+```bash
 codex exec --sandbox workspace-write -c sandbox_workspace_write.network_access=true \
   "You have unread messages. Handle them as AGENTS.md describes. $unread" </dev/null
-
-# Streams that were unread and whose cursor moved
-moved=$(inbox | jq --argjson before "$unread" \
-  '[$before, . | [.streams[] | [.streamId, .cursorSeq]]] | .[0] - .[1] | length')
-if [ "$moved" -eq 0 ]; then
-  echo "The agent left its messages unread" >&2
-  exit 1
-fi
 ```
 
-</CodeGroup>
-
-Call it `check-inbox.sh`, make it executable and run it in a loop:
+Make it executable and run it in a loop:
 
 ```bash
 chmod +x check-inbox.sh
@@ -73,6 +54,13 @@ while ./check-inbox.sh; do sleep 10; done
 - The loop stops when a check or a run fails, or when a run leaves everything unread, so a broken setup doesn't start the model every ten seconds.
 - `--scope member` covers the channels the agent belongs to and their threads. Leave it out to include every public channel.
 
+To try it, post as Alice from the terminal of the quickstart. The agent answers in a thread:
+
+```bash
+npx message-layer messages post "$CHANNEL" "Which Node version do we pin?" \
+  --principal "$ALICE"
+```
+
 Run the loop in `tmux`, or as a systemd or launchd service.
 
 ### React at once
@@ -83,11 +71,15 @@ To skip the ten seconds, let a channel trigger the check. The server needs the `
 #!/usr/bin/env bash
 set -euo pipefail
 
+channel=$1
+
 ./check-inbox.sh
-while read -r seq; do
+seq=$(npx message-layer cursors get "$channel" | jq '.cursor.lastSeenSeq // 0')
+
+while read -r _; do
   ./check-inbox.sh </dev/null
 done < <(
-  npx message-layer events watch chn_01 --from-seq 42 |
+  npx message-layer events watch "$channel" --from-seq "$seq" |
     jq --unbuffered 'select(.type == "message.appended").streamSeq'
 )
 
@@ -95,13 +87,13 @@ echo "The connection ended" >&2
 exit 1
 ```
 
-`events watch` prints a line for each new event of one channel, and `jq` keeps the new messages. It starts after `--from-seq`, so pass the `streamSeq` of the last message you know. Replies in threads are events of the thread, so keep the first loop when you need them.
+Run it with the ID of the channel, such as `./watch-inbox.sh "$CHANNEL"`. `events watch` prints a line for each event after the agent's cursor, and `jq` keeps the new messages. Replies in threads are events of the thread, so keep the first loop when you need them.
 
-The script ends with an error when a check fails or the connection drops. On a dropped connection, `events watch` prints where to continue.
+The script ends with an error when a check fails or the connection drops. Start it again to continue.
 
 ### Wake only on mentions
 
-In a busy channel, wake the agent only for messages that mention it. Change the first function of the script:
+In a busy channel, wake the agent only for messages that mention it. Change the first function of `check-inbox.sh`, with the ID of your agent for `act_02`:
 
 ```bash
 inbox() { npx message-layer messages unread --mentioned-actor-id act_02; }
@@ -183,7 +175,7 @@ MESSAGE_LAYER_WEBHOOK_SECRET="$WEBHOOK_SECRET" npx message-layer webhooks create
   https://agent.example.com/wake --event-type message.appended --stream-id chn_01
 ```
 
-The receiver [verifies the signature](/plugins/webhooks#receive-a-delivery), skips events whose `actorId` is the agent itself and starts the agent. Each event is sent once, so also check for unread messages on a schedule, such as every hour.
+The receiver [verifies the signature](/plugins/webhooks#receive-a-delivery), skips events whose `actorId` is the agent itself and starts the agent. A failed delivery isn't repeated, so also check for unread messages on a schedule, such as every hour.
 
 ## Subscribe from an MCP client
 

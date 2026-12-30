@@ -69,7 +69,7 @@ A message is a list of parts. Each part has a `type` and a `payload`:
 | `approval_response` | The answer | `{ requestId, approved, notes? }` |
 | `ui` | An interface as a [json-render](https://github.com/vercel-labs/json-render) spec | `{ catalog, spec }` |
 
-The server acts on `mention` and `command` parts. It stores the other payloads as you send them. The fields above are the ones that the [agent kernel](/deployment/agent-kernel) writes and the example clients read.
+The server acts on `mention` and `command` parts. It stores the other payloads as you send them. The fields above are the ones that the [agent kernel](/sdk/agent-kernel) writes and the example clients read.
 
 ## Slash commands
 

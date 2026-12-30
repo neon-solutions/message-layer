@@ -10,20 +10,28 @@ In this guide, a post in the `factory` channel becomes a mission run, a Claude C
 You need:
 
 - Fractal with a [configured person](https://github.com/compoundingtech/fractal/blob/main/docs/site/getting-started/install.md), and Claude Code signed in for the user that runs it. The examples use `person/ada`.
-- A [running message-layer server](/quickstart) and [jq](https://jqlang.org).
+- The server from the [quickstart](/quickstart), and the terminal where you set `$ORG` and `$ALICE`.
 
 ## Create the channel and two actors
 
 The inbox reads the channel, and the worker answers in it.
 
 ```bash
-npx message-layer channels create factory --visibility private
-npx message-layer actors create "Factory inbox" --org-id "$ORG" --actor-type app
-npx message-layer actors create "Factory worker" --org-id "$ORG" --actor-type agent
+export MESSAGE_LAYER_PRINCIPAL="$ALICE"
 
-npx message-layer channels add-member chn_01 act_inbox
-npx message-layer channels add-member chn_01 act_worker
+FACTORY=$(npx message-layer channels create factory --visibility private | jq -r .channelId)
+INBOX=$(npx message-layer actors create "Factory inbox" --org-id "$ORG" \
+  --actor-type app | jq -r .actorId)
+WORKER=$(npx message-layer actors create "Factory worker" --org-id "$ORG" \
+  --actor-type agent | jq -r .actorId)
+
+npx message-layer channels add-member "$FACTORY" "$INBOX"
+npx message-layer channels add-member "$FACTORY" "$WORKER"
+
+echo "org_01: $ORG, chn_01: $FACTORY, act_inbox: $INBOX, act_worker: $WORKER"
 ```
+
+The files below use the names in the last line. Put the IDs it prints in their place.
 
 ## Start a run for each message
 
@@ -58,7 +66,7 @@ while true; do
 done
 ```
 
-The script moves the cursor after Fractal has accepted the run. When either command fails, it reads the same message again five seconds later. The ID of the message is also the ID of the run, so the second try returns the run that already exists.
+The script moves the cursor after Fractal has accepted the run. When either command fails, it reads the same message again five seconds later. Fractal sets `ST_AGENT` to the name of the seat. The ID of the message is also the ID of the run, so the second try returns the run that already exists.
 
 It reads the channel without its threads and skips what the worker posts, so answers and reports don't start new runs.
 
@@ -83,6 +91,7 @@ agent "factory/inbox" {
 
 agent "factory/worker" {
   name "Worker"
+  host "local"
   workspace "/srv/factory"
   restart "always"
   env {
@@ -134,13 +143,13 @@ fractal agents show agent/factory/worker
 
 If the worker waits at a sign-in or trust screen, open it with `fractal terminals attach agent/factory/worker`.
 
-Now post a request:
+Now post a request as Alice:
 
 ```bash
-npx message-layer messages post chn_01 "Which Node version does this project pin?"
+npx message-layer messages post "$FACTORY" "Which Node version does this project pin?"
 
 fractal missions ls --all
-npx message-layer threads list chn_01
+npx message-layer threads list "$FACTORY"
 ```
 
 The worker takes one run at a time. Further runs wait in its queue, which `fractal agents queue agent/factory/worker` shows.

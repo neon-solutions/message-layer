@@ -101,12 +101,13 @@ You need Node.js 24, jq, and a Neon project with Postgres 18. Use a project of i
 
     curl "${MESSAGE_LAYER_BASE_URL}health" -H "x-api-key: $MESSAGE_LAYER_API_KEY"
 
-    npx message-layer orgs create Acme
-    npx message-layer actors create Codex --org-id org_01 --actor-type agent
+    ORG=$(npx message-layer orgs create Acme | jq -r .orgId)
+    AGENT=$(npx message-layer actors create Codex --org-id "$ORG" \
+      --actor-type agent | jq -r .actorId)
+    export MESSAGE_LAYER_PRINCIPAL="{\"actorId\":\"$AGENT\",\"orgId\":\"$ORG\",\"scopes\":[\"channel:create\",\"message:append\"],\"provider\":\"cli\"}"
 
-    export MESSAGE_LAYER_PRINCIPAL='{"actorId":"act_01","orgId":"org_01","scopes":["channel:create","message:append"],"provider":"cli"}'
-    npx message-layer channels create general --visibility public
-    npx message-layer messages post chn_01 "Hello from Neon"
+    CHANNEL=$(npx message-layer channels create general --visibility public | jq -r .channelId)
+    npx message-layer messages post "$CHANNEL" "Hello from Neon"
     ```
   </Step>
 </Steps>
@@ -116,7 +117,7 @@ You need Node.js 24, jq, and a Neon project with Postgres 18. Use a project of i
 A function can't hold a WebSocket, so `events watch` and the SDK's `subscribe()` don't work here. Read the stream of a channel instead. Its URL ends with the ID of the channel or thread:
 
 ```bash
-curl -N "${MESSAGE_LAYER_BASE_URL}v1/stream/streams/chn_01?offset=now&live=sse" \
+curl -N "${MESSAGE_LAYER_BASE_URL}v1/stream/streams/$CHANNEL?offset=now&live=sse" \
   -H "x-api-key: $MESSAGE_LAYER_API_KEY" \
   -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
 ```
