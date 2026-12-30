@@ -1178,4 +1178,38 @@ describe("a watched stream", () => {
     ]);
     expect(err).toContain("Continue with: --from-seq 212");
   });
+
+  test("nothing from before, after more edits than a page has", async () => {
+    const other = await startWatchedServer();
+    const orgId = await other.service.createOrg("Acme");
+    const ann = {
+      actorId: await other.service.createActor(orgId, "human", "Ann"),
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "cli",
+    };
+    const channelId = await other.service.createChannel(ann, "log", "public");
+    const options = { as: ann, env: { MESSAGE_LAYER_BASE_URL: other.address } };
+    const { json: old } = await run(["messages", "post", channelId, "Old"], options);
+
+    for (let edit = 1; edit <= 201; edit += 1) {
+      await other.service.editMessage(ann, old.messageId, [
+        { type: "text", payload: { text: String(edit) } },
+      ]);
+    }
+
+    await other.service.redactMessage(ann, old.messageId);
+
+    const watching = run(["events", "watch", channelId], options);
+
+    await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
+    await run(["messages", "post", channelId, "New"], options);
+    await new Promise((done) => setTimeout(done, 200));
+    await other.close();
+
+    const { out, err } = await watching;
+
+    expect(JSON.parse(out)).toMatchObject({ type: "message.appended", streamSeq: 204 });
+    expect(err).toContain("Continue with: --from-seq 203");
+  });
 });

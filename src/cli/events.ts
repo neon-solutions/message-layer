@@ -1,5 +1,6 @@
 import { Console, Effect, Match, Option, Ref, Schema, Stream } from "effect";
 import { Argument, Command } from "effect/cli";
+import { REPLAY_PAGE_SIZE } from "../core/schemas.js";
 import { MessageLayerClient } from "../sdk/effect.js";
 import type { MessageLayerClientOperations, SubscribeError } from "../sdk/effect.js";
 import { WebSocketEventSchema } from "../sdk/schemas.js";
@@ -70,18 +71,26 @@ const printFrom = Effect.fnUntraced(function* (
 });
 
 /**
- * The position of the last event. After the newest message, only edits and redactions follow, and
- * one page of them is enough: to read until nothing follows would skip the events of a busy stream.
+ * The position of the last event. After the newest message, only edits and redactions follow. It
+ * stops at the first page that isn't full, since a busy stream can always have one more event.
  */
 const currentPosition = Effect.fnUntraced(function* (streamId: string) {
   const { messages } = yield* requestJson(
-    { path: "/v1/messages", query: { streamId, order: "desc", limit: 1 } },
+    { path: "/v1/messages", query: { streamId, order: "desc", limit: 1, includeRedacted: true } },
     NewestSchema,
   );
 
-  const { lastSeq } = yield* readPage(streamId, messages[0]?.streamSeq ?? 0, "none");
+  let position = messages[0]?.streamSeq ?? 0;
 
-  return lastSeq;
+  while (true) {
+    const page = yield* readPage(streamId, position, "all");
+
+    if (page.events.length < REPLAY_PAGE_SIZE) {
+      return page.lastSeq;
+    }
+
+    position = page.lastSeq;
+  }
 });
 
 const watchStream = Effect.fnUntraced(function* (

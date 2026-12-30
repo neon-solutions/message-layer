@@ -10,7 +10,7 @@ import { readEffectiveLevel } from "./notifications.js";
 import type { PermissionRequestApi } from "./permission-requests.js";
 import { decodeStreamType } from "./privacy.js";
 import type { PrivacyApi, ResolvedStreamChannel } from "./privacy.js";
-import { EventTypeSchema } from "./schemas.js";
+import { EventTypeSchema, REPLAY_PAGE_SIZE } from "./schemas.js";
 import type { NotificationLevel, Principal, StreamType } from "./schemas.js";
 import type { CursorRecord, DomainEvent, MessageRecord, NotifiedReplay } from "./types.js";
 import { parseJsonRecord, requireStorableInteger } from "./utils.js";
@@ -124,7 +124,7 @@ const replayEvents = <A, E>(
 ) =>
   Effect.gen(function* () {
     const fromSeq = yield* requireStorableInteger("fromSeq", options.fromSeq ?? 0);
-    const limit = Math.min(Math.max(options.limit ?? 200, 1), MAX_LIST_LIMIT * 2);
+    const limit = Math.min(Math.max(options.limit ?? REPLAY_PAGE_SIZE, 1), MAX_LIST_LIMIT * 2);
 
     return yield* deps.db.snapshot((tx) =>
       Effect.gen(function* () {
