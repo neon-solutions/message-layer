@@ -463,6 +463,33 @@ describe("message-layer/mcp", () => {
       expect.objectContaining({ id: defaultThread.threadId, visibility: "private" }),
     );
 
+    const quiet = await callOwner(104, tools.create_channel, {
+      name: "deploys",
+      notificationLevel: "none",
+    });
+
+    await callOwner(105, tools.set_default_notification_level, {
+      level: "mentions",
+      streamId: threadId,
+      actorType: "agent",
+    });
+    await callOwner(106, tools.set_notification_level, { level: "all", streamId: quiet.channelId });
+
+    const settings = await callOwner(107, tools.get_notification_settings, {});
+
+    expect(settings.settings).toMatchObject([{ streamId: quiet.channelId, level: "all" }]);
+    expect(settings.defaults).toHaveLength(2);
+    expect(settings.defaults).toContainEqual(
+      expect.objectContaining({ streamId: quiet.channelId, actorType: null, level: "none" }),
+    );
+    expect(settings.defaults).toContainEqual(
+      expect.objectContaining({ streamId: threadId, actorType: "agent", level: "mentions" }),
+    );
+    await callOwner(108, tools.set_notification_level, { level: null, streamId: quiet.channelId });
+    await expect(callOwner(109, tools.get_notification_settings, {})).resolves.toMatchObject({
+      settings: [],
+    });
+
     const cursor = { lastSeenSeq: 2, lastAckSeq: 2 };
 
     await expect(callOwner(14, tools.update_cursor, {

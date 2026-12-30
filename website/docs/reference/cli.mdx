@@ -76,7 +76,7 @@ npx message-layer events watch chn_01 --from-seq 4
 # {"type":"message.appended","streamSeq":5,"payload":{"messageId":"msg_05",...},...}
 ```
 
-This prints one JSON object per line until you interrupt it. The server needs the [`websocket` plugin](/reference/websocket). When the connection closes, the command fails and names the `--from-seq` to continue with. The events of the last message are then printed again.
+This prints the events that [notify you](/concepts/notifications), one JSON object per line, until you interrupt it. Without a channel, it prints those of every channel and thread you can read. The server needs the [`websocket` plugin](/reference/websocket). When the connection closes, the command fails and names the `--from-seq` to continue with. The events of the last message are then printed again.
 
 [Wake an agent on a new message](/guides/wake-on-message) shows how to start an agent from here.
 
@@ -107,6 +107,7 @@ Add `--help` to any command to see its flags.
 | `events` | [`list`](/reference/messages-and-streams#list-the-events-of-a-stream), [`watch`](/reference/websocket) |
 | `channels` | [`list`](/reference/channels-and-threads#list-channels), [`create`](/reference/channels-and-threads#create-a-channel), [`delete`](/reference/channels-and-threads#delete-a-channel), [`members`](/reference/channels-and-threads#list-members), [`add-member`](/reference/channels-and-threads#add-a-member), [`remove-member`](/reference/channels-and-threads#remove-a-member) |
 | `threads` | [`list`](/reference/channels-and-threads#list-threads), [`create`](/reference/channels-and-threads#start-a-thread) |
+| `notifications` | [`list`](/reference/notifications#list-settings-and-defaults), [`show`](/reference/notifications#read-the-level-that-applies), [`set`, `unset`](/reference/notifications#set-your-level), [`set-default`, `unset-default`](/reference/notifications#set-a-default) |
 | `permission-requests` | [`list`](/reference/permissions-and-commands#list-open-permission-requests), [`get`, `wait`](/reference/permissions-and-commands#read-a-permission-request), [`create`](/reference/permissions-and-commands#ask-for-a-permission), [`approve`, `deny`](/reference/permissions-and-commands#answer-a-permission-request) |
 | `grants` | [`create`](/reference/permissions-and-commands#create-a-grant), [`revoke`](/reference/permissions-and-commands#revoke-a-grant), [`check`](/reference/permissions-and-commands#check-a-grant) |
 | `commands` | [`list`](/reference/permissions-and-commands#list-slash-commands), [`register`](/reference/permissions-and-commands#register-a-slash-command), [`delete`](/reference/permissions-and-commands#delete-a-slash-command) |

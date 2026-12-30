@@ -7,6 +7,7 @@ export default defineMeta({
     "orgs-and-actors",
     "channels-and-threads",
     "messages-and-streams",
+    "notifications",
     "permissions-and-commands",
     "artifacts-and-audit",
     "websocket",

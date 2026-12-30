@@ -1,9 +1,9 @@
 ---
 title: WebSocket
-description: Subscribe to a channel or a thread over GET /v1/ws, catch up on past events, and receive new ones as they happen.
+description: Subscribe to a channel, a thread or everything you can read over GET /v1/ws, catch up on past events, and receive new ones as they happen.
 ---
 
-`GET /v1/ws` sends the events of a stream as they happen, after the ones you missed. The server needs the `websocket` plugin.
+`GET /v1/ws` sends the events of a stream that [notify you](/concepts/notifications) as they happen, after the ones you missed. The server needs the `websocket` plugin.
 
 ## Subscribe
 
@@ -43,6 +43,34 @@ socket.addEventListener("message", ({ data }) => {
 
 For a thread, pass `--stream-type thread` or `streamType: "thread"`. The SDK doesn't reconnect. When `onClose` runs, subscribe again [from where you were](#catch-up-and-reconnect).
 
+### Subscribe to everything
+
+Without a stream, one subscription covers every channel and thread you can read, including those you get access to later:
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer events watch
+```
+
+```ts SDK
+const subscription = client.subscribeAll({
+  onEvent: (event) => console.log(event.streamId, event.type),
+});
+```
+
+```js WebSocket
+socket.send(JSON.stringify({ type: "subscribe", streamId: null }));
+```
+
+</CodeGroup>
+
+It starts with the next event. To find what you missed, [count your unread messages](/reference/messages-and-streams#count-unread-messages).
+
+### Choose a level
+
+A subscription follows your notification settings, and a change applies from the next event. To replace them for one subscription, pass `notificationLevel`, or `--notification-level` in the CLI. With `"all"`, it also gets the events of a channel that notifies nobody.
+
 ## Authenticate
 
 | Caller | How |
@@ -57,8 +85,8 @@ An [API key](/reference#api-key) counts only as a header. The CLI sends it that 
 
 | `type` | Fields | What it does |
 | --- | --- | --- |
-| `subscribe` | `streamId`, `streamType`, `fromSeq` | Sends the events after `fromSeq`, 0 by default, and then new ones. One connection can subscribe to many streams |
-| `unsubscribe` | `streamId` | Stops the events of a stream |
+| `subscribe` | `streamId`, `streamType`, `fromSeq`, `notificationLevel` | Sends the events after `fromSeq`, 0 by default, and then new ones. One connection can subscribe to many streams. With `"streamId": null`, sends new events of every stream and takes no `streamType` or `fromSeq` |
+| `unsubscribe` | `streamId` | Stops the events of a stream, or with `null` those of the subscription to every stream |
 | `ping` | none | Returns `pong` |
 
 ## Frames you receive
@@ -66,8 +94,8 @@ An [API key](/reference#api-key) counts only as a header. The CLI sends it that 
 | `type` | Fields | When |
 | --- | --- | --- |
 | `welcome` | `actorId`, `orgId` | You connected |
-| `event` | `event` | Something happened in the stream |
-| `subscribed` | `streamId`, `lastSeq` | You have the past events, up to `lastSeq` |
+| `event` | `event` | Something happened that notifies you |
+| `subscribed` | `streamId`, `lastSeq`, `notificationLevel` | You have the past events, up to `lastSeq`, and the level they were chosen with. A subscription to every stream has only `"streamId": null` |
 | `unsubscribed` | `streamId` | You unsubscribed or lost access to the stream |
 | `error` | `error`, `code`, `streamId` | A frame was invalid, or you can't read the stream. The connection stays open. `code` and `streamId` can be missing |
 | `pong` | none | You sent a `ping` |
@@ -88,6 +116,7 @@ An [API key](/reference#api-key) counts only as a header. The CLI sends it that 
       "messageId": "msg_08",
       "actorId": "act_01",
       "partCount": 1,
+      "targetActorIds": [],
       "createdAt": "2026-06-15T18:07:00.000Z"
     },
     "createdAt": "2026-06-15T18:07:00.000Z"
@@ -99,7 +128,8 @@ The event names the message without its text. [List the messages](/reference/mes
 
 ## Catch up and reconnect
 
-- A subscription starts with up to 200 past events, plus any others at the last position. If you missed more, first page through [the events of the stream](/reference/messages-and-streams#list-the-events-of-a-stream).
+- When you subscribe both to one stream and to every stream, you get the events of that stream twice.
+- A subscription starts with up to 200 past events, plus any others at the last position. If you missed more, first page through [the events that notify you](/reference/messages-and-streams#list-the-events-that-notify-you).
 - Events of one message share a `streamSeq`: `message.appended`, `mention.recorded` and `command.invoked`. Save a position only after you have handled all of its events. To be safe, reconnect from one before it and skip what you have handled.
 - To recognize an event you had before, compare `type`, `streamSeq` and `payload.partIndex`. This works only for events that have a position.
 - Some events have no position, such as `cursor.updated` and `artifact.registered`. Their `streamSeq` is `null`, and you get them only while you are connected.

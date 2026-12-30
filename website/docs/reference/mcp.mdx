@@ -40,6 +40,8 @@ Call `mcp.dispose()` when your app stops.
 | `post_message` | [Post](/reference/messages-and-streams#post-a-message) text, with an `idempotencyKey` |
 | `edit_message`, `redact_message` | [Change](/reference/messages-and-streams#edit-a-message) or delete the content of a message |
 | `get_cursor`, `update_cursor` | [Keep your place](/reference/messages-and-streams#move-your-cursor) in a stream |
+| `get_notification_settings` | List [your settings and the defaults](/reference/notifications#list-settings-and-defaults) |
+| `set_notification_level`, `set_default_notification_level` | Change [what you](/reference/notifications#set-your-level) or [others](/reference/notifications#set-a-default) are notified of |
 | `list_members` | List the actors of the org |
 | `list_permission_requests`, `resolve_permission_request` | [Permission requests](/reference/permissions-and-commands#list-open-permission-requests) |
 
@@ -79,11 +81,14 @@ for await (const event of mentions) {
 | `permission_request.created` | Somebody asked for a permission. Sent to actors with `grant:create` |
 | `permission_request.resolved` | A request was answered. Sent to whoever asked and to actors with `grant:create` |
 
+Messages and mentions arrive when they [notify the subscriber](/concepts/notifications).
+
 ### Arguments
 
 | Argument | Events | Default | Description |
 | --- | --- | --- | --- |
 | `streamId` | messages and mentions | every stream you can read | One thread, or one channel with its threads |
+| `notificationLevel` | messages and mentions | your settings | Replaces your [notification settings](/concepts/notifications) for this subscription: `all`, `mentions` or `none` |
 | `includeOwn` | all | `false` | Also send events you caused. Leave it off so that an agent doesn't answer itself |
 
 ### Message events

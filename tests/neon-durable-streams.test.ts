@@ -1437,6 +1437,87 @@ describe("neon-durable-streams transport adapter and plugin", () => {
     }
   });
 
+  it("copies an event once somebody is notified of it", async () => {
+    const { pool } = await createPostgresFixture();
+    const db = await createPostgresDatabaseFromPool(pool, { closePool: false });
+    const bus = new InProcessEventBus();
+    const service = new MessageLayer(db, { bus });
+    const logs: string[] = [];
+
+    await Effect.runPromise(
+      migrateNeonDurableStreams(pool, { schema: "ds_levels", environmentId: "env-levels" }),
+    );
+
+    const transport = createNeonDurableStreamsTransport({
+      pool,
+      service,
+      bus,
+      schema: "ds_levels",
+      environmentId: "env-levels",
+      logger: (line) => logs.push(line),
+    });
+
+    try {
+      const orgId = await service.createOrg("Acme");
+      const alice = makePrincipal(orgId, await service.createActor(orgId, "human", "Alice"));
+      const bot = makePrincipal(orgId, await service.createActor(orgId, "agent", "Bot"));
+      const channelId = await service.createChannel(alice, "log", "public", "none");
+
+      const client = createNeonDurableStreamsClient({
+        baseUrl: "http://localhost",
+        fetch: transport.fetch,
+        headers: principalHeaders(alice),
+      });
+
+      const post = async (text: string) => {
+        await service.appendMessage(alice, {
+          streamId: channelId,
+          streamType: "channel",
+          parts: [{ type: "text", payload: { text } }],
+          idempotencyKey: text,
+        });
+        await transport.flush();
+      };
+
+      const copied = async () => {
+        const { events } = await Effect.runPromise(client.readEvents(channelId));
+
+        return events.map((event) => event.streamSeq);
+      };
+
+      await post("one");
+      await expect(Effect.runPromise(client.head(channelId))).resolves.toMatchObject({
+        exists: false,
+      });
+
+      await service.setNotificationLevel(bot, { level: "all", streamId: channelId });
+      await post("two");
+      await post("three");
+      await expect(copied()).resolves.toEqual([2, 3]);
+
+      await service.setNotificationLevel(bot, { level: null, streamId: channelId });
+      await post("four");
+      await service.setNotificationLevel(bot, { level: "all" });
+      await post("five");
+      await expect(copied()).resolves.toEqual([2, 3, 5]);
+
+      // Nobody is notified anymore, and the copy still goes with its channel.
+      await service.setNotificationLevel(bot, { level: "none" });
+      await service.deleteChannel({ ...alice, scopes: [...ALL_SCOPES, "channel:delete"] }, channelId);
+      await transport.flush();
+      await expect(
+        pool.query("SELECT active_stream_id FROM ds_levels.paths WHERE path=$1", [
+          `streams/${channelId}`,
+        ]),
+      ).resolves.toMatchObject({ rows: [{ active_stream_id: null }] });
+
+      expect(logs).toEqual([]);
+    } finally {
+      await transport.close();
+      await service.dispose();
+    }
+  });
+
   it("retries transient 5xx/thrown mirror failures idempotently, reports permanent errors, and bounds close flush by deadlineMs", async () => {
     const { pool } = await createPostgresFixture();
     const db = await createPostgresDatabaseFromPool(pool, { closePool: false });

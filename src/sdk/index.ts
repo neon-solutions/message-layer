@@ -30,7 +30,6 @@ import type {
   OrgMember,
   PermissionRequest,
   PermissionRequestRecord,
-  Principal,
   QueryMessagesOptions,
   QueryMessagesResult,
   RegisterArtifactInput,

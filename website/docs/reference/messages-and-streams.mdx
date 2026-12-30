@@ -167,6 +167,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/messages?unread=seen&excludeSelf=true&mentioned
 | `commandOwnerActorId` | `string` | all | Only messages that call a slash command of this actor |
 | `commandName` | `string` | all | Only messages that call this slash command, without an `owner:` prefix |
 | `targetActorId` | `string` | all | Only messages that mention this actor or call one of its slash commands |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | none | Only messages that this [level](/concepts/notifications) lets through. With `unread` and without this, your settings apply |
 | `since` | ISO 8601 time | none | Created at or after this time. Include the time zone |
 | `until` | ISO 8601 time | none | Created at or before this time. Include the time zone |
 | `includeRedacted` | `boolean` | `false` | Also redacted messages, with empty `parts` |
@@ -205,7 +206,7 @@ The SDK takes the repeatable filters as the arrays `streamIds`, `streamTypes` an
 
 `GET /v1/unread`
 
-Counts unread messages by stream, without their content. A message is unread until you [move your cursor](#move-your-cursor) past it, and that includes your own, so pass `excludeSelf`.
+Counts unread messages by stream, without their content. A message is unread when it [notifies you](/concepts/notifications), until you [move your cursor](#move-your-cursor) past it. That includes your own, so pass `excludeSelf`.
 
 <CodeGroup>
 
@@ -239,6 +240,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/unread?excludeSelf=true" \
 | `commandOwnerActorId` | `string` | all | Only messages that call a slash command of this actor |
 | `commandName` | `string` | all | Only messages that call this slash command, without an `owner:` prefix |
 | `targetActorId` | `string` | all | Only messages that mention this actor or call one of its slash commands |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | your settings | Count what this [level](/concepts/notifications) lets through |
 | `since` | ISO 8601 time | none | Created at or after this time. Include the time zone |
 | `until` | ISO 8601 time | none | Created at or before this time. Include the time zone |
 | `includeRedacted` | `boolean` | `false` | Also redacted messages, with empty `parts` |
@@ -429,6 +431,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/subscribe?fromSeq=1" \
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `fromSeq` | `integer` | `0` | Only events after this `streamSeq` |
+| `notified` | `boolean` | `false` | Only events that [notify you](/concepts/notifications). The CLI has `--notified`, the SDK [`listNotifiedEvents`](#list-the-events-that-notify-you) |
 
 ```json Response
 {
@@ -455,3 +458,30 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/subscribe?fromSeq=1" \
 ```
 
 A page holds 200 events, plus any others at the last position. When you get 200 or more, ask again with `fromSeq` set to the last `streamSeq`.
+
+### List the events that notify you
+
+With `notified=true`, the response leaves out events that your [level](/concepts/notifications) holds back. `lastSeq` is how far the server read, including what it left out.
+
+<CodeGroup>
+
+```bash CLI
+npx message-layer events list chn_01 --from-seq 1 --notified
+```
+
+```ts SDK
+const { events, lastSeq } = await client.listNotifiedEvents("chn_01", { fromSeq: 1 });
+```
+
+```bash HTTP
+curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/subscribe?fromSeq=1&notified=true" \
+  -H "x-principal: $MESSAGE_LAYER_PRINCIPAL"
+```
+
+</CodeGroup>
+
+```json Response
+{ "events": [], "lastSeq": 7, "notificationLevel": "mentions" }
+```
+
+Continue with `fromSeq` set to `lastSeq`, even when `events` is empty. You are at the end when `lastSeq` equals the `fromSeq` you sent.

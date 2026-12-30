@@ -5,7 +5,7 @@ description: Follow a channel over WebSocket from TypeScript, replay the events 
 
 ## Subscribe to a channel
 
-`subscribe(streamId, options)` opens a WebSocket, sends the events after `fromSeq` and then the new ones as they happen. The server needs the [`websocket` plugin](/plugins/auth-and-ops#websocket).
+`subscribe(streamId, options)` opens a WebSocket, sends the events after `fromSeq` that [notify you](/concepts/notifications) and then the new ones as they happen. The server needs the [`websocket` plugin](/plugins/auth-and-ops#websocket).
 
 ```ts
 const subscription = client.subscribe(channelId, {
@@ -28,11 +28,22 @@ subscription.close();
 | `onEvent` | `(event) => void` | yes | Called with each [event](/concepts/events-and-audit) |
 | `streamType` | `"channel" \| "thread"` | no | Defaults to `"channel"` |
 | `fromSeq` | `number` | no | Send the events after this position. Defaults to `0` |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | no | Replaces your notification settings for this subscription |
 | `onError` | `(error) => void` | no | Called when the connection fails or the server refuses the subscription |
 | `onClose` | `() => void` | no | Called when the connection closes. The client doesn't reconnect by itself |
 | `WebSocket` | `typeof WebSocket` | no | A replacement for the global `WebSocket` |
 
 An event of a message has its ID, so read the content with [`listMessages`](/reference/messages-and-streams).
+
+### Subscribe to everything
+
+`subscribeAll(options)` follows every channel and thread you can read with one connection. It takes the same options without `streamType` and `fromSeq`, and starts with the next event.
+
+```ts
+const subscription = client.subscribeAll({
+  onEvent: (event) => console.log(event.streamId, event.type),
+});
+```
 
 ### Subscribe to a server with an API key
 

@@ -506,6 +506,72 @@ describe("commands", () => {
     ).resolves.toEqual({ channelId: expect.any(String) });
   });
 
+  test("notification settings", async () => {
+    const as = { ...alice, scopes: [...alice.scopes, "notification:admin"] };
+    const admin = async (...args: string[]) => {
+      const result = await run(args, { as });
+
+      expect(result, args.join(" ")).toMatchObject({ ok: true, err: "" });
+
+      return result.json;
+    };
+
+    const { channelId } = await cli(
+      ...["channels", "create", "deploys", "--visibility", "public"],
+      ...["--notification-level", "none"],
+    );
+    const { messageId } = await cli("messages", "post", channelId, "Deployed");
+    const { threadId } = await cli(
+      ...["threads", "create", channelId, messageId, "--notification-level", "mentions"],
+    );
+
+    await expect(cli("notifications", "show", channelId)).resolves.toStrictEqual({
+      level: "none",
+      source: { type: "default", streamId: channelId, actorType: null },
+    });
+    await expect(cli("notifications", "show", threadId)).resolves.toMatchObject({
+      level: "mentions",
+    });
+    await expect(
+      cli("messages", "query", "--channel-id", channelId, "--unread", "seen"),
+    ).resolves.toMatchObject({ messages: [] });
+    await expect(
+      cli("messages", "unread", "--channel-id", channelId, "--notification-level", "all"),
+    ).resolves.toMatchObject({ totalUnread: 1 });
+    await expect(cli("events", "list", channelId, "--notified")).resolves.toStrictEqual({
+      events: [],
+      lastSeq: 1,
+      notificationLevel: "none",
+    });
+
+    await cli("notifications", "set", "all", "--stream-id", channelId);
+    await expect(cli("messages", "unread", "--channel-id", channelId)).resolves.toMatchObject({
+      totalUnread: 1,
+    });
+    await cli("notifications", "unset", "--stream-id", channelId);
+    await cli("notifications", "set", "mentions");
+    await admin("notifications", "set-default", "mentions", "--actor-type", "agent");
+    await expect(cli("notifications", "list")).resolves.toMatchObject({
+      settings: [{ streamId: null, level: "mentions" }],
+      defaults: expect.arrayContaining([
+        expect.objectContaining({ streamId: null, actorType: "agent", level: "mentions" }),
+        expect.objectContaining({ streamId: channelId, actorType: null, level: "none" }),
+      ]),
+    });
+
+    await admin("notifications", "unset-default", "--actor-type", "agent");
+    await admin("notifications", "unset-default", "--stream-id", channelId);
+    await cli("notifications", "unset");
+    await expect(cli("notifications", "show", channelId)).resolves.toStrictEqual({
+      level: "all",
+      source: null,
+    });
+    await expect(run(["notifications", "set-default", "none"])).resolves.toMatchObject({
+      ok: false,
+      err: expect.stringContaining("notification:admin"),
+    });
+  });
+
   test("a broken audit log fails", async () => {
     const { json: org } = await run(["orgs", "create", "Broken"], { as: null });
     const { json: actor } = await run(
@@ -788,6 +854,12 @@ describe("errors", () => {
     expect(visited).toStrictEqual([]);
   });
 
+  test("a position to continue from, without a stream", async () => {
+    await expect(failure(["events", "watch", "--from-seq", "3"])).resolves.toMatchObject({
+      err: expect.stringContaining("--from-seq needs a stream-id."),
+    });
+  });
+
   test("watching a stream that does not exist", async () => {
     await expect(failure(["events", "watch", "missing"])).resolves.toMatchObject({
       err: expect.stringContaining("not found: missing"),
@@ -903,6 +975,47 @@ describe("the executable", () => {
 });
 
 describe("a watched stream", () => {
+  test("every stream, until the server goes away", async () => {
+    const other = await startServer({
+      port: 0,
+      config: {
+        port: 0,
+        storage: { adapter: "pglite", path: "memory://" },
+        artifacts: { kind: "memory" },
+        plugins: [websocketPlugin()],
+      },
+    });
+    const orgId = await other.service.createOrg("Acme");
+    const ann = {
+      actorId: await other.service.createActor(orgId, "human", "Ann"),
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "cli",
+    };
+    const options = { as: ann, env: { MESSAGE_LAYER_BASE_URL: other.address } };
+    const log = await other.service.createChannel(ann, "log", "public", "none");
+    const open = await other.service.createChannel(ann, "open", "public");
+
+    const watching = run(["events", "watch"], options);
+
+    await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
+    await run(["messages", "post", log, "Unheard"], options);
+    await run(["messages", "post", open, "Heard"], options);
+    await new Promise((done) => setTimeout(done, 200));
+    await other.close();
+
+    const { ok, out, err } = await watching;
+
+    expect(ok).toBe(false);
+    expect(
+      out
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).streamId),
+    ).toStrictEqual([open]);
+    expect(err).toContain("Find what you missed with: message-layer messages unread");
+  });
+
   test("says where to continue when the server goes away", async () => {
     const other = await startServer({
       port: 0,

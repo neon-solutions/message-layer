@@ -315,6 +315,34 @@ describe("telegram bridge e2e (real HTTP, no core mocks)", () => {
     expect(telegram.calls("sendMessage")).toHaveLength(1);
   });
 
+  test("relays what the human is notified of", async () => {
+    if (!client || !server || !telegram) throw new Error("test harness not initialized");
+    const { service, address } = server;
+    const { admin, human, agent, channelId } = await bootstrap({ grantHumanAppend: true });
+    const setup = await createSetup({ admin, humanActorId: human.actorId, channelId });
+
+    await postWebhook(address, setup.setupId, latestWebhookSecret(), {
+      update_id: 1,
+      message: { message_id: 1, text: "bind", chat: { id: "4444", type: "private" } },
+    });
+    await service.setDefaultNotificationLevel(admin, { level: "none", streamId: channelId });
+
+    const send = async (text: string) =>
+      service.appendMessage(agent, {
+        streamId: channelId,
+        streamType: "channel",
+        parts: [{ type: "text", payload: { text } }],
+        idempotencyKey: text,
+      });
+
+    await send("unheard");
+    await service.setNotificationLevel(human, { level: "all", streamId: channelId });
+    await send("heard");
+    await waitFor(() => {
+      expect(telegram?.calls("sendMessage").map(({ body }) => body.text)).toEqual(["heard"]);
+    });
+  });
+
   test("records denied inbound status when bound human lacks message:append", async () => {
     if (!client || !server || !telegram) throw new Error("test harness not initialized");
     const { admin, human, channelId } = await bootstrap({ grantHumanAppend: false });

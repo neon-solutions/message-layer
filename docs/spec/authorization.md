@@ -68,6 +68,12 @@ the API include:
 | `thread:create`   | `channel`     | Create a thread in the channel.                |
 | `message:append`  | `channel` \| `thread` | Append a message to the stream.        |
 | `command:invoke`  | `channel` \| `thread` | Append and invoke a structured `command` part. |
+| `channel:admin`   | `channel`     | Moderate a channel, and set its default notification level and those of its threads. |
+| `notification:admin` | `org`      | Set the default notification levels of the org and of every channel and thread. |
+
+An actor needs no capability for its own notification settings, and none lets it
+read or change those of another actor. Creators set the default of their own
+channel or thread without a capability.
 
 Consumers (e.g. the agent kernel) may define and check their own capability
 names, such as `tool:execute:<toolName>`.

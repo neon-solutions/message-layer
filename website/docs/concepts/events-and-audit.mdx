@@ -3,7 +3,7 @@ title: Events and audit
 description: Follow a channel live or catch up later, keep read cursors, handle edits and redactions, and verify the audit log.
 ---
 
-Every change creates an event. Followers of a channel receive its events, plugins react to them, and the audit log keeps all of them.
+Every change creates an event. Followers of a channel receive the events that [notify them](/concepts/notifications), plugins react to them, and the audit log keeps all of them.
 
 ## Events
 
@@ -12,13 +12,13 @@ Every change creates an event. Followers of a channel receive its events, plugin
   "orgId": "org_01",
   "streamId": "chn_01",
   "type": "message.appended",
-  "payload": { "messageId": "msg_01", "actorId": "act_01" },
+  "payload": { "messageId": "msg_01", "actorId": "act_01", "targetActorIds": ["act_02"] },
   "streamSeq": 42,
   "createdAt": "2026-06-15T18:30:00.000Z"
 }
 ```
 
-Events carry IDs and positions, so read a message to get its content. There are two exceptions. A `permission_request.created` event can hold a preview of the message that needs approval, and `mention.recorded` holds the label of the mention.
+Events carry IDs and positions, so read a message to get its content. `targetActorIds` lists whom a message mentions and whose slash commands it calls. After an edit, it also has those of the version before. There are two exceptions. A `permission_request.created` event can hold a preview of the message that needs approval, and `mention.recorded` holds the label of the mention.
 
 ## Follow a channel
 
@@ -114,4 +114,4 @@ Replay includes only events with a `streamSeq`.
 | `command.deleted` | org | no | A slash command was removed |
 | `org.created` | org | no | An org was created |
 | `client.registered` | org | no | A client endpoint was registered |
-| `audit.logged` | org | no | A channel or an org was deleted |
+| `audit.logged` | org | no | A channel or an org was deleted, or a [notification setting](/reference/notifications) changed. `payload.kind` says which |

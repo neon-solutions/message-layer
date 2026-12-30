@@ -50,21 +50,6 @@ export const extractPrincipal = (req: IncomingMessage, url: URL): Principal | nu
   return parsePrincipalHeader(queryValue);
 };
 
-/** Why the principal may not read the stream anymore, or null when it may. */
-const findDenial = async (
-  ctx: ConnectionContext,
-  streamId: string,
-  streamType: StreamType,
-): Promise<string | null> => {
-  try {
-    await ctx.service.assertCanReadStream(ctx.principal, streamId, streamType);
-
-    return null;
-  } catch (error) {
-    return error instanceof PermissionError ? error.message : "subscription revoked";
-  }
-};
-
 /** Starts a subscription. Returns the frame that says why it failed, or null. */
 const findRefusal = async (
   ctx: ConnectionContext,
@@ -137,18 +122,20 @@ const judgeEvent = async (
     });
 
     // Whoever is notified can read the stream.
-    if (notified !== undefined || stream === null) {
-      return { notified: notified !== undefined, denial: null };
+    if (notified === undefined && stream !== null) {
+      await ctx.service.assertCanReadStream(ctx.principal, stream.streamId, stream.streamType);
     }
+
+    return { notified: notified !== undefined, denial: null };
   } catch (error) {
+    if (error instanceof PermissionError) {
+      return { notified: false, denial: error.message };
+    }
+
     ctx.logger(`[ws] notification check failed: ${String(error)}`);
 
     return { notified: false, denial: "subscription revoked" };
   }
-
-  const denial = await findDenial(ctx, stream.streamId, stream.streamType);
-
-  return { notified: false, denial };
 };
 
 /**

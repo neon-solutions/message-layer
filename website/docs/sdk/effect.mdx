@@ -59,7 +59,7 @@ Some inputs differ from the Promise client:
 
 - `apiKey`, and the `secret` of `createWebhookSubscription`, are `Redacted`.
 - `waitForPermissionResolution(requestId, { timeout, pollInterval })` takes durations such as `"5 minutes"`.
-- `subscribe` returns a [`Stream`](#follow-events).
+- `subscribe` and `subscribeAll` return a [`Stream`](#follow-events).
 
 ## Handle errors
 
@@ -91,7 +91,7 @@ The client doesn't retry by itself. You can retry `appendMessage`, because the s
 
 ## Follow events
 
-`subscribe(streamId, { streamType, fromSeq })` returns a `Stream` of the events after `fromSeq`, followed by the new ones. The server needs the [`websocket` plugin](/plugins/auth-and-ops#websocket), and your program a `Socket.WebSocketConstructor`:
+`subscribe(streamId, { streamType, fromSeq, notificationLevel })` returns a `Stream` of the events after `fromSeq` that [notify you](/concepts/notifications), followed by the new ones. `subscribeAll({ notificationLevel })` returns the new events of every channel and thread you can read. The server needs the [`websocket` plugin](/plugins/auth-and-ops#websocket), and your program a `Socket.WebSocketConstructor`:
 
 ```ts
 import { NodeWS } from "@effect/platform-node";

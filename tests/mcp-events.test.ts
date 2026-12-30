@@ -352,6 +352,31 @@ describe("MCP events", () => {
     await expect(read({ streamId: threadId, includeOwn: true })).resolves.toStrictEqual([reply]);
   });
 
+  it("sends what the subscriber's settings let through, or what the subscription asks for", async () => {
+    const { service, mcp, alice, agent } = await setup();
+    const log = await service.createChannel(alice, "log", "public", "none");
+    const { cursor } = await poll(mcp, { cursor: null });
+    const plain = await post(service, alice, log, text("Deployed"));
+    const look = await post(service, alice, log, text("Look"), {
+      type: "mention",
+      payload: { actorId: agent.actorId },
+    });
+
+    const read = async (args: Record<string, unknown> = {}, name = "message.appended") =>
+      poll(mcp, { name, cursor, arguments: args }).then(messageIds);
+
+    await expect(read()).resolves.toStrictEqual([]);
+    await expect(read({}, "mention.recorded")).resolves.toStrictEqual([]);
+    await expect(read({ notificationLevel: "all" })).resolves.toStrictEqual([plain, look]);
+    await expect(read({ notificationLevel: "mentions" })).resolves.toStrictEqual([look]);
+
+    await service.setNotificationLevel(agent, { level: "mentions", streamId: log });
+
+    await expect(read()).resolves.toStrictEqual([look]);
+    await expect(read({}, "mention.recorded")).resolves.toStrictEqual([look]);
+    await expect(read({ notificationLevel: "none" })).resolves.toStrictEqual([]);
+  });
+
   it("sends edits, redactions and mentions with the message as it is now", async () => {
     const { service, mcp, alice, agent, addActor } = await setup();
     const bob = await addActor("bob");
