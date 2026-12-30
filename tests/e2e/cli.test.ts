@@ -1082,6 +1082,8 @@ describe("a watched stream", () => {
 
     await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
     await run(["cursors", "update", channel.channelId, "1"], { as: ann, env });
+    await run(["messages", "post", channel.channelId, "Two"], { as: ann, env });
+    await run(["messages", "post", channel.channelId, "Three"], { as: ann, env });
     await new Promise((done) => setTimeout(done, 200));
     await other.close();
 
@@ -1097,8 +1099,10 @@ describe("a watched stream", () => {
     ).toStrictEqual([
       { type: "message.appended", streamSeq: 1 },
       { type: "cursor.updated", streamSeq: null },
+      { type: "message.appended", streamSeq: 2 },
+      { type: "message.appended", streamSeq: 3 },
     ]);
-    expect(err).toContain("Continue with: --from-seq 1");
+    expect(err).toContain("Continue with: --from-seq 2");
   });
 
   test("a mention after more events that don't notify than a subscription replays", async () => {
