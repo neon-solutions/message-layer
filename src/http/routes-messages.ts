@@ -1,6 +1,8 @@
 import { Effect } from "effect";
 import { HttpServerRequest } from "effect/http";
+import { ValidationFailedError } from "../core/errors.js";
 import { MessageService } from "../core/messages.js";
+import { NotificationLevelSchema } from "../core/schemas.js";
 import type { MessageLayerHttpApp } from "./app.js";
 import {
   decodeJsonBody,
@@ -12,6 +14,7 @@ import {
 } from "./helpers.js";
 import {
   decodeOptionalBoolQueryParam,
+  decodeOptionalEnumQueryParam,
   parseQueryMessagesParams,
   parseUnreadSummaryParams,
 } from "./query-messages-params.js";
@@ -130,12 +133,28 @@ const registerMessageStreamRoutes = (app: MessageLayerHttpApp): void => {
       const query = getSearchParams(req);
       const fromSeq = (yield* decodeOptionalIntQueryParam(query, "fromSeq")) ?? 0;
       const notified = yield* decodeOptionalBoolQueryParam(query, "notified");
+
+      const notificationLevel = yield* decodeOptionalEnumQueryParam(
+        query,
+        "notificationLevel",
+        NotificationLevelSchema,
+      );
+
       const messages = yield* MessageService;
 
       if (notified === true) {
-        const replay = yield* messages.replayNotified(principal, streamId, { fromSeq });
+        const replay = yield* messages.replayNotified(principal, streamId, {
+          fromSeq,
+          notificationLevel,
+        });
 
         return jsonResponse(replay);
+      }
+
+      if (notificationLevel !== undefined) {
+        return yield* ValidationFailedError.make({
+          message: "notificationLevel needs notified=true",
+        });
       }
 
       const events = yield* messages.subscribe(principal, streamId, { fromSeq });

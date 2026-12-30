@@ -302,11 +302,12 @@ const drive = async (steps: readonly Step[], observe: Observe): Promise<void> =>
 
   const posted = Map.groupBy(appended, (event) => event.streamId);
 
-  /** The index of each message among those the history posted in its stream. */
-  const indexes = (stream: StreamName, seqs: readonly number[]): number[] =>
-    (posted.get(ids[stream]) ?? []).flatMap(({ streamSeq }, index) =>
-      streamSeq !== null && seqs.includes(streamSeq) ? [index] : [],
-    );
+  /** The index of each message among those the history posted in its stream, not the first ones. */
+  const indexes = (stream: StreamName, seqs: readonly number[]): number[] => {
+    const known = (posted.get(ids[stream]) ?? []).map(({ streamSeq }) => streamSeq);
+
+    return seqs.map((seq) => known.indexOf(seq)).filter((index) => index !== -1);
+  };
 
   const levels = new Map<string, View["level"]>();
 
@@ -329,7 +330,16 @@ const drive = async (steps: readonly Step[], observe: Observe): Promise<void> =>
           key,
           {
             level: known,
-            notified: known === "denied" ? [] : indexes(stream, await seqsOf(name, stream)),
+            notified: indexes(
+              stream,
+              await seqsOf(name, stream).catch((error: unknown) => {
+                if (known === "denied" && error instanceof PermissionError) {
+                  return [];
+                }
+
+                throw error;
+              }),
+            ),
           },
         ]);
       }

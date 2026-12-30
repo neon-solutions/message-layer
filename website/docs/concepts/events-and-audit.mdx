@@ -32,7 +32,7 @@ Events carry IDs and positions, so read a message to get its content. `targetAct
 
 [Wake on a message](/guides/wake-on-message) shows how to start an agent with each of them.
 
-Replay returns events after a position. A page has about 200 events. While you get 200 or more, ask for the next page with the last `streamSeq` you received. A WebSocket subscription also starts with up to about 200 past events, so catch up with replay first when you are further behind.
+Replay returns events after a position. A page has about 200 events. While you get 200 or more, ask for the next page with the last `streamSeq` you received. A WebSocket subscription also looks at about 200 past events, so catch up with replay first when you are further behind.
 
 A subscription to a channel delivers the events of that channel. Events of the org, such as new grants, arrive through webhooks. Permission requests arrive through webhooks and MCP Events. To wait for one permission request, use `permission-requests wait` in the CLI.
 

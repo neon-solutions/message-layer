@@ -349,6 +349,7 @@ See [events.md](./events.md) for event types and ordering.
 |---------|--------|---------|-------------|
 | fromSeq | number | `0`     | Return events whose `streamSeq` is `> fromSeq`. Events without a `streamSeq` are not replayed. |
 | notified | `"true"` \| `"false"` | `"false"` | Leave out events that the principal's [level](#notifications) in the stream holds back. |
+| notificationLevel | `"all"` \| `"mentions"` \| `"none"` | the principal's level | Replaces the level for this request. `400` without `notified=true`. |
 
 **Response** `200`
 ```json

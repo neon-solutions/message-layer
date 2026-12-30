@@ -54,22 +54,24 @@ const subscription = client.subscribeAll({
 
 ## Replay missed events
 
-A subscription starts with up to about 200 past events. When you may be further behind, read the rest over HTTP first. `listStreamEvents` returns pages of 200, which can hold a few more because a page never splits one position.
+A subscription looks at about 200 past events, counting those that don't notify you. When you may be further behind, read the rest over HTTP first, then subscribe with `fromSeq: lastSeenSeq`. `listNotifiedEvents` reads as many events at a time, and `lastSeq` is how far it got.
 
 ```ts
 let lastSeenSeq = 0;
 
 while (true) {
-  const events = await client.listStreamEvents(channelId, { fromSeq: lastSeenSeq });
+  const { events, lastSeq } = await client.listNotifiedEvents(channelId, { fromSeq: lastSeenSeq });
 
   for (const event of events) {
     console.log(event.type, event.streamSeq);
   }
 
-  lastSeenSeq = events.at(-1)?.streamSeq ?? lastSeenSeq;
-  if (events.length < 200) break;
+  if (lastSeq === lastSeenSeq) break;
+  lastSeenSeq = lastSeq;
 }
 ```
+
+`listStreamEvents` returns every event, whatever your level is.
 
 To store your position on the server, use `updateCursor` and `getCursor`.
 

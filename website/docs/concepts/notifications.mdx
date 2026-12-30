@@ -66,7 +66,7 @@ The first of these that exists decides:
 2. The default of the thread, its channel, or the org, in this order. At each one, a default for the actor's type goes before one for every type
 3. `all`
 
-So an agent that chose `all` for the org also hears a channel with the default `none`. `notifications show` names the level and where it comes from:
+So an agent that chose `all` for the org also hears a channel with the default `none`. `notifications show` names your level and where it comes from. Without a setting of your own, that channel answers:
 
 ```bash
 npx message-layer notifications show chn_01
@@ -87,7 +87,7 @@ npx message-layer notifications show chn_01
 
 The level is read once for each event, so a change applies to the events after it. One that is already on its way can follow the old level or the new one. Unread counts use the current level for all messages after the cursor. When you switch a quiet channel to `all`, move your cursor first if you want to skip what is there.
 
-Unread counts and queries, the WebSocket, MCP events and webhooks also take a `notificationLevel` that replaces the settings for one request or subscription.
+Unread counts and queries, the WebSocket, MCP events, webhooks and the replay with `notified=true` also take a `notificationLevel` that replaces the settings for one request or subscription.
 
 Permission requests, grants and other events of the org belong to no channel, so no level applies to them.
 

@@ -147,7 +147,7 @@ const events = Stream.unwrap(
 );
 ```
 
-One message can cause several events with the same `streamSeq`, so the example starts one position earlier and an event can arrive twice. The server replays about 200 events. When you are further behind, read the rest with `listStreamEvents` first.
+One message can cause several events with the same `streamSeq`, so the example starts one position earlier and an event can arrive twice. The server replays about 200 events, counting those that don't notify you. When you can be further behind, read the rest with [`listNotifiedEvents`](/sdk/realtime#replay-missed-events) first.
 
 | Error | When | Retry |
 | --- | --- | --- |

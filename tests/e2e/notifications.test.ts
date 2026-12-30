@@ -260,6 +260,9 @@ describe("settings over HTTP", () => {
     await expect(
       asAgent.listNotifiedEvents(channelId, { fromSeq: replay.lastSeq }),
     ).resolves.toMatchObject({ events: [], lastSeq: 3 });
+    await expect(
+      asAgent.listNotifiedEvents(channelId, { fromSeq: 2, notificationLevel: "all" }),
+    ).resolves.toMatchObject({ events: [{ streamSeq: 3 }], notificationLevel: "all" });
     await expect(asAgent.listStreamEvents(channelId)).resolves.toHaveLength(4);
   });
 
@@ -277,6 +280,8 @@ describe("settings over HTTP", () => {
       ["GET", "/v1/unread?notificationLevel=loud", undefined],
       ["GET", "/v1/messages?notificationLevel=loud", undefined],
       ["GET", `/v1/streams/${channelId}/subscribe?notified=maybe`, undefined],
+      ["GET", `/v1/streams/${channelId}/subscribe?notified=true&notificationLevel=loud`, undefined],
+      ["GET", `/v1/streams/${channelId}/subscribe?notificationLevel=all`, undefined],
     ] as const) {
       await expect(request(method, path, body, admin), `${method} ${path}`).resolves.toMatchObject({
         status: 400,

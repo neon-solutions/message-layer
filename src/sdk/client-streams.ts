@@ -21,6 +21,7 @@ import type {
   Channel,
   ChannelMember,
   GrantRecord,
+  ListNotifiedEventsOptions,
   MessageRecord,
   NotificationLevel,
   NotifiedEvents,
@@ -240,10 +241,15 @@ export const buildMessageOperations = <E>(transport: SdkTransport<E>) => ({
         Effect.withSpan("message_layer.list_stream_events", { attributes: { streamId } }),
       ),
 
-  listNotifiedEvents: (streamId: string, options: { readonly fromSeq?: number } = {}) =>
+  listNotifiedEvents: (
+    streamId: string,
+    { fromSeq = 0, notificationLevel }: ListNotifiedEventsOptions = {},
+  ) =>
     transport
       .requestJson(
-        `/v1/streams/${streamId}/subscribe?fromSeq=${options.fromSeq ?? 0}&notified=true`,
+        `/v1/streams/${streamId}/subscribe?fromSeq=${fromSeq}&notified=true${
+          notificationLevel === undefined ? "" : `&notificationLevel=${notificationLevel}`
+        }`,
         NotifiedEventsSchema,
       )
       .pipe(

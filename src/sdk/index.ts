@@ -17,6 +17,7 @@ import type {
   CreatePermissionRequestInput,
   EffectiveNotificationLevel,
   GrantRecord,
+  ListNotifiedEventsOptions,
   MemoryHit,
   MemoryUnit,
   MessageLayerClientOptions,
@@ -204,7 +205,7 @@ export class MessageLayerClient {
   /** The events of a stream that you are notified of. */
   async listNotifiedEvents(
     streamId: string,
-    options?: { readonly fromSeq?: number },
+    options?: ListNotifiedEventsOptions,
   ): Promise<NotifiedEvents> {
     return this.run((sdk) => sdk.listNotifiedEvents(streamId, options));
   }

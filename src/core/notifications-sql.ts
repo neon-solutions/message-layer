@@ -1,7 +1,7 @@
 import type { SqlValue } from "../db.js";
 import { channelReadableSql, threadReadableSql } from "./readable-streams-sql.js";
 import type { SqlQuery } from "./readable-streams-sql.js";
-import type { NotificationLevel } from "./schemas.js";
+import type { NotificationLevel, Principal } from "./schemas.js";
 
 /** SQL expressions of the enclosing query that name one actor and one stream. */
 type SettingScope = {
@@ -49,6 +49,33 @@ export const levelOrOverrideSql = (
 ): SqlQuery =>
   override === undefined ? { sql: levelSql(scope), params: [] } : { sql: "?::text", params: [override] };
 
+/**
+ * The same for one actor in many streams. Reads its rows once, since a lookup for each stream adds
+ * up over thousands of threads. `join` goes to the readable streams `rs`, and `sql` is the level.
+ */
+export const levelOfActorSql = (principal: Principal): SqlQuery & {
+  readonly cte: string;
+  readonly join: string;
+} => ({
+  cte: `actor_levels AS MATERIALIZED (
+  SELECT ns.stream_id,
+         MAX(ns.level) FILTER (WHERE ns.actor_id <> '') AS own,
+         COALESCE(
+           MAX(ns.level) FILTER (WHERE ns.actor_id = '' AND ns.actor_type <> ''),
+           MAX(ns.level) FILTER (WHERE ns.actor_id = '' AND ns.actor_type = '')
+         ) AS fallback
+  FROM notification_settings ns
+  WHERE ns.org_id = ? AND ns.actor_id IN (?, '')
+    AND ns.actor_type IN ((SELECT type FROM actors WHERE id = ?), '')
+  GROUP BY ns.stream_id
+)`,
+  params: [principal.orgId, principal.actorId, principal.actorId],
+  join: `LEFT JOIN actor_levels in_stream ON in_stream.stream_id = rs.stream_id
+  LEFT JOIN actor_levels in_channel ON in_channel.stream_id = rs.channel_id
+  LEFT JOIN actor_levels in_org ON in_org.stream_id = ''`,
+  sql: "COALESCE(in_stream.own, in_channel.own, in_org.own, in_stream.fallback, in_channel.fallback, in_org.fallback, 'all')",
+});
+
 const READERS_SQL = `readers AS (
   SELECT a.id, a.org_id, a.type, c.id AS stream_id, c.id AS channel_id
   FROM channels c
@@ -76,6 +103,38 @@ type NotifiedActorsQuery = {
   readonly notificationLevel: NotificationLevel | undefined;
 };
 
+const STREAM_SQL = `stream AS (
+  SELECT org_id, id AS stream_id, id AS channel_id FROM channels WHERE id = ? AND org_id = ?
+  UNION ALL
+  SELECT org_id, id AS stream_id, channel_id FROM threads WHERE id = ? AND org_id = ?
+)`;
+
+/** For a type of actor in `stream`, without the settings of any actor. */
+const TYPE_DEFAULT_SQL = levelSql({
+  orgId: "s.org_id",
+  actorId: "''",
+  actorType: "types.type",
+  streamId: "s.stream_id",
+  channelId: "s.channel_id",
+});
+
+/**
+ * Whether the reader `r` has a chance: its type has the default `all`, it chose `all` somewhere, or
+ * the event addresses it. In a stream that notifies nobody, this rules out the readers without a
+ * lookup of the settings for each.
+ */
+const mayBeNotifiedSql = ({ orgId, addressed }: NotifiedActorsQuery): SqlQuery => ({
+  sql: `(r.type IN (
+    SELECT types.type FROM stream s CROSS JOIN (VALUES ('human'), ('agent'), ('app')) types(type)
+    WHERE ${TYPE_DEFAULT_SQL} = 'all'
+  ) OR r.id IN (
+    SELECT own.actor_id FROM notification_settings own
+    WHERE own.org_id = ? AND own.actor_id <> '' AND own.level = 'all'
+      AND own.stream_id IN (SELECT unnest(ARRAY[s.stream_id, s.channel_id, '']) FROM stream s)
+  ) OR ${isAnyOf("r.id", addressed)})`,
+  params: [orgId, ...addressed],
+});
+
 export const buildNotifiedActorsSql = (query: NotifiedActorsQuery): SqlQuery => {
   const { orgId, streamId, addressed, actorIds, limit, notificationLevel } = query;
 
@@ -90,11 +149,26 @@ export const buildNotifiedActorsSql = (query: NotifiedActorsQuery): SqlQuery => 
     notificationLevel,
   );
 
-  const params: SqlValue[] = [streamId, orgId, streamId, orgId, ...level.params, ...addressed];
+  const params: SqlValue[] = [streamId, orgId, streamId, orgId];
+  let sql = `WITH ${READERS_SQL}`;
+  let ruledOut = "FALSE";
 
-  let sql = `WITH ${READERS_SQL}
+  // For the few actors that a caller names, their own lookups cost less.
+  if (actorIds === undefined && notificationLevel === undefined) {
+    const mayBeNotified = mayBeNotifiedSql(query);
+
+    sql += `, ${STREAM_SQL}`;
+    ruledOut = `NOT ${mayBeNotified.sql}`;
+    params.push(streamId, orgId, streamId, orgId, ...mayBeNotified.params);
+  }
+
+  // A CASE, since Postgres can evaluate the operands of an AND in any order.
+  sql += `
 SELECT r.id FROM readers r
-WHERE CASE ${level.sql} WHEN 'all' THEN TRUE WHEN 'mentions' THEN ${isAnyOf("r.id", addressed)} ELSE FALSE END`;
+WHERE CASE WHEN ${ruledOut} THEN FALSE ELSE
+  CASE ${level.sql} WHEN 'all' THEN TRUE WHEN 'mentions' THEN ${isAnyOf("r.id", addressed)} ELSE FALSE END
+END`;
+  params.push(...level.params, ...addressed);
 
   if (actorIds !== undefined) {
     sql += ` AND ${isAnyOf("r.id", actorIds)}`;

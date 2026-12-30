@@ -1,12 +1,13 @@
-import { Console, Effect, Match, Option, Ref, Stream } from "effect";
+import { Console, Effect, Match, Option, Ref, Schema, Stream } from "effect";
 import { Argument, Command } from "effect/cli";
 import { MessageLayerClient } from "../sdk/effect.js";
 import type { MessageLayerClientOperations, SubscribeError } from "../sdk/effect.js";
+import { WebSocketEventSchema } from "../sdk/schemas.js";
 import type { WebSocketEvent } from "../sdk/types.js";
 import type { StreamScope, SubscriptionScope } from "../sdk/websocket.js";
 import { readConnection, requirePrincipal } from "./connection.js";
 import { anyStreamId, integer, levelOverride, switchFlag } from "./params.js";
-import { path, requestAndPrint, userError } from "./request.js";
+import { path, requestAndPrint, requestJson, userError } from "./request.js";
 
 const fromSeq = integer("from-seq", "Only after this sequence number");
 
@@ -20,14 +21,47 @@ const watchFailure = (error: SubscribeError, advice: string) =>
 
 const printEvent = (event: WebSocketEvent) => Console.log(JSON.stringify(event));
 
+const ReplaySchema = Schema.Struct({
+  events: Schema.Array(WebSocketEventSchema),
+  lastSeq: Schema.Finite,
+});
+
+/** Prints what happened after `fromSeq`, and returns how far it read. */
+const catchUp = Effect.fnUntraced(function* (
+  streamId: string,
+  { fromSeq: start = 0, notificationLevel }: StreamScope,
+) {
+  let position = start;
+
+  while (true) {
+    const { events: missed, lastSeq } = yield* requestJson(
+      {
+        path: path`/v1/streams/${streamId}/subscribe`,
+        query: { fromSeq: position, notified: true, notificationLevel },
+      },
+      ReplaySchema,
+    );
+
+    yield* Effect.forEach(missed, printEvent, { concurrency: 1, discard: true });
+
+    if (lastSeq === position) {
+      return position;
+    }
+
+    position = lastSeq;
+  }
+});
+
 const watchStream = Effect.fnUntraced(function* (
   client: MessageLayerClientOperations,
   streamId: string,
   options: StreamScope,
 ) {
-  const resumeSeq = yield* Ref.make(options.fromSeq ?? 0);
+  // A subscription replays one page, and all of it can be events that don't notify.
+  const start = yield* catchUp(streamId, options);
+  const resumeSeq = yield* Ref.make(start);
 
-  yield* client.subscribe(streamId, options).pipe(
+  yield* client.subscribe(streamId, { ...options, fromSeq: start }).pipe(
     Stream.runForEach((event) =>
       printEvent(event).pipe(
         // One before this event, because others with its number may still follow.
@@ -96,6 +130,7 @@ export const events = Command.make("events").pipe(
         streamId: anyStreamId,
         fromSeq,
         notified: switchFlag("notified", "Only those you are notified of"),
+        notificationLevel: levelOverride,
       },
       ({ streamId, ...query }) =>
         requestAndPrint({ path: path`/v1/streams/${streamId}/subscribe`, query }),

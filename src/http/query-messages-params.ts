@@ -42,7 +42,7 @@ const decodeOptionalStringQueryParam = (
   name: string,
 ): string | undefined => query.get(name) ?? undefined;
 
-const decodeOptionalEnumQueryParam = <A, I>(
+export const decodeOptionalEnumQueryParam = <A, I>(
   query: URLSearchParams,
   name: string,
   schema: Schema.Codec<A, I>,

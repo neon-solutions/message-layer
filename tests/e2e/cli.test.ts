@@ -860,6 +860,15 @@ describe("errors", () => {
     });
   });
 
+  test("watching every stream as an actor the org doesn't have", async () => {
+    const stranger = { actorId: "act_missing", orgId: "org_missing", scopes: [], provider: "cli" };
+
+    await expect(failure(["events", "watch"], { as: stranger })).resolves.toMatchObject({
+      out: "",
+      err: "\nERROR\n  actor is not in org\n",
+    });
+  });
+
   test("watching a stream that does not exist", async () => {
     await expect(failure(["events", "watch", "missing"])).resolves.toMatchObject({
       err: expect.stringContaining("not found: missing"),
@@ -996,7 +1005,7 @@ describe("the executable", () => {
 });
 
 describe("a watched stream", () => {
-  test("every stream, until the server goes away", async () => {
+  const startWatchedServer = async () => {
     const other = await startServer({
       port: 0,
       config: {
@@ -1006,6 +1015,20 @@ describe("a watched stream", () => {
         plugins: [websocketPlugin()],
       },
     });
+    let closing: Promise<void> | undefined;
+
+    const close = async () => {
+      closing ??= other.close();
+      await closing;
+    };
+
+    onTestFinished(close);
+
+    return { ...other, close };
+  };
+
+  test("every stream, until the server goes away", async () => {
+    const other = await startWatchedServer();
     const orgId = await other.service.createOrg("Acme");
     const ann = {
       actorId: await other.service.createActor(orgId, "human", "Ann"),
@@ -1038,15 +1061,7 @@ describe("a watched stream", () => {
   });
 
   test("says where to continue when the server goes away", async () => {
-    const other = await startServer({
-      port: 0,
-      config: {
-        port: 0,
-        storage: { adapter: "pglite", path: "memory://" },
-        artifacts: { kind: "memory" },
-        plugins: [websocketPlugin()],
-      },
-    });
+    const other = await startWatchedServer();
     const env = { MESSAGE_LAYER_BASE_URL: other.address };
     const { json: org } = await run(["orgs", "create", "Acme"], { as: null, env });
     const { json: actor } = await run(
@@ -1083,6 +1098,67 @@ describe("a watched stream", () => {
       { type: "message.appended", streamSeq: 1 },
       { type: "cursor.updated", streamSeq: null },
     ]);
-    expect(err).toContain("Continue with: --from-seq 0");
+    expect(err).toContain("Continue with: --from-seq 1");
+  });
+
+  test("a mention after more events that don't notify than a subscription replays", async () => {
+    const other = await startWatchedServer();
+    const orgId = await other.service.createOrg("Acme");
+    const [ann, bot] = [
+      await other.service.createActor(orgId, "human", "Ann"),
+      await other.service.createActor(orgId, "agent", "Bot"),
+    ].map((actorId) => ({
+      actorId,
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "cli",
+    }));
+
+    if (ann === undefined || bot === undefined) {
+      throw new Error("no actors");
+    }
+
+    const log = await other.service.createChannel(ann, "log", "public", "mentions");
+
+    const post = async (key: number, mentions: readonly string[]) => {
+      await other.service.appendMessage(ann, {
+        streamId: log,
+        streamType: "channel",
+        parts: [
+          { type: "text", payload: { text: "Hi" } },
+          ...mentions.map((actorId) => ({ type: "mention" as const, payload: { actorId } })),
+        ],
+        idempotencyKey: String(key),
+      });
+    };
+
+    for (let key = 1; key <= 210; key += 1) {
+      await post(key, []);
+    }
+
+    await post(211, [bot.actorId]);
+    await post(212, []);
+
+    const watching = run(["events", "watch", log], {
+      as: bot,
+      env: { MESSAGE_LAYER_BASE_URL: other.address },
+    });
+
+    await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
+    await other.close();
+
+    const { out, err } = await watching;
+
+    expect(
+      out
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .map(({ type, streamId, streamSeq }) => ({ type, streamId, streamSeq })),
+    ).toStrictEqual([
+      { type: "message.appended", streamId: log, streamSeq: 211 },
+      { type: "mention.recorded", streamId: log, streamSeq: 211 },
+    ]);
+    expect(err).toContain("Continue with: --from-seq 212");
   });
 });

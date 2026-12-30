@@ -125,7 +125,7 @@ See [Messages, streams and cursors](/reference/messages-and-streams).
 | `updateCursor(streamId, lastSeenSeq, lastAckSeq?)` | Move your cursor. `lastAckSeq` defaults to `lastSeenSeq` |
 | `getCursor(streamId)` | Read your cursor, or `null` |
 | `listStreamEvents(streamId, { fromSeq? })` | [Replay the events](/sdk/realtime#replay-missed-events) of a channel or thread |
-| `listNotifiedEvents(streamId, { fromSeq? })` | [Replay the events that notify you](/reference/messages-and-streams#list-the-events-that-notify-you) |
+| `listNotifiedEvents(streamId, { fromSeq?, notificationLevel? })` | [Replay the events that notify you](/reference/messages-and-streams#list-the-events-that-notify-you) |
 | `subscribe(streamId, options)` | [Follow the events](/sdk/realtime#subscribe-to-a-channel) over WebSocket |
 | `subscribeAll(options)` | [Follow every channel and thread](/sdk/realtime#subscribe-to-everything) over WebSocket |
 

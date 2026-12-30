@@ -220,6 +220,12 @@ export type StreamEvent = {
   readonly payload: JsonObject;
 };
 
+export type ListNotifiedEventsOptions = {
+  readonly fromSeq?: number;
+  /** Replaces your notification settings for this request. */
+  readonly notificationLevel?: NotificationLevel;
+};
+
 export type NotifiedEvents = {
   readonly events: StreamEvent[];
   /** Pass it as `fromSeq` for the next page. It counts the events that were left out. */

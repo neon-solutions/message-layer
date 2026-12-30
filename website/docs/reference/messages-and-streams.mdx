@@ -432,6 +432,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/streams/chn_01/subscribe?fromSeq=1" \
 | --- | --- | --- | --- |
 | `fromSeq` | `integer` | `0` | Only events after this `streamSeq` |
 | `notified` | `boolean` | `false` | Only events that [notify you](/concepts/notifications). The CLI has `--notified`, the SDK [`listNotifiedEvents`](#list-the-events-that-notify-you) |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | your settings | With `notified`, replaces your notification settings for this request |
 
 ```json Response
 {

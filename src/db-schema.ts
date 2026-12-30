@@ -230,6 +230,7 @@ CREATE TABLE IF NOT EXISTS notification_settings (
   PRIMARY KEY (org_id, stream_id, actor_id, actor_type)
 );
 
+CREATE INDEX IF NOT EXISTS idx_notification_settings_actor ON notification_settings(org_id, actor_id, stream_id);
 CREATE INDEX IF NOT EXISTS idx_actors_org ON actors(org_id);
 CREATE INDEX IF NOT EXISTS idx_messages_stream ON messages(stream_id, stream_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_changed ON messages(stream_id, changed_seq) WHERE changed_seq IS NOT NULL;

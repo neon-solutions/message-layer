@@ -9,6 +9,7 @@ import { buildNotifiedActorsSql } from "../../src/core/notifications-sql.js";
 import type { SqlQuery } from "../../src/core/readable-streams-sql.js";
 import { createPostgresDatabaseFromPool } from "../../src/db.js";
 import { MessageLayer } from "../../src/service.js";
+import type { UnreadSummaryOptions } from "../../src/types.js";
 import { bootstrapOrg } from "../helpers/harness.js";
 
 let pool: Pool;
@@ -114,4 +115,64 @@ test("unread counts of one actor cost the same as other actors add settings", as
   });
 
   expect(reads[1]?.buffers).toBeLessThan((reads[0]?.buffers ?? 0) + 40);
+});
+
+test("finding out that nobody is notified takes no lookup for each reader", async () => {
+  const { admin, orgId } = await bootstrapOrg(service);
+  const streamId = await service.createChannel(admin, "deploys", "public", "none");
+
+  const query = toPgQuery(
+    buildNotifiedActorsSql({
+      orgId,
+      streamId,
+      addressed: [],
+      actorIds: undefined,
+      limit: 1,
+      notificationLevel: undefined,
+    }),
+  );
+
+  const reads = await buffersRead(pool, {
+    query,
+    sizes: [100, 10_000],
+    seed: async (client, first, last) => {
+      await addActorsWithSettings(client, { orgId, streamId, first, last });
+      expect((await client.query(query)).rows).toEqual([]);
+    },
+  });
+
+  // A lookup reads several pages, so this many readers would take far more than one each.
+  expect(reads[1]?.buffers).toBeLessThan(10_000);
+});
+
+test("unread counts take no settings lookup for each thread", async () => {
+  const { admin, orgId } = await bootstrapOrg(service);
+  const streamId = await service.createChannel(admin, "general", "public");
+
+  await addActorsWithSettings(pool, { orgId, streamId, first: 1, last: 1000 });
+
+  const measure = async (options: UnreadSummaryOptions) => {
+    const validated = await Effect.runPromise(validateUnreadSummaryOptions(options));
+
+    const reads = await buffersRead(pool, {
+      query: toPgQuery(buildUnreadSummarySql(admin, validated)),
+      sizes: [100, 10_000],
+      seed: async (client, first, last) => {
+        await client.query(
+          `INSERT INTO threads(id,org_id,channel_id,parent_message_id,visibility,created_by_actor_id,created_at)
+           SELECT $1::text || '_' || n, $2, $1, $1 || n, 'public', $3, '2026-01-01T00:00:00Z'
+           FROM generate_series($4::int, $5::int) AS n`,
+          [streamId, orgId, admin.actorId, first, last],
+        );
+      },
+    });
+
+    return reads[1]?.buffers ?? 0;
+  };
+
+  // The level of the request takes the place of the settings, so nothing reads them.
+  const withoutSettings = await measure({ notificationLevel: "all" });
+
+  // A lookup reads at least one page, so one for each thread would add 10,000.
+  await expect(measure({})).resolves.toBeLessThan(withoutSettings + 1000);
 });

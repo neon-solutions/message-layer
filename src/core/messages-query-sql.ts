@@ -5,7 +5,7 @@ import type {
   ValidatedQueryMessagesOptions,
   ValidatedUnreadSummaryOptions,
 } from "./messages-query-validation.js";
-import { levelOrOverrideSql, READER_IN_STREAM } from "./notifications-sql.js";
+import { levelOfActorSql } from "./notifications-sql.js";
 import { buildReadableStreamsCte } from "./readable-streams-sql.js";
 import type { SqlQuery } from "./readable-streams-sql.js";
 import type { Principal, UnreadWatermark } from "./schemas.js";
@@ -151,28 +151,36 @@ const buildWhereClauses = (
 
 /**
  * The streams the query is about, each with the principal's notification level. Materialized, or
- * Postgres would look the level up again for every place that reads it.
+ * Postgres would work the level out again for every place that reads it.
  */
 const buildLeveledStreamsCte = (
   principal: Principal,
   options: ValidatedMessageQueryFilter,
 ): SqlQuery => {
   const readable = buildReadableStreamsCte(principal, options.scope);
-  const streams: WhereBuild = { clauses: ["me.id = ?"], params: [principal.actorId] };
-
-  const level = levelOrOverrideSql(READER_IN_STREAM, options.notificationLevel);
+  const streams: WhereBuild = { clauses: ["TRUE"], params: [] };
 
   pushStreamPredicates(options, streams.clauses, streams.params);
 
-  return {
-    sql: `${readable.sql},
-leveled_streams AS MATERIALIZED (
-  SELECT rs.stream_id, rs.stream_type, rs.channel_id, ${level.sql} AS level
+  const leveled = (level: string, joins: string): string => `leveled_streams AS MATERIALIZED (
+  SELECT rs.stream_id, rs.stream_type, rs.channel_id, ${level} AS level
   FROM readable_streams rs
-  CROSS JOIN actors me
+  ${joins}
   WHERE ${streams.clauses.join(" AND ")}
-)`,
-    params: [...readable.params, ...level.params, ...streams.params],
+)`;
+
+  if (options.notificationLevel !== undefined) {
+    return {
+      sql: `${readable.sql},\n${leveled("?::text", "")}`,
+      params: [...readable.params, options.notificationLevel, ...streams.params],
+    };
+  }
+
+  const own = levelOfActorSql(principal);
+
+  return {
+    sql: `${readable.sql},\n${own.cte},\n${leveled(own.sql, own.join)}`,
+    params: [...readable.params, ...own.params, ...streams.params],
   };
 };
 
