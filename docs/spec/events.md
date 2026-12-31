@@ -196,4 +196,5 @@ Audit sinks (`audit.sinks` of `MessageLayer`, or `AUDIT_OTLP_URL`) get a copy
 of the log. The core reads the entries from `audit_events` and stores the last
 one that each sink has in `audit_sink_positions`, one row per sink and org, so
 delivery is at least once and in order within an org. A lease on that row keeps
-two servers from sending the same org at the same time.
+two servers from sending the same org at the same time. A sink that times out gets
+fewer entries at once until it has caught up.

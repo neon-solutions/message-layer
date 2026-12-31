@@ -23,8 +23,10 @@ export const attributesOf = (record: LogRecord): Record<string, string | undefin
 
 /** An OTLP endpoint that takes everything, or answers what the test wants. */
 export const startCollector = async (
-  respond: (records: readonly LogRecord[], headers: IncomingHttpHeaders) => Answer | undefined = () =>
-    undefined,
+  respond: (
+    records: readonly LogRecord[],
+    headers: IncomingHttpHeaders,
+  ) => Answer | undefined | Promise<Answer | undefined> = () => undefined,
 ) => {
   const taken: LogRecord[] = [];
   const requests: { readonly headers: IncomingHttpHeaders; readonly records: number }[] = [];
@@ -38,7 +40,7 @@ export const startCollector = async (
 
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     const records: readonly LogRecord[] = body.resourceLogs[0].scopeLogs[0].logRecords;
-    const answer = respond(records, request.headers);
+    const answer = await respond(records, request.headers);
 
     requests.push({ headers: request.headers, records: records.length });
 
@@ -47,7 +49,7 @@ export const startCollector = async (
     }
 
     response.writeHead(answer?.status ?? 200, {
-      "content-type": "application/json",
+      ...(answer?.status === 204 ? {} : { "content-type": "application/json" }),
       ...answer?.headers,
     });
     response.end(answer === undefined ? "{}" : answer.body);

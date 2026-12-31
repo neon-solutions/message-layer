@@ -1,4 +1,4 @@
-import { Option, Predicate, Schema } from "effect";
+import { Option, Schema } from "effect";
 import { stableJson } from "../core/utils.js";
 import type { AuditEvent, AuditRejection, AuditSink } from "./sinks.js";
 
@@ -146,7 +146,7 @@ export const otlp = (options: OtlpOptions): AuditSink => {
 
     const answer = withoutCredentials(await response.text(), credentials);
     // A page for people means that the address is wrong, whatever its status says.
-    const isPage = response.headers.get("content-type")?.includes("text/html") === true;
+    const isPage = /text\/html/iu.test(response.headers.get("content-type") ?? "");
 
     if (response.ok && !isPage) {
       return partialRejection(answer);
@@ -159,28 +159,22 @@ export const otlp = (options: OtlpOptions): AuditSink => {
       throw new Error(reason);
     }
 
-    return events.length === 1 ? { rejected: 1, reason } : sendEach(events, signal);
+    return events.length === 1 ? { rejected: 1, reason } : sendHalves(events, signal);
   };
 
   /** One entry that the endpoint refuses must not take the others with it. */
-  const sendEach = async (
+  const sendHalves = async (
     events: readonly AuditEvent[],
     signal: AbortSignal,
   ): Promise<AuditRejection | undefined> => {
-    const answers = await Promise.all(
-      events.slice(0, 10).map(async (event) => send([event], signal)),
-    );
+    const middle = Math.ceil(events.length / 2);
+    // One after the other, so that the endpoint gets the entries in the order of the log.
+    const first = await send(events.slice(0, middle), signal);
+    const second = await send(events.slice(middle), signal);
 
-    const rest = events.length > 10 ? await sendEach(events.slice(10), signal) : undefined;
-    const rejections = [...answers, rest].filter((answer) => Predicate.isNotUndefined(answer));
-    const [first] = rejections;
-
-    return first === undefined
-      ? undefined
-      : {
-          rejected: rejections.reduce((sum, { rejected }) => sum + rejected, 0),
-          reason: first.reason,
-        };
+    return first === undefined || second === undefined
+      ? (first ?? second)
+      : { rejected: first.rejected + second.rejected, reason: first.reason };
   };
 
   return {

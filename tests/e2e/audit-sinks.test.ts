@@ -1,13 +1,16 @@
 import { createHash } from "node:crypto";
+import { setTimeout } from "node:timers/promises";
+import { Effect } from "effect";
+import { TestClock } from "effect/testing";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { AuditEvent, AuditSink, EventBus } from "../../src/index.js";
+import type { AuditEvent, AuditSink } from "../../src/index.js";
 import {
   defaultServerConfig,
-  InProcessEventBus,
   MessageLayer,
   otlp,
   startServer,
 } from "../../src/index.js";
+import { AuditDeliveryService, buildMessageLayerLive } from "../../src/service.js";
 import { bootstrapOrg, createServiceHarness } from "../helpers/harness.js";
 import { attributesOf, startCollector } from "../helpers/otlp-collector.js";
 import type { LogRecord } from "../helpers/otlp-collector.js";
@@ -37,8 +40,8 @@ const collect = async (...args: Parameters<typeof startCollector>) => {
 };
 
 /** Another server on the database of the harness. */
-const serviceWith = (sinks: readonly AuditSink[], bus: EventBus = new InProcessEventBus()) => {
-  const service = new MessageLayer(harness.db, { bus, audit: { sinks } });
+const serviceWith = (sinks: readonly AuditSink[]) => {
+  const service = new MessageLayer(harness.db, { audit: { sinks } });
 
   opened.push({ close: async () => service.dispose() });
 
@@ -292,14 +295,83 @@ describe("delivery", () => {
     expect(rows).toEqual([]);
   });
 
-  test("stops listening to the bus with the service", async () => {
-    const bus = new InProcessEventBus();
-    const service = new MessageLayer(harness.db, { bus, audit: { sinks: [memorySink().sink] } });
+  test("a slow sink gets fewer entries at once until it has all", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
 
-    await service.deliverAudit();
-    expect(bus.listenerCount()).toBe(1);
-    await service.dispose();
-    expect(bus.listenerCount()).toBe(0);
+    for (let index = 0; index < 205; index += 1) {
+      await harness.service.updateCursor(admin, await channelOf(admin), index, index);
+    }
+
+    const events: AuditEvent[] = [];
+    const sizes: number[] = [];
+    let isSlow = true;
+
+    const sink: AuditSink = {
+      name: "slow",
+      write: async (batch) => {
+        sizes.push(batch.length);
+
+        if (isSlow && batch.length > 10) {
+          // It has a shorter limit of its own, which it does not always keep.
+          if (batch.length < 100) {
+            throw new DOMException("Too slow", "TimeoutError");
+          }
+
+          await new Promise(() => undefined);
+        }
+
+        events.push(...batch);
+      },
+    };
+
+    await Effect.gen(function* () {
+      const delivery = yield* AuditDeliveryService;
+      const rows = yield* Effect.promise(async () => harness.service.auditRows(orgId));
+
+      while (events.length < rows.length) {
+        yield* TestClock.adjust("2 minutes");
+        // The database answers in real time.
+        yield* Effect.promise(async () => setTimeout(20));
+      }
+
+      expect(events.map(({ id }) => id)).toEqual(rows.map(({ id }) => id));
+      expect(sizes.slice(0, 6)).toEqual([100, 50, 25, 13, 10, 10]);
+
+      isSlow = false;
+
+      for (let index = 205; index < 305; index += 1) {
+        yield* Effect.promise(async () =>
+          harness.service.updateCursor(admin, await channelOf(admin), index, index),
+        );
+      }
+
+      yield* delivery.deliver;
+      expect(sizes.at(-1)).toBe(100);
+    }).pipe(
+      Effect.provide(buildMessageLayerLive(harness.db, { audit: { sinks: [sink] } })),
+      Effect.provide(TestClock.layer()),
+      Effect.runPromise,
+    );
+  });
+
+  test("an org that never stops writing does not keep the others waiting", async () => {
+    const busy = await bootstrapOrg(harness.service, "Busy");
+    const channelId = await channelOf(busy.admin);
+    let writes = 0;
+
+    const { sink, events } = memorySink(async ([first]) => {
+      if (first?.orgId === busy.orgId && writes < 20) {
+        writes += 1;
+        await harness.service.updateCursor(busy.admin, channelId, writes, writes);
+      }
+    });
+
+    const { orgId } = await bootstrapOrg(harness.service, "Quiet");
+    await serviceWith([sink]).deliverAudit();
+    expect(events.filter((entry) => entry.orgId === orgId)).toHaveLength(
+      (await harness.service.auditRows(orgId)).length,
+    );
+    expect(writes).toBe(1);
   });
 
   test("needs a name for each sink", () => {
@@ -307,6 +379,9 @@ describe("delivery", () => {
 
     for (const sinks of [[otlp({ url }), otlp({ url })], [otlp({ url, name: "" })]]) {
       expect(() => new MessageLayer(harness.db, { audit: { sinks } })).toThrow("name of its own");
+      expect(() => buildMessageLayerLive(harness.db, { audit: { sinks } })).toThrow(
+        "name of its own",
+      );
     }
   });
 });
@@ -355,15 +430,32 @@ describe("otlp()", () => {
       });
 
       const numbers = collector.taken.map((record) => Number(attributesOf(record)["audit.seq"]));
-      expect(numbers.toSorted((a, b) => a - b)).toEqual(
+      expect(numbers).toEqual(
         events.map(({ seq }) => seq).filter((seq) => !refused.includes(seq)),
       );
     }
 
     // Together they were too large, and each one alone is not.
-    const small = await collect((records) => (records.length > 1 ? { status: 413 } : undefined));
-    expect(await otlp({ url: small.url }).write([event(1), event(2)], { signal })).toBeUndefined();
-    expect(small.taken).toHaveLength(2);
+    const small = await collect(async (records) => {
+      if (records.length > 1) {
+        return { status: 413 };
+      }
+
+      // The first entries take the longest.
+      await setTimeout(20 / Number(attributesOf(records[0]!)["audit.seq"]));
+
+      return undefined;
+    });
+
+    const events = [1, 2, 3, 4, 5].map((seq) => event(seq));
+    expect(await otlp({ url: small.url }).write(events, { signal })).toBeUndefined();
+    expect(small.taken.map((record) => attributesOf(record)["audit.seq"])).toEqual([
+      "1",
+      "2",
+      "3",
+      "4",
+      "5",
+    ]);
   });
 
   test("reports the entries that the endpoint took and dropped", async () => {
@@ -392,7 +484,7 @@ describe("otlp()", () => {
     for (const [answer, message] of [
       [{ status: 401, body: "Who are you?" }, "answered 401: Who are you?"],
       [{ status: 429, body: "Slow down" }, "answered 429"],
-      [{ headers: { "content-type": "text/html" }, body: "<h1>Sign in" }, "answered 200: <h1>"],
+      [{ headers: { "content-type": "Text/HTML" }, body: "<h1>Sign in" }, "answered 200: <h1>"],
       [{ status: 307, headers: { location: elsewhere.url } }, "fetch failed"],
     ] as const) {
       const { url } = await collect(() => answer);

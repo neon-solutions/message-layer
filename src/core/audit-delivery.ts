@@ -6,15 +6,16 @@ import {
   Latch,
   Layer,
   Predicate,
+  Ref,
   Schedule,
   Schema,
   Semaphore,
 } from "effect";
+import { requireSinkNames } from "../audit/sinks.js";
 import type { AuditOptions, AuditSink } from "../audit/sinks.js";
 import { AuditEventRowSchema, toAuditRow } from "./audit.js";
 import { DatabaseService } from "./db.js";
 import type { DatabaseApi } from "./db.js";
-import { EventBusService } from "./events.js";
 
 class SinkFailed extends Schema.TaggedError<SinkFailed, { readonly brand: unique symbol }>()(
   "SinkFailed",
@@ -29,6 +30,8 @@ class SinkBusy extends Schema.TaggedError<SinkBusy, { readonly brand: unique sym
 
 const BATCH = 100;
 
+const SMALLEST_BATCH = 10;
+
 /** Longer than a write can take, so that only a server that stopped loses its lease. */
 const LEASE_MS = 3 * 60_000;
 
@@ -36,14 +39,17 @@ const ORGS_AT_ONCE = 4;
 
 const retries = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced("1 minute")]);
 
-const OrgSchema = Schema.Struct({ id: Schema.String });
-
 // The drivers disagree about the type of a BIGINT, so the queries return it as text.
 const PositionSchema = Schema.Struct({ seq: Schema.FiniteFromString });
+const BehindSchema = Schema.Struct({ id: Schema.String, newest: Schema.FiniteFromString });
 const EntrySchema = Schema.Struct({ ...AuditEventRowSchema.fields, ...PositionSchema.fields });
 
 const isoIn = (ms: number) =>
   Effect.map(Clock.currentTimeMillis, (now) => new Date(now + ms).toISOString());
+
+/** A sink with a shorter limit of its own fails with the same error, as `AbortSignal.timeout` does. */
+const isTooSlow = (failure: { readonly cause?: unknown }): boolean =>
+  Predicate.hasProperty(failure.cause, "name") && failure.cause.name === "TimeoutError";
 
 type Lease = {
   readonly id: string;
@@ -100,14 +106,21 @@ const releaseLease = (db: DatabaseApi, { sink, orgId, id }: Lease) =>
     id,
   ]);
 
+type Range = {
+  /** The last entry to send. Without it, an org that never stops writing would keep out the others. */
+  readonly newest: number;
+  readonly batch: number;
+};
+
 const nextEntries = Effect.fn("audit_delivery.next_entries")(function* (
   db: DatabaseApi,
   { orgId, position }: Lease,
+  { newest, batch }: Range,
 ) {
   const rows = yield* db.queryRows(
     `SELECT id,event_type,payload_json,prev_hash,event_hash,created_at,audit_seq::text AS seq
-     FROM audit_events WHERE org_id=? AND audit_seq > ? ORDER BY audit_seq LIMIT ${BATCH}`,
-    [orgId, position],
+     FROM audit_events WHERE org_id=? AND audit_seq > ? AND audit_seq <= ? ORDER BY audit_seq LIMIT ?`,
+    [orgId, position, newest, batch],
     EntrySchema,
   );
 
@@ -118,11 +131,12 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
   db: DatabaseApi,
   sink: AuditSink,
   lease: Lease,
+  range: Range,
 ) {
   let { position } = lease;
 
   for (;;) {
-    const events = yield* nextEntries(db, { ...lease, position });
+    const events = yield* nextEntries(db, { ...lease, position }, range);
     const last = events.at(-1);
 
     if (last === undefined) {
@@ -132,7 +146,16 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
     const rejection = yield* Effect.tryPromise({
       try: async (signal) => sink.write(events, { signal }),
       catch: (cause) => SinkFailed.make({ orgId: lease.orgId, cause }),
-    }).pipe(Effect.timeout("2 minutes"));
+    }).pipe(
+      Effect.timeoutOrElse({
+        duration: "2 minutes",
+        orElse: () =>
+          SinkFailed.make({
+            orgId: lease.orgId,
+            cause: new DOMException("It took over two minutes", "TimeoutError"),
+          }),
+      }),
+    );
 
     if (rejection !== undefined) {
       yield* Effect.logError(
@@ -146,26 +169,40 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
 });
 
 /** Whether the sink has everything that was in the log at the start. */
-const drain = Effect.fn("audit_delivery.drain")(function* (db: DatabaseApi, sink: AuditSink) {
+const drain = Effect.fn("audit_delivery.drain")(function* (
+  db: DatabaseApi,
+  sink: AuditSink,
+  batchSize: Ref.Ref<number>,
+) {
   const behind = yield* db.queryRows(
-    `SELECT o.id FROM organizations o
+    `SELECT o.id, (SELECT MAX(audit_seq) FROM audit_events WHERE org_id = o.id)::text AS newest
+     FROM organizations o
      LEFT JOIN audit_sink_positions p ON p.sink = ? AND p.org_id = o.id
      WHERE EXISTS (SELECT 1 FROM audit_events a
        WHERE a.org_id = o.id AND a.audit_seq > COALESCE(p.audit_seq, 0))`,
     [sink.name],
-    OrgSchema,
+    BehindSchema,
   );
+
+  const batch = yield* Ref.get(batchSize);
 
   const [, unfinished] = yield* Effect.partition(
     behind,
-    ({ id }) =>
+    ({ id, newest }) =>
       Effect.acquireUseRelease(
         takeLease(db, sink.name, id),
-        (lease) => catchUp(db, sink, lease),
+        (lease) => catchUp(db, sink, lease, { newest, batch }),
         (lease) => releaseLease(db, lease),
       ),
     { concurrency: ORGS_AT_ONCE },
   );
+
+  if (unfinished.length === 0) {
+    yield* Ref.set(batchSize, BATCH);
+  } else if (unfinished.some((failure) => isTooSlow(failure))) {
+    // The same entries at once would be too many again.
+    yield* Ref.set(batchSize, Math.max(SMALLEST_BATCH, Math.ceil(batch / 2)));
+  }
 
   const failures = unfinished.filter((error) => !Predicate.isTagged(error, "SinkBusy"));
 
@@ -194,14 +231,14 @@ export class AuditDeliveryService extends Context.Service<
   static readonly make = (sinks: readonly AuditSink[]) =>
     Effect.gen(function* () {
       const db = yield* DatabaseService;
-      const bus = yield* EventBusService;
 
       const startWorker = Effect.fn("audit_delivery.start_worker")(function* (sink: AuditSink) {
         // Open, because an earlier server can have stopped before it sent everything.
         const hasEntries = yield* Latch.make(true);
         const turn = yield* Semaphore.make(1);
+        const batchSize = yield* Ref.make(BATCH);
 
-        const inTurn = drain(db, sink).pipe(
+        const inTurn = drain(db, sink, batchSize).pipe(
           Effect.catch((error) =>
             Effect.as(Effect.logError("Reading the audit log for a sink failed", error), false),
           ),
@@ -210,7 +247,7 @@ export class AuditDeliveryService extends Context.Service<
 
         yield* Effect.acquireRelease(
           Effect.sync(() =>
-            bus.raw.subscribe(() => {
+            db.onWrite(() => {
               hasEntries.openUnsafe();
             }),
           ),
@@ -241,6 +278,11 @@ export class AuditDeliveryService extends Context.Service<
 
   static readonly layer = (
     options?: AuditOptions,
-  ): Layer.Layer<AuditDeliveryService, never, DatabaseService | EventBusService> =>
-    Layer.effect(this, this.make(options?.sinks ?? []));
+  ): Layer.Layer<AuditDeliveryService, never, DatabaseService> => {
+    const sinks = options?.sinks ?? [];
+
+    requireSinkNames(sinks);
+
+    return Layer.effect(this, this.make(sinks));
+  };
 }

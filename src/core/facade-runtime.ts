@@ -1,6 +1,5 @@
 import { Cause, Effect, Exit, ManagedRuntime, Option } from "effect";
 import type { Layer } from "effect";
-import { requireSinkNames } from "../audit/sinks.js";
 import type { SqlDatabase } from "../db.js";
 import { InProcessEventBus } from "../event-bus.js";
 import type { EventBus } from "../event-bus.js";
@@ -28,7 +27,6 @@ export class MessageLayerRuntime {
   public readonly runtime: ManagedRuntime.ManagedRuntime<MessageLayerServices, never>;
 
   constructor(db: SqlDatabase, options: MessageLayerOptions = {}) {
-    requireSinkNames(options.audit?.sinks ?? []);
     this.db = db;
     this.bus = options.bus ?? new InProcessEventBus();
     this.storage = options.storage ?? new InMemoryStorageAdapter();

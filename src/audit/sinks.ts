@@ -23,6 +23,7 @@ export type AuditSink = {
   /**
    * Gets up to 100 entries of one org, in the order of the log. Throw to get the same entries again
    * later. An entry can come twice, also when this did not fail. `signal` aborts after two minutes.
+   * After that, or a `TimeoutError` of your own, the entries come again in smaller batches.
    */
   readonly write: (
     events: readonly AuditEvent[],
