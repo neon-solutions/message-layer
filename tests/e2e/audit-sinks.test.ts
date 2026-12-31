@@ -304,14 +304,14 @@ describe("delivery", () => {
 
     const events: AuditEvent[] = [];
     const sizes: number[] = [];
-    let isSlow = true;
+    let capacity = 1;
 
     const sink: AuditSink = {
       name: "slow",
       write: async (batch) => {
         sizes.push(batch.length);
 
-        if (isSlow && batch.length > 10) {
+        if (batch.length > capacity) {
           // It has a shorter limit of its own, which it does not always keep.
           if (batch.length < 100) {
             throw new DOMException("Too slow", "TimeoutError");
@@ -335,9 +335,9 @@ describe("delivery", () => {
       }
 
       expect(events.map(({ id }) => id)).toEqual(rows.map(({ id }) => id));
-      expect(sizes.slice(0, 6)).toEqual([100, 50, 25, 13, 10, 10]);
+      expect(sizes.slice(0, 10)).toEqual([100, 50, 25, 13, 7, 4, 2, 1, 1, 1]);
 
-      isSlow = false;
+      capacity = 100;
 
       for (let index = 205; index < 305; index += 1) {
         yield* Effect.promise(async () =>
@@ -352,6 +352,32 @@ describe("delivery", () => {
       Effect.provide(TestClock.layer()),
       Effect.runPromise,
     );
+  });
+
+  test("a slow sink gets fewer entries at once from a host that stops after each attempt", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+
+    for (let index = 0; index < 20; index += 1) {
+      await harness.service.updateCursor(admin, await channelOf(admin), index, index);
+    }
+
+    const { sink, events } = memorySink(async (batch) => {
+      if (batch.length > 9) {
+        await new Promise(() => undefined);
+      }
+    });
+
+    for (let attempts = 0; attempts < 5; attempts += 1) {
+      const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
+      const stopped = service.deliverAudit().catch(() => undefined);
+
+      await Promise.race([stopped, setTimeout(200)]);
+      await service.dispose();
+      await stopped;
+    }
+
+    const rows = await harness.service.auditRows(orgId);
+    expect(events.map(({ id }) => id)).toEqual(rows.map(({ id }) => id));
   });
 
   test("an org that never stops writing does not keep the others waiting", async () => {
@@ -377,7 +403,14 @@ describe("delivery", () => {
   test("needs a name for each sink", () => {
     const url = "https://example.com/v1/logs";
 
-    for (const sinks of [[otlp({ url }), otlp({ url })], [otlp({ url, name: "" })]]) {
+    const { name: _, ...nameless } = otlp({ url });
+
+    for (const sinks of [
+      [otlp({ url }), otlp({ url })],
+      [otlp({ url, name: "" })],
+      // As JavaScript allows it.
+      [JSON.parse(JSON.stringify(nameless))],
+    ]) {
       expect(() => new MessageLayer(harness.db, { audit: { sinks } })).toThrow("name of its own");
       expect(() => buildMessageLayerLive(harness.db, { audit: { sinks } })).toThrow(
         "name of its own",

@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import {
+  Cause,
   Clock,
   Context,
   Effect,
+  Exit,
   Latch,
   Layer,
+  Option,
   Predicate,
-  Ref,
   Schedule,
   Schema,
   Semaphore,
@@ -30,8 +32,6 @@ class SinkBusy extends Schema.TaggedError<SinkBusy, { readonly brand: unique sym
 
 const BATCH = 100;
 
-const SMALLEST_BATCH = 10;
-
 /** Longer than a write can take, so that only a server that stopped loses its lease. */
 const LEASE_MS = 3 * 60_000;
 
@@ -41,6 +41,7 @@ const retries = Schedule.min([Schedule.exponential("1 second"), Schedule.spaced(
 
 // The drivers disagree about the type of a BIGINT, so the queries return it as text.
 const PositionSchema = Schema.Struct({ seq: Schema.FiniteFromString });
+const LeaseSchema = Schema.Struct({ ...PositionSchema.fields, timeouts: Schema.Finite });
 const BehindSchema = Schema.Struct({ id: Schema.String, newest: Schema.FiniteFromString });
 const EntrySchema = Schema.Struct({ ...AuditEventRowSchema.fields, ...PositionSchema.fields });
 
@@ -57,9 +58,14 @@ type Lease = {
   readonly orgId: string;
   /** The last entry that the sink has. */
   readonly position: number;
+  /** Writes in a row that took too long, with the one that comes now. */
+  readonly timeouts: number;
 };
 
-/** Makes this the only server that sends these entries. */
+/**
+ * Makes this the only server that sends these entries. The write counts as too slow until its end,
+ * because a host can stop the server before that.
+ */
 const takeLease = Effect.fn("audit_delivery.take_lease")(function* (
   db: DatabaseApi,
   sink: string,
@@ -68,19 +74,19 @@ const takeLease = Effect.fn("audit_delivery.take_lease")(function* (
   const id = randomUUID();
 
   const taken = yield* db.queryRowOne(
-    `INSERT INTO audit_sink_positions AS p (sink, org_id, audit_seq, lease, leased_until)
-     VALUES (?,?,0,?,?)
+    `INSERT INTO audit_sink_positions AS p (sink, org_id, audit_seq, lease, leased_until, timeouts)
+     VALUES (?,?,0,?,?,1)
      ON CONFLICT (sink, org_id) DO UPDATE
-       SET lease = excluded.lease, leased_until = excluded.leased_until
+       SET lease = excluded.lease, leased_until = excluded.leased_until, timeouts = p.timeouts + 1
        WHERE p.lease IS NULL OR p.leased_until < ?
-     RETURNING audit_seq::text AS seq`,
+     RETURNING audit_seq::text AS seq, timeouts`,
     [sink, orgId, id, yield* isoIn(LEASE_MS), yield* isoIn(0)],
-    PositionSchema,
+    LeaseSchema,
   );
 
   return taken === null
     ? yield* SinkBusy.make({})
-    : { id, sink, orgId, position: taken.seq };
+    : { id, sink, orgId, position: taken.seq, timeouts: taken.timeouts };
 });
 
 const savePosition = Effect.fn("audit_delivery.save_position")(function* (
@@ -88,9 +94,16 @@ const savePosition = Effect.fn("audit_delivery.save_position")(function* (
   lease: Lease,
 ) {
   const saved = yield* db.query(
-    `UPDATE audit_sink_positions SET audit_seq=?, leased_until=?
+    `UPDATE audit_sink_positions SET audit_seq=?, leased_until=?, timeouts=?
      WHERE sink=? AND org_id=? AND lease=? RETURNING audit_seq`,
-    [lease.position, yield* isoIn(LEASE_MS), lease.sink, lease.orgId, lease.id],
+    [
+      lease.position,
+      yield* isoIn(LEASE_MS),
+      lease.timeouts - 1,
+      lease.sink,
+      lease.orgId,
+      lease.id,
+    ],
   );
 
   // A host can stop a server for longer than its lease and then let it go on.
@@ -99,44 +112,61 @@ const savePosition = Effect.fn("audit_delivery.save_position")(function* (
   }
 });
 
-const releaseLease = (db: DatabaseApi, { sink, orgId, id }: Lease) =>
-  db.query("UPDATE audit_sink_positions SET lease=NULL WHERE sink=? AND org_id=? AND lease=?", [
-    sink,
-    orgId,
-    id,
-  ]);
+/** What the database keeps as `timeouts`, or null for what it has. */
+const timeoutsAfter = (
+  exit: Exit.Exit<void, { readonly cause?: unknown }>,
+  { timeouts }: Lease,
+): number | null =>
+  Exit.match(exit, {
+    onSuccess: () => 0,
+    onFailure: (cause) =>
+      Option.match(Cause.findErrorOption(cause), {
+        // The host stopped, so nobody knows how long the write would have taken.
+        onNone: () => null,
+        onSome: (failure) => (isTooSlow(failure) ? timeouts : timeouts - 1),
+      }),
+  });
 
-type Range = {
-  /** The last entry to send. Without it, an org that never stops writing would keep out the others. */
-  readonly newest: number;
-  readonly batch: number;
-};
+const releaseLease = (
+  db: DatabaseApi,
+  lease: Lease,
+  exit: Exit.Exit<void, { readonly cause?: unknown }>,
+) =>
+  db.query(
+    `UPDATE audit_sink_positions SET lease=NULL, timeouts=COALESCE(?::integer, timeouts)
+     WHERE sink=? AND org_id=? AND lease=?`,
+    [timeoutsAfter(exit, lease), lease.sink, lease.orgId, lease.id],
+  );
 
 const nextEntries = Effect.fn("audit_delivery.next_entries")(function* (
   db: DatabaseApi,
-  { orgId, position }: Lease,
-  { newest, batch }: Range,
+  { orgId, position, timeouts }: Lease,
+  newest: number,
 ) {
   const rows = yield* db.queryRows(
     `SELECT id,event_type,payload_json,prev_hash,event_hash,created_at,audit_seq::text AS seq
      FROM audit_events WHERE org_id=? AND audit_seq > ? AND audit_seq <= ? ORDER BY audit_seq LIMIT ?`,
-    [orgId, position, newest, batch],
+    [orgId, position, newest, Math.ceil(BATCH / 2 ** (timeouts - 1))],
     EntrySchema,
   );
 
   return rows.map((row) => Object.assign(toAuditRow(row), { orgId, seq: row.seq }));
 });
 
+/**
+ * Sends the entries up to `newest`. Without this end, an org that never stops writing would keep the
+ * others from the sink.
+ */
 const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
   db: DatabaseApi,
   sink: AuditSink,
   lease: Lease,
-  range: Range,
+  newest: number,
 ) {
   let { position } = lease;
 
   for (;;) {
-    const events = yield* nextEntries(db, { ...lease, position }, range);
+    const events = yield* nextEntries(db, { ...lease, position }, newest);
     const last = events.at(-1);
 
     if (last === undefined) {
@@ -172,7 +202,6 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
 const drain = Effect.fn("audit_delivery.drain")(function* (
   db: DatabaseApi,
   sink: AuditSink,
-  batchSize: Ref.Ref<number>,
 ) {
   const behind = yield* db.queryRows(
     `SELECT o.id, (SELECT MAX(audit_seq) FROM audit_events WHERE org_id = o.id)::text AS newest
@@ -184,25 +213,16 @@ const drain = Effect.fn("audit_delivery.drain")(function* (
     BehindSchema,
   );
 
-  const batch = yield* Ref.get(batchSize);
-
   const [, unfinished] = yield* Effect.partition(
     behind,
     ({ id, newest }) =>
       Effect.acquireUseRelease(
         takeLease(db, sink.name, id),
-        (lease) => catchUp(db, sink, lease, { newest, batch }),
-        (lease) => releaseLease(db, lease),
+        (lease) => catchUp(db, sink, lease, newest),
+        (lease, exit) => releaseLease(db, lease, exit),
       ),
     { concurrency: ORGS_AT_ONCE },
   );
-
-  if (unfinished.length === 0) {
-    yield* Ref.set(batchSize, BATCH);
-  } else if (unfinished.some((failure) => isTooSlow(failure))) {
-    // The same entries at once would be too many again.
-    yield* Ref.set(batchSize, Math.max(SMALLEST_BATCH, Math.ceil(batch / 2)));
-  }
 
   const failures = unfinished.filter((error) => !Predicate.isTagged(error, "SinkBusy"));
 
@@ -236,9 +256,8 @@ export class AuditDeliveryService extends Context.Service<
         // Open, because an earlier server can have stopped before it sent everything.
         const hasEntries = yield* Latch.make(true);
         const turn = yield* Semaphore.make(1);
-        const batchSize = yield* Ref.make(BATCH);
 
-        const inTurn = drain(db, sink, batchSize).pipe(
+        const inTurn = drain(db, sink).pipe(
           Effect.catch((error) =>
             Effect.as(Effect.logError("Reading the audit log for a sink failed", error), false),
           ),

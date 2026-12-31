@@ -203,6 +203,8 @@ CREATE TABLE IF NOT EXISTS audit_sink_positions (
   audit_seq BIGINT NOT NULL,
   lease TEXT,
   leased_until TEXT,
+  -- Writes in a row that took too long. Each one halves the next batch.
+  timeouts INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (sink, org_id)
 );
 

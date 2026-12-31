@@ -1,3 +1,4 @@
+import { Predicate } from "effect";
 import type { AuditRow } from "../core/types.js";
 
 /** One entry of the audit log. `orgId` and `seq` together identify it. */
@@ -37,9 +38,12 @@ export type AuditOptions = {
 
 /** Two sinks with one name would share their position, and each would miss entries. */
 export const requireSinkNames = (sinks: readonly AuditSink[]): void => {
-  const names = new Set(sinks.map(({ name }) => name));
+  const names = new Set(
+    // JavaScript callers can leave the name out.
+    sinks.flatMap(({ name }) => (Predicate.isString(name) && name.length > 0 ? [name] : [])),
+  );
 
-  if (names.has("") || names.size < sinks.length) {
+  if (names.size < sinks.length) {
     throw new Error("Every audit sink needs a name of its own");
   }
 };
