@@ -109,9 +109,10 @@ test("sends an entry whose caller went away while Postgres saved it", async () =
     expect(rows.map(({ eventType }) => eventType)).toContain("channel.created");
     await vi.waitFor(() => expect(own()).toEqual(rows.map(({ id }) => id)), 10_000);
   } finally {
+    // In a failed test the write still waits for the lock, and the drop would wait for the write.
+    await holder.release(true);
     await db.query("DROP TRIGGER IF EXISTS wait_at_commit ON audit_events");
     await db.query("DROP FUNCTION IF EXISTS wait_at_commit()");
-    await holder.release(true);
     await service.dispose();
     await db.close?.();
   }

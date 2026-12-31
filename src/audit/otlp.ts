@@ -63,6 +63,12 @@ const PartialSuccessSchema = Schema.fromJsonString(
 
 const decodePartialSuccess = Schema.decodeUnknownOption(PartialSuccessSchema);
 
+/** JSON can write a character of a credential as `\/` or `\u002B`. */
+const withoutJsonEscapes = (json: string): string =>
+  json.replaceAll(/\\(?:u[\da-f]{4}|["\\/])/giu, (escape) =>
+    escape.length > 2 ? String.fromCodePoint(Number.parseInt(escape.slice(2), 16)) : escape.slice(1),
+  );
+
 /** Removes the credentials from an answer that repeats them. */
 const withoutCredentials = (answer: string, headers: Readonly<Record<string, string>>): string => {
   // The endpoint can repeat the token without the word `Bearer`.
@@ -72,7 +78,10 @@ const withoutCredentials = (answer: string, headers: Readonly<Record<string, str
     // One can be a part of another.
     .toSorted((a, b) => b.length - a.length);
 
-  return secrets.reduce((shown, secret) => shown.replaceAll(secret, "***"), answer);
+  const mask = (content: string): string =>
+    secrets.reduce((shown, secret) => shown.replaceAll(secret, "***"), content);
+
+  return mask(withoutJsonEscapes(mask(answer)));
 };
 
 /**
@@ -156,13 +165,21 @@ export const otlp = (options: OtlpOptions): AuditSink => {
     // A page for people means that the address is wrong, whatever its status says.
     const isPage = /text\/html/iu.test(response.headers.get("content-type") ?? "");
 
-    if (response.ok && !isPage) {
+    // Loki answers 260 when it takes no entries at all.
+    const isTaken = response.ok && response.status !== 260 && !isPage;
+
+    if (isTaken) {
       return partialRejection(answer, credentials);
     }
 
     const reason = `The OTLP endpoint answered ${response.status}: ${withoutCredentials(answer, credentials).slice(0, 500)}`;
     // Another attempt with the same content gets the same answer. Proxies send a 413 as a page.
     const isRefused = response.status === 413 || (response.status === 400 && !isPage);
+
+    // A rate limit can be lower than the size of the batch.
+    if (response.status === 429 && events.length > 1) {
+      throw new DOMException(reason, "TimeoutError");
+    }
 
     if (!isRefused) {
       throw new Error(reason);

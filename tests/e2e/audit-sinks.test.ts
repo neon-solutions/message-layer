@@ -564,6 +564,21 @@ describe("otlp()", () => {
     ]);
   });
 
+  test("asks for fewer entries when a rate limit refuses several of them", async () => {
+    const { url } = await collect(() => ({ status: 429, body: "Slow down" }));
+    const sink = otlp({ url });
+    const message = "The OTLP endpoint answered 429: Slow down";
+
+    await expect(sink.write([event(1), event(2)], { signal })).rejects.toMatchObject({
+      name: "TimeoutError",
+      message,
+    });
+    await expect(sink.write([event(1)], { signal })).rejects.toMatchObject({
+      name: "Error",
+      message,
+    });
+  });
+
   test("asks for fewer entries when the endpoint took only the first of them", async () => {
     let taken = 0;
 
@@ -614,6 +629,7 @@ describe("otlp()", () => {
         { status: 400, headers: { "content-type": "text/html" }, body: "<h1>Wrong" },
         "answered 400: <h1>",
       ],
+      [{ status: 260, body: "Ingestion blocked" }, "answered 260: Ingestion blocked"],
       [{ status: 307, headers: { location: elsewhere.url } }, "fetch failed"],
     ] as const) {
       const { url } = await collect(() => answer);
@@ -641,6 +657,21 @@ describe("otlp()", () => {
       expect(failure).toContain("Invalid: *** ***, ***");
       expect(failure).not.toContain(token);
     }
+  });
+
+  test("removes its credentials from an answer that escapes them as JSON", async () => {
+    const { url } = await collect((_records, { authorization }) => ({
+      status: 401,
+      body: JSON.stringify({ message: `Invalid: ${authorization}` })
+        .replaceAll("/", "\\/")
+        .replaceAll("+", "\\u002B"),
+    }));
+
+    const sink = otlp({ url, headers: { authorization: String.raw`Basic a/b+c"d\e==` } });
+
+    await expect(sink.write([event(1)], { signal })).rejects.toThrow(
+      'answered 401: {"message":"Invalid: *** ***"}',
+    );
   });
 
   test("refuses options that cannot work, without repeating a credential", () => {
