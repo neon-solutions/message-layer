@@ -99,6 +99,8 @@ const savePosition = Effect.fn("audit_delivery.save_position")(function* (
     [
       lease.position,
       yield* isoIn(LEASE_MS),
+      // When the host stops during the next write, that one had only the rest of the time. It comes
+      // first the next time, and counts then.
       lease.timeouts - 1,
       lease.sink,
       lease.orgId,
@@ -146,7 +148,7 @@ const nextEntries = Effect.fn("audit_delivery.next_entries")(function* (
   const rows = yield* db.queryRows(
     `SELECT id,event_type,payload_json,prev_hash,event_hash,created_at,audit_seq::text AS seq
      FROM audit_events WHERE org_id=? AND audit_seq > ? AND audit_seq <= ? ORDER BY audit_seq LIMIT ?`,
-    [orgId, position, newest, Math.ceil(BATCH / 2 ** (timeouts - 1))],
+    [orgId, position, newest, Math.max(1, Math.ceil(BATCH / 2 ** (timeouts - 1)))],
     EntrySchema,
   );
 
@@ -208,7 +210,9 @@ const drain = Effect.fn("audit_delivery.drain")(function* (
      FROM organizations o
      LEFT JOIN audit_sink_positions p ON p.sink = ? AND p.org_id = o.id
      WHERE EXISTS (SELECT 1 FROM audit_events a
-       WHERE a.org_id = o.id AND a.audit_seq > COALESCE(p.audit_seq, 0))`,
+       WHERE a.org_id = o.id AND a.audit_seq > COALESCE(p.audit_seq, 0))
+     -- A host that stops after each request would get no further than the ones that hang.
+     ORDER BY p.leased_until NULLS FIRST`,
     [sink.name],
     BehindSchema,
   );

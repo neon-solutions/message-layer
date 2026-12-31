@@ -354,6 +354,48 @@ describe("delivery", () => {
     );
   });
 
+  test("orgs that hang do not keep the others from a host that stops after each attempt", async () => {
+    const orgs = [];
+
+    for (const name of ["A", "B", "C", "D", "E"]) {
+      orgs.push((await bootstrapOrg(harness.service, name)).orgId);
+    }
+
+    // The database decides about the order, so each one is the only one that does not hang.
+    await Promise.all(
+      orgs.map(async (healthy) => {
+        const { sink, events } = memorySink(async ([first]) => {
+          if (first?.orgId !== healthy) {
+            await new Promise(() => undefined);
+          }
+        }, healthy);
+
+        for (let attempts = 0; attempts < 2; attempts += 1) {
+          const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
+          const stopped = service.deliverAudit().catch(() => undefined);
+
+          await setTimeout(1000);
+          await service.dispose();
+          await stopped;
+        }
+
+        expect(new Set(events.map(({ orgId }) => orgId))).toEqual(new Set([healthy]));
+      }),
+    );
+  });
+
+  test("goes on after any number of timeouts", async () => {
+    const { orgId } = await bootstrapOrg(harness.service);
+    const { sink, events } = memorySink();
+
+    await harness.db.query(
+      "INSERT INTO audit_sink_positions(sink,org_id,audit_seq,timeouts) VALUES ('memory',?,0,2000)",
+      [orgId],
+    );
+    await serviceWith([sink]).deliverAudit();
+    expect(events).toHaveLength((await harness.service.auditRows(orgId)).length);
+  });
+
   test("a slow sink gets fewer entries at once from a host that stops after each attempt", async () => {
     const { orgId, admin } = await bootstrapOrg(harness.service);
 
