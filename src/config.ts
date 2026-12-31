@@ -1,4 +1,6 @@
 import { Result, Schema } from "effect";
+import { otlp } from "./audit/otlp.js";
+import type { AuditOptions } from "./audit/sinks.js";
 import { JsonRecordSchema, formatSchemaError } from "./core/schemas.js";
 import type { JsonObject } from "./core/schemas.js";
 import type { SqlAdapter } from "./db.js";
@@ -20,6 +22,8 @@ export type ServerConfig = {
   };
   readonly artifacts: StorageConfig;
   readonly plugins: readonly PluginConfigEntry[];
+  /** Where copies of the audit log go. */
+  readonly audit?: AuditOptions;
 };
 
 const PluginConfigEntrySchema = Schema.Union([
@@ -171,6 +175,38 @@ const defaultArtifactsConfig = (env: NodeJS.ProcessEnv): StorageConfig => {
   };
 };
 
+/** The format of `OTEL_EXPORTER_OTLP_HEADERS`: `name=value,name=value`, with encoded values. */
+const parseHeaders = (value: string): Readonly<Record<string, string>> => {
+  const pairs = value.split(",").filter((header) => header.trim().length > 0);
+
+  try {
+    return Object.fromEntries(
+      pairs.map((header) => {
+        const at = header.indexOf("=");
+
+        if (at < 1) {
+          throw new Error("There is no name");
+        }
+
+        return [header.slice(0, at).trim(), decodeURIComponent(header.slice(at + 1).trim())];
+      }),
+    );
+  } catch {
+    // The values are credentials, so the message must not repeat them.
+    throw new Error(
+      "AUDIT_OTLP_HEADERS has to look like name=value,name=value, with encoded values",
+    );
+  }
+};
+
+const auditFromEnv = (env: NodeJS.ProcessEnv): AuditOptions => {
+  const url = env.AUDIT_OTLP_URL;
+
+  return url === undefined || url.length === 0
+    ? { sinks: [] }
+    : { sinks: [otlp({ url, headers: parseHeaders(env.AUDIT_OTLP_HEADERS ?? "") })] };
+};
+
 export const defaultServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerConfig => {
   const adapter = parseStorageAdapter(env.STORAGE_ADAPTER, "STORAGE_ADAPTER");
   const path = env.STORAGE_PATH ?? "memory://server";
@@ -182,6 +218,7 @@ export const defaultServerConfig = (env: NodeJS.ProcessEnv = process.env): Serve
     storage: { adapter, path },
     artifacts: defaultArtifactsConfig(env),
     plugins: parsePluginsFromEnv(env.PLUGINS),
+    audit: auditFromEnv(env),
   };
 };
 
@@ -239,6 +276,7 @@ export const parseServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerC
     storage: { adapter, path: storagePath },
     artifacts,
     plugins: parsed.plugins ?? defaults.plugins,
+    audit: defaults.audit,
   };
 };
 

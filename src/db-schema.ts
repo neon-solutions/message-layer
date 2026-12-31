@@ -196,6 +196,16 @@ CREATE TABLE IF NOT EXISTS audit_events (
   created_at TEXT NOT NULL
 );
 
+-- The last entry that each audit sink has, and which server sends to it until when.
+CREATE TABLE IF NOT EXISTS audit_sink_positions (
+  sink TEXT NOT NULL,
+  org_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  audit_seq BIGINT NOT NULL,
+  lease TEXT,
+  leased_until TEXT,
+  PRIMARY KEY (sink, org_id)
+);
+
 CREATE TABLE IF NOT EXISTS registered_commands (
   id                    TEXT PRIMARY KEY,
   org_id                TEXT NOT NULL,

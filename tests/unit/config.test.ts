@@ -22,6 +22,27 @@ describe("config", () => {
     expect(cfg.artifacts.maxBytes).toBe(1024);
   });
 
+  test("AUDIT_OTLP_URL adds a sink, also next to MESSAGE_LAYER_CONFIG", () => {
+    const env = { AUDIT_OTLP_URL: "https://example.com/v1/logs" };
+
+    for (const extra of [{}, { MESSAGE_LAYER_CONFIG: "{}" }]) {
+      expect(parseServerConfig({ ...env, ...extra }).audit?.sinks).toMatchObject([{ name: "otlp" }]);
+    }
+
+    expect(parseServerConfig({ AUDIT_OTLP_URL: "" }).audit).toEqual({ sinks: [] });
+  });
+
+  test("does not repeat AUDIT_OTLP_HEADERS that it cannot read", () => {
+    for (const headers of ["s3cret", "authorization=s3cret%"]) {
+      expect(() =>
+        parseServerConfig({
+          AUDIT_OTLP_URL: "https://example.com/v1/logs",
+          AUDIT_OTLP_HEADERS: headers,
+        }),
+      ).toThrow(/^AUDIT_OTLP_HEADERS has to look like (?!.*s3cret)/u);
+    }
+  });
+
   test("rejects unsupported ARTIFACTS_STORAGE", () => {
     expect(() => parseServerConfig({ ARTIFACTS_STORAGE: "gcs" })).toThrow(
       /unsupported ARTIFACTS_STORAGE/,

@@ -191,3 +191,9 @@ permit mutation.
 Entries for appends and edits have no message text. What a message said before
 each edit is stored outside the hash chain, so a redaction can remove it, and is read with
 `GET /v1/audit/messages/:messageId/versions`.
+
+Audit sinks (`audit.sinks` of `MessageLayer`, or `AUDIT_OTLP_URL`) get a copy
+of the log. The core reads the entries from `audit_events` and stores the last
+one that each sink has in `audit_sink_positions`, one row per sink and org, so
+delivery is at least once and in order within an org. A lease on that row keeps
+two servers from sending the same org at the same time.

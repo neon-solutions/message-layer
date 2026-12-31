@@ -5,7 +5,7 @@ import { EventTypeSchema } from "./schemas.js";
 import type { AuditRow, AuditVerificationResult } from "./types.js";
 import { computeAuditEventHash, parseJsonRecord } from "./utils.js";
 
-const AuditEventRowSchema = Schema.Struct({
+export const AuditEventRowSchema = Schema.Struct({
   id: Schema.String,
   event_type: EventTypeSchema,
   payload_json: Schema.String,
@@ -43,6 +43,15 @@ const actorAppearsIn = (row: AuditRow, target: string): boolean => {
 };
 
 type RawAuditRow = typeof AuditEventRowSchema.Type;
+
+export const toAuditRow = (row: RawAuditRow): AuditRow => ({
+  id: row.id,
+  eventType: row.event_type,
+  payload: parseJsonRecord(row.payload_json),
+  prevHash: row.prev_hash,
+  eventHash: row.event_hash,
+  createdAt: row.created_at,
+});
 
 const verifyRawHashChain = (rows: readonly RawAuditRow[]): AuditVerificationResult => {
   let prev = "";
@@ -108,14 +117,7 @@ export class AuditService extends Context.Service<
         ? yield* db.queryRows(`${auditQuery} DESC LIMIT ?`, [orgId, limit], AuditEventRowSchema)
         : yield* db.queryRows(`${auditQuery} ASC`, [orgId], AuditEventRowSchema);
 
-      const all: AuditRow[] = rows.map((row) => ({
-        id: row.id,
-        eventType: row.event_type,
-        payload: parseJsonRecord(row.payload_json),
-        prevHash: row.prev_hash,
-        eventHash: row.event_hash,
-        createdAt: row.created_at,
-      }));
+      const all = rows.map((row) => toAuditRow(row));
 
       if (takeTail) {
         return all.toReversed();

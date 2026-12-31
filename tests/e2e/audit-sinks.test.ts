@@ -1,0 +1,448 @@
+import { createHash } from "node:crypto";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import type { AuditEvent, AuditSink, EventBus } from "../../src/index.js";
+import {
+  defaultServerConfig,
+  InProcessEventBus,
+  MessageLayer,
+  otlp,
+  startServer,
+} from "../../src/index.js";
+import { bootstrapOrg, createServiceHarness } from "../helpers/harness.js";
+import { attributesOf, startCollector } from "../helpers/otlp-collector.js";
+import type { LogRecord } from "../helpers/otlp-collector.js";
+
+let harness: Awaited<ReturnType<typeof createServiceHarness>>;
+let opened: { readonly close: () => Promise<void> }[] = [];
+
+beforeEach(async () => {
+  harness = await createServiceHarness();
+  opened = [];
+});
+
+afterEach(async () => {
+  for (const { close } of opened.toReversed()) {
+    await close();
+  }
+
+  await harness.close();
+});
+
+const collect = async (...args: Parameters<typeof startCollector>) => {
+  const collector = await startCollector(...args);
+
+  opened.push(collector);
+
+  return collector;
+};
+
+/** Another server on the database of the harness. */
+const serviceWith = (sinks: readonly AuditSink[], bus: EventBus = new InProcessEventBus()) => {
+  const service = new MessageLayer(harness.db, { bus, audit: { sinks } });
+
+  opened.push({ close: async () => service.dispose() });
+
+  return service;
+};
+
+/** A sink that keeps what it gets, after `before` let it through. */
+const memorySink = (
+  before: (events: readonly AuditEvent[]) => Promise<void> = async () => undefined,
+  name = "memory",
+) => {
+  const events: AuditEvent[] = [];
+
+  const sink: AuditSink = {
+    name,
+    write: async (batch) => {
+      await before(batch);
+      events.push(...batch);
+    },
+  };
+
+  return { sink, events };
+};
+
+const event = (seq: number): AuditEvent => ({
+  id: `aud_${seq}`,
+  orgId: "org_1",
+  seq,
+  eventType: "message.appended",
+  payload: { messageId: "msg_1", actorId: "act_1" },
+  prevHash: null,
+  eventHash: `hash ${seq}`,
+  createdAt: "2026-12-30T12:00:00.123Z",
+});
+
+const { signal } = new AbortController();
+
+const verifyChain = (records: readonly LogRecord[]): void => {
+  let previous = "";
+
+  for (const record of records) {
+    const attributes = attributesOf(record);
+    const createdAt = new Date(Number(BigInt(record.timeUnixNano) / 1_000_000n)).toISOString();
+
+    const hash = createHash("sha256")
+      .update(`${previous}|${record.eventName}|${attributes["audit.detail"]}|${createdAt}`)
+      .digest("hex");
+
+    expect(attributes["audit.previous_hash"]).toBe(previous);
+    expect(attributes["audit.hash"]).toBe(hash);
+    previous = hash;
+  }
+};
+
+describe("a server with an OTLP endpoint", () => {
+  test("sends each org's log in order, and the endpoint alone can check the hashes", async () => {
+    const collector = await collect();
+
+    const server = await startServer({
+      port: 0,
+      logger: () => undefined,
+      config: {
+        ...defaultServerConfig({
+          ARTIFACTS_STORAGE: "memory",
+          AUDIT_OTLP_URL: collector.url,
+          AUDIT_OTLP_HEADERS: "authorization=Bearer%20t0ken%2C1, x-tenant=acme",
+        }),
+        plugins: [],
+      },
+    });
+
+    opened.push(server);
+
+    const orgs = [await bootstrapOrg(server.service, "A"), await bootstrapOrg(server.service, "B")];
+
+    for (const { admin } of orgs) {
+      await server.service.createChannel(admin, "general", "public");
+    }
+
+    const logs = await Promise.all(orgs.map(({ orgId }) => server.service.auditRows(orgId)));
+    await vi.waitFor(() => expect(collector.taken).toHaveLength(logs.flat().length), 10_000);
+
+    for (const [index, { orgId }] of orgs.entries()) {
+      const records = collector.taken.filter(
+        (record) => attributesOf(record)["audit.organization.id"] === orgId,
+      );
+
+      expect(records.map((record) => attributesOf(record)["audit.id"])).toEqual(
+        logs[index]?.map(({ id }) => id),
+      );
+      verifyChain(records);
+    }
+
+    expect(collector.requests[0]?.headers).toMatchObject({
+      authorization: "Bearer t0ken,1",
+      "x-tenant": "acme",
+    });
+  });
+
+  test("gets everything later when it was down, and no write waits for it", async () => {
+    let isDown = true;
+    const collector = await collect(() => (isDown ? { status: 503, body: "Later" } : undefined));
+    const service = serviceWith([otlp({ url: collector.url })]);
+    const { orgId } = await bootstrapOrg(service);
+
+    await vi.waitFor(() => expect(collector.requests.length).toBeGreaterThan(1), 10_000);
+    expect(collector.taken).toEqual([]);
+    isDown = false;
+
+    const rows = await service.auditRows(orgId);
+    await vi.waitFor(() => expect(collector.taken).toHaveLength(rows.length), 10_000);
+  });
+});
+
+describe("delivery", () => {
+  test("a new sink gets the whole log in batches, and each entry once", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+
+    for (let index = 0; index < 205; index += 1) {
+      await harness.service.updateCursor(admin, await channelOf(admin), index, index);
+    }
+
+    const sizes: number[] = [];
+    const { sink, events } = memorySink(async (batch) => void sizes.push(batch.length));
+    const service = serviceWith([sink]);
+
+    await service.deliverAudit();
+    await service.deliverAudit();
+
+    const rows = await service.auditRows(orgId);
+    expect(events).toEqual(
+      rows.map((row, index) => ({ ...row, orgId, seq: events[index]?.seq })),
+    );
+    expect(events.map(({ seq }) => seq)).toEqual(
+      events.map(({ seq }) => seq).toSorted((a, b) => a - b),
+    );
+    expect(sizes).toEqual([100, 100, rows.length - 200]);
+  });
+
+  test("a sink that fails gets the same entries again, and does not stop another one", async () => {
+    let failures = 2;
+
+    const broken = memorySink(async () => {
+      failures -= 1;
+
+      if (failures >= 0) {
+        throw new Error("It is down");
+      }
+    });
+
+    const healthy = memorySink(undefined, "healthy");
+    const { orgId } = await bootstrapOrg(harness.service);
+    const service = serviceWith([broken.sink, healthy.sink]);
+
+    await service.deliverAudit();
+    expect(broken.events).toEqual([]);
+    expect(healthy.events).toHaveLength((await service.auditRows(orgId)).length);
+    await service.deliverAudit();
+    expect(broken.events).toEqual([]);
+    await service.deliverAudit();
+    expect(broken.events).toEqual(healthy.events);
+  });
+
+  test("goes on after entries that a sink refuses", async () => {
+    const events: AuditEvent[] = [];
+
+    const sink: AuditSink = {
+      name: "strict",
+      write: async (batch) => {
+        events.push(...batch);
+
+        return { rejected: 1, reason: "It is too old" };
+      },
+    };
+
+    await bootstrapOrg(harness.service);
+    const service = serviceWith([sink]);
+
+    await service.deliverAudit();
+    const { length } = events;
+    expect(length).toBeGreaterThan(0);
+    await service.deliverAudit();
+    expect(events).toHaveLength(length);
+  });
+
+  test("leaves an org to another server until its lease ends", async () => {
+    const { orgId } = await bootstrapOrg(harness.service);
+    const { sink, events } = memorySink();
+    const service = serviceWith([sink]);
+
+    const lease = async (until: number) =>
+      harness.db.query(
+        `INSERT INTO audit_sink_positions(sink,org_id,audit_seq,lease,leased_until)
+         VALUES ('memory',?,0,'other',?)
+         ON CONFLICT (sink,org_id) DO UPDATE SET leased_until=excluded.leased_until`,
+        [orgId, new Date(Date.now() + until).toISOString()],
+      );
+
+    await lease(60_000);
+    await service.deliverAudit();
+    expect(events).toEqual([]);
+    await lease(-1);
+    await service.deliverAudit();
+    expect(events).toHaveLength((await service.auditRows(orgId)).length);
+  });
+
+  test("stops when another server took over during a write", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+
+    for (let index = 0; index < 101; index += 1) {
+      await harness.service.updateCursor(admin, await channelOf(admin), index, index);
+    }
+
+    let writes = 0;
+
+    const { sink } = memorySink(async () => {
+      writes += 1;
+      await harness.db.query("UPDATE audit_sink_positions SET lease='other' WHERE org_id=?", [
+        orgId,
+      ]);
+    });
+
+    await serviceWith([sink]).deliverAudit();
+    expect(writes).toBe(1);
+
+    const { rows } = await harness.db.query("SELECT lease FROM audit_sink_positions");
+    expect(rows).toEqual([{ lease: "other" }]);
+  });
+
+  test("tries again when it cannot read the log", async () => {
+    const { sink, events } = memorySink();
+
+    await bootstrapOrg(harness.service);
+    await harness.db.query("ALTER TABLE audit_sink_positions RENAME TO hidden");
+    const service = serviceWith([sink]);
+
+    await service.deliverAudit();
+    expect(events).toEqual([]);
+    await harness.db.query("ALTER TABLE hidden RENAME TO audit_sink_positions");
+    await vi.waitFor(() => expect(events.length).toBeGreaterThan(0), 10_000);
+  });
+
+  test("forgets the position of a deleted org", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+    const { sink } = memorySink();
+    const service = serviceWith([sink]);
+
+    await service.deliverAudit();
+    await service.deleteOrg({ ...admin, scopes: ["org:admin"] }, orgId);
+    const { rows } = await harness.db.query("SELECT 1 FROM audit_sink_positions");
+    expect(rows).toEqual([]);
+  });
+
+  test("stops listening to the bus with the service", async () => {
+    const bus = new InProcessEventBus();
+    const service = new MessageLayer(harness.db, { bus, audit: { sinks: [memorySink().sink] } });
+
+    await service.deliverAudit();
+    expect(bus.listenerCount()).toBe(1);
+    await service.dispose();
+    expect(bus.listenerCount()).toBe(0);
+  });
+
+  test("needs a name for each sink", () => {
+    const url = "https://example.com/v1/logs";
+
+    for (const sinks of [[otlp({ url }), otlp({ url })], [otlp({ url, name: "" })]]) {
+      expect(() => new MessageLayer(harness.db, { audit: { sinks } })).toThrow("name of its own");
+    }
+  });
+});
+
+describe("otlp()", () => {
+  test("sends an entry as a log record", async () => {
+    const collector = await collect();
+
+    expect(await otlp({ url: collector.url }).write([event(7)], { signal })).toBeUndefined();
+    expect(collector.taken).toEqual([
+      {
+        timeUnixNano: "1798632000123000000",
+        observedTimeUnixNano: "1798632000123000000",
+        severityNumber: 9,
+        severityText: "INFO",
+        eventName: "message.appended",
+        body: { stringValue: "message.appended" },
+        attributes: [
+          { key: "audit.organization.id", value: { stringValue: "org_1" } },
+          { key: "audit.seq", value: { intValue: "7" } },
+          { key: "audit.id", value: { stringValue: "aud_7" } },
+          { key: "audit.action", value: { stringValue: "message.appended" } },
+          { key: "audit.detail", value: { stringValue: '{"actorId":"act_1","messageId":"msg_1"}' } },
+          { key: "audit.hash", value: { stringValue: "hash 7" } },
+          { key: "audit.previous_hash", value: { stringValue: "" } },
+        ],
+      },
+    ]);
+  });
+
+  test("sends the others when the endpoint refuses some entries", async () => {
+    const refused = [12, 13];
+
+    for (const status of [400, 413]) {
+      const collector = await collect((records) =>
+        records.some((record) => refused.includes(Number(attributesOf(record)["audit.seq"])))
+          ? { status, body: "It is too old" }
+          : undefined,
+      );
+
+      const events = Array.from({ length: 25 }, (_, index) => event(index + 1));
+
+      expect(await otlp({ url: collector.url }).write(events, { signal })).toEqual({
+        rejected: 2,
+        reason: `The OTLP endpoint answered ${status}: It is too old`,
+      });
+
+      const numbers = collector.taken.map((record) => Number(attributesOf(record)["audit.seq"]));
+      expect(numbers.toSorted((a, b) => a - b)).toEqual(
+        events.map(({ seq }) => seq).filter((seq) => !refused.includes(seq)),
+      );
+    }
+
+    // Together they were too large, and each one alone is not.
+    const small = await collect((records) => (records.length > 1 ? { status: 413 } : undefined));
+    expect(await otlp({ url: small.url }).write([event(1), event(2)], { signal })).toBeUndefined();
+    expect(small.taken).toHaveLength(2);
+  });
+
+  test("reports the entries that the endpoint took and dropped", async () => {
+    for (const [partialSuccess, rejection] of [
+      [
+        { rejectedLogRecords: "2", errorMessage: "too old" },
+        { rejected: 2, reason: "too old" },
+      ],
+      [{ rejectedLogRecords: 1 }, { rejected: 1, reason: "The endpoint gave no reason" }],
+      [{ rejectedLogRecords: "0" }, undefined],
+      [{}, undefined],
+    ] as const) {
+      const { url } = await collect(() => ({ body: JSON.stringify({ partialSuccess }) }));
+
+      expect(await otlp({ url }).write([event(1), event(2)], { signal })).toEqual(rejection);
+    }
+
+    // Loki answers without a body.
+    const { url } = await collect(() => ({ status: 204 }));
+    expect(await otlp({ url }).write([event(1)], { signal })).toBeUndefined();
+  });
+
+  test("fails when the endpoint does not take the entries, so that they come again", async () => {
+    const elsewhere = await collect();
+
+    for (const [answer, message] of [
+      [{ status: 401, body: "Who are you?" }, "answered 401: Who are you?"],
+      [{ status: 429, body: "Slow down" }, "answered 429"],
+      [{ headers: { "content-type": "text/html" }, body: "<h1>Sign in" }, "answered 200: <h1>"],
+      [{ status: 307, headers: { location: elsewhere.url } }, "fetch failed"],
+    ] as const) {
+      const { url } = await collect(() => answer);
+
+      await expect(otlp({ url }).write([event(1)], { signal })).rejects.toThrow(message);
+    }
+
+    // A redirect would take the credentials along.
+    expect(elsewhere.requests).toEqual([]);
+  });
+
+  test("removes its credentials from an answer that repeats them", async () => {
+    const { url } = await collect((_records, { authorization }) => ({
+      status: 401,
+      body: `Invalid: ${authorization}, ${authorization?.split(" ").at(-1)}`,
+    }));
+
+    const sink = otlp({ url, headers: { authorization: "Bearer s3cret-token" } });
+    const failure = await sink.write([event(1)], { signal }).then(String, String);
+
+    expect(failure).toContain("Invalid: ***");
+    expect(failure).not.toContain("s3cret-token");
+  });
+
+  test("refuses options that cannot work, without repeating a credential", () => {
+    const url = "https://example.com/v1/logs";
+
+    expect(() => otlp({ url: "collector" })).toThrow("http(s) address");
+    expect(() => otlp({ url: "collector:4318" })).toThrow("http(s) address");
+
+    for (const user of ["me", ":s3cret"]) {
+      expect(() => otlp({ url: `https://${user}@example.com/v1/logs` })).toThrow(
+        /^The url of otlp\(\) must not have a password. Use headers.$/u,
+      );
+    }
+
+    expect(() => otlp({ url, headers: { authorization: "s3cret\nvalue" } })).toThrow(
+      /^otlp\(\) cannot send the header "authorization"$/u,
+    );
+  });
+});
+
+const channels = new Map<string, string>();
+
+/** One channel for each org, for tests that only need many entries. */
+const channelOf = async (admin: Awaited<ReturnType<typeof bootstrapOrg>>["admin"]) => {
+  const channel =
+    channels.get(admin.orgId) ?? (await harness.service.createChannel(admin, "general", "public"));
+
+  channels.set(admin.orgId, channel);
+
+  return channel;
+};

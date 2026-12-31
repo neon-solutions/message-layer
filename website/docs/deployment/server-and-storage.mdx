@@ -139,6 +139,8 @@ List `api-key-header-auth` before `principal-token-auth`. In the other order, We
 | `PLUGINS` | none | Plugins with their default options, separated by commas |
 | `MESSAGE_LAYER_API_KEY` | none | Key for `api-key-header-auth` |
 | `MESSAGE_LAYER_TOKEN_SECRET` | none | Secret for `principal-token-auth` |
+| `AUDIT_OTLP_URL` | none | OpenTelemetry endpoint that gets a [copy of the audit log](/concepts/events-and-audit#send-a-copy-to-another-system) |
+| `AUDIT_OTLP_HEADERS` | none | Headers for it as `name=value,name=value`, with URL-encoded values |
 | `MESSAGE_LAYER_CONFIG` | none | Configuration as JSON, including plugin options. Its values replace those of the other variables, and an unknown key stops the start |
 
 ## Start it from code

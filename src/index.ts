@@ -10,11 +10,16 @@ export * from "./storage.js";
 
 export * from "./types.js";
 
+export type { AuditEvent, AuditOptions, AuditRejection, AuditSink } from "./audit/sinks.js";
+
+export { otlp, type OtlpOptions } from "./audit/otlp.js";
+
 export {
   MessageLayer,
   MessageLayerService,
   buildMessageLayerLive,
   ArtifactService,
+  AuditDeliveryService,
   AuditService,
   BlobStorageService,
   ChannelService,
