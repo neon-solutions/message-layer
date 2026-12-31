@@ -740,20 +740,25 @@ describe("otlp()", () => {
   });
 
   test("removes its credentials from an answer that escapes them as JSON", async () => {
-    const { url } = await collect((_records, { authorization }) => ({
-      status: 401,
-      body: JSON.stringify({ message: `Invalid: ${authorization}` })
-        .replaceAll("/", "\\/")
-        .replaceAll("+", "\\u002B"),
-    }));
+    const { url } = await collect((_records, { authorization }) => {
+      const message = `Invalid: token=${authorization?.split(" ").at(-1)}`;
+      const json = JSON.stringify({ message }).replaceAll("/", "\\/").replaceAll("+", "\\u002B");
 
-    // Masking the tenant alone would break up `\u002B` in the token.
-    const headers = { "x-tenant": "2", authorization: String.raw`Basic a/b+c"d\e==` };
-    const sink = otlp({ url, headers });
+      return { status: 401, body: `${message} ${json}` };
+    });
 
-    await expect(sink.write([event(1)], { signal })).rejects.toThrow(
-      'answered 401: {"message":"Invalid: *** ***"}',
-    );
+    for (const token of [String.raw`a/b+c"d\e\\f==`, "\\".repeat(200), "ab12".repeat(2000)]) {
+      // Without care, `2` breaks up the escape `\u002B`, and `=a` takes the start of the token.
+      const headers = { "x-tenant": "2", "x-part": "=a", authorization: `Basic ${token}` };
+
+      const failure = await otlp({ url, headers })
+        .write([event(1)], { signal })
+        .then(String, String);
+
+      expect(failure).toBe(
+        'Error: The OTLP endpoint answered 401: Invalid: token=*** {"message":"Invalid: token=***"}',
+      );
+    }
   });
 
   test("refuses options that cannot work, without repeating a credential", () => {
