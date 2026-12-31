@@ -32,6 +32,14 @@ describe("config", () => {
     expect(parseServerConfig({ AUDIT_OTLP_URL: "" }).audit).toEqual({ sinks: [] });
   });
 
+  test("says that AUDIT_OTLP_URL is wrong, without repeating its password", () => {
+    for (const url of ["collector:4318", "https://me:s3cret@example.com/v1/logs"]) {
+      expect(() => parseServerConfig({ AUDIT_OTLP_URL: url })).toThrow(
+        /^AUDIT_OTLP_URL has to be an http\(s\) address (?!.*s3cret)/u,
+      );
+    }
+  });
+
   test("does not repeat AUDIT_OTLP_HEADERS that it cannot read", () => {
     for (const headers of ["s3cret", "authorization=s3cret%"]) {
       expect(() =>

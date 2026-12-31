@@ -83,7 +83,7 @@ const sink: AuditSink = {
 };
 ```
 
-The service sends entries in the background. A host that stops between requests, such as a serverless function, can stop it before it is done, so call `await service.deliverAudit()` every few minutes there.
+The service sends entries in the background. A host that stops between requests, such as a serverless function, can stop it before it is done, so call `await service.deliverAudit()` every few minutes there. It doesn't throw when a sink fails, and the failure is only in the server log.
 
 ## Serve it over HTTP
 

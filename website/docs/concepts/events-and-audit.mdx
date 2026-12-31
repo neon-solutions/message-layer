@@ -111,6 +111,8 @@ A gap in the copy shows as an `audit.previous_hash` that no entry has.
 
 An endpoint gets each entry that it doesn't refuse at least once, in order within an org, and a write never waits for it. The server stores how far each sink is, under its name. When the endpoint fails or the server stops, the same entries come again, so an entry can arrive twice. After a stop, they come with the next write or when a server starts. A sink with a new name first gets the whole log. `AUDIT_OTLP_URL` always has the name `otlp`, so a new URL gets only the entries that the old one didn't have yet. When the endpoint refuses a single entry with a `413`, or with a `400` that isn't a web page, the server logs an error and never sends that entry again. A proxy with a low size limit can also answer `413`.
 
+While the endpoint fails, the server logs `The audit sink otlp did not take the entries of 3 orgs. The server tries it again.` with the answer, such as `The OTLP endpoint answered 401`. A wrong address or token shows up there.
+
 Deleting an org deletes its audit log, including entries that an endpoint didn't have yet. The deletion itself isn't in the copy.
 
 ## All events

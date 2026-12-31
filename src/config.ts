@@ -202,9 +202,20 @@ const parseHeaders = (value: string): Readonly<Record<string, string>> => {
 const auditFromEnv = (env: NodeJS.ProcessEnv): AuditOptions => {
   const url = env.AUDIT_OTLP_URL;
 
-  return url === undefined || url.length === 0
-    ? { sinks: [] }
-    : { sinks: [otlp({ url, headers: parseHeaders(env.AUDIT_OTLP_HEADERS ?? "") })] };
+  if (url === undefined || url.length === 0) {
+    return { sinks: [] };
+  }
+
+  try {
+    otlp({ url });
+  } catch {
+    // Its own message is about an option that nobody set here.
+    throw new Error(
+      "AUDIT_OTLP_URL has to be an http(s) address without a password, such as https://collector.example.com/v1/logs",
+    );
+  }
+
+  return { sinks: [otlp({ url, headers: parseHeaders(env.AUDIT_OTLP_HEADERS ?? "") })] };
 };
 
 export const defaultServerConfig = (env: NodeJS.ProcessEnv = process.env): ServerConfig => {
