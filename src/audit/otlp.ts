@@ -179,11 +179,17 @@ export const otlp = (options: OtlpOptions): AuditSink => {
     const middle = Math.ceil(events.length / 2);
     // One after the other, so that the endpoint gets the entries in the order of the log.
     const first = await send(events.slice(0, middle), signal);
-    const second = await send(events.slice(middle), signal);
 
-    return first === undefined || second === undefined
-      ? (first ?? second)
-      : { rejected: first.rejected + second.rejected, reason: first.reason };
+    try {
+      const second = await send(events.slice(middle), signal);
+
+      return first === undefined || second === undefined
+        ? (first ?? second)
+        : { rejected: first.rejected + second.rejected, reason: first.reason };
+    } catch (error) {
+      // The next attempt starts with the first half again, and only fewer entries get it further.
+      throw new DOMException(String(error), "TimeoutError");
+    }
   };
 
   return {

@@ -384,6 +384,33 @@ describe("delivery", () => {
     );
   });
 
+  test("an org that waits gets its turn, however many others come", async () => {
+    const { orgId } = await bootstrapOrg(harness.service, "Waits");
+    const known = new Set<string>();
+
+    const { sink, events } = memorySink(async ([first]) => {
+      if (first !== undefined && !known.has(first.orgId)) {
+        known.add(first.orgId);
+        await new Promise(() => undefined);
+      }
+    });
+
+    for (let attempts = 0; attempts < 4; attempts += 1) {
+      for (const name of ["A", "B", "C", "D"]) {
+        await bootstrapOrg(harness.service, name);
+      }
+
+      const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
+      const stopped = service.deliverAudit().catch(() => undefined);
+
+      await setTimeout(500);
+      await service.dispose();
+      await stopped;
+    }
+
+    expect(events.map((entry) => entry.orgId)).toContain(orgId);
+  });
+
   test("goes on after any number of timeouts", async () => {
     const { orgId } = await bootstrapOrg(harness.service);
     const { sink, events } = memorySink();
@@ -452,6 +479,9 @@ describe("delivery", () => {
       [otlp({ url, name: "" })],
       // As JavaScript allows it.
       [JSON.parse(JSON.stringify(nameless))],
+      [otlp({ url, name: "1" }), JSON.parse('{ "name": 1 }')],
+      // Postgres stores both as the same text.
+      [otlp({ url, name: "a\uD800" }), otlp({ url, name: "a\uFFFD" })],
     ]) {
       expect(() => new MessageLayer(harness.db, { audit: { sinks } })).toThrow("name of its own");
       expect(() => buildMessageLayerLive(harness.db, { audit: { sinks } })).toThrow(
@@ -532,6 +562,25 @@ describe("otlp()", () => {
       "4",
       "5",
     ]);
+  });
+
+  test("asks for fewer entries when the endpoint took only the first of them", async () => {
+    let taken = 0;
+
+    const { url } = await collect((records) => {
+      if (records.length > 1) {
+        return { status: 413 };
+      }
+
+      taken += 1;
+
+      return taken > 1 ? { status: 429, body: "Slow down" } : undefined;
+    });
+
+    await expect(otlp({ url }).write([event(1), event(2)], { signal })).rejects.toMatchObject({
+      name: "TimeoutError",
+      message: expect.stringContaining("The OTLP endpoint answered 429: Slow down"),
+    });
   });
 
   test("reports the entries that the endpoint took and dropped", async () => {

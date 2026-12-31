@@ -19,7 +19,10 @@ export type AuditRejection = {
  * the hash chain and `verifyAuditChain` need.
  */
 export type AuditSink = {
-  /** Under this name the database stores how far the sink is. A new name starts at the first entry. */
+  /**
+   * Under this name the database stores how far the sink is. A new name starts at the first entry. It
+   * can have letters, digits, `.`, `_` and `-`.
+   */
   readonly name: string;
   /**
    * Gets up to 100 entries of one org, in the order of the log. Throw to get the same entries again
@@ -39,11 +42,15 @@ export type AuditOptions = {
 /** Two sinks with one name would share their position, and each would miss entries. */
 export const requireSinkNames = (sinks: readonly AuditSink[]): void => {
   const names = new Set(
-    // JavaScript callers can leave the name out.
-    sinks.flatMap(({ name }) => (Predicate.isString(name) && name.length > 0 ? [name] : [])),
+    // The database cannot tell some other names apart, such as `1` and `"1"` from JavaScript.
+    sinks.flatMap(({ name }) =>
+      Predicate.isString(name) && /^[\w.-]{1,100}$/u.test(name) ? [name] : [],
+    ),
   );
 
   if (names.size < sinks.length) {
-    throw new Error("Every audit sink needs a name of its own");
+    throw new Error(
+      "Every audit sink needs a name of its own, with letters, digits, `.`, `_` and `-`",
+    );
   }
 };

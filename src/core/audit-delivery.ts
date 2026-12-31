@@ -129,16 +129,18 @@ const timeoutsAfter = (
       }),
   });
 
-const releaseLease = (
+const releaseLease = Effect.fn("audit_delivery.release_lease")(function* (
   db: DatabaseApi,
   lease: Lease,
   exit: Exit.Exit<void, { readonly cause?: unknown }>,
-) =>
-  db.query(
-    `UPDATE audit_sink_positions SET lease=NULL, timeouts=COALESCE(?::integer, timeouts)
+) {
+  yield* db.query(
+    `UPDATE audit_sink_positions
+     SET lease=NULL, leased_until=?, timeouts=COALESCE(?::integer, timeouts)
      WHERE sink=? AND org_id=? AND lease=?`,
-    [timeoutsAfter(exit, lease), lease.sink, lease.orgId, lease.id],
+    [yield* isoIn(0), timeoutsAfter(exit, lease), lease.sink, lease.orgId, lease.id],
   );
+});
 
 const nextEntries = Effect.fn("audit_delivery.next_entries")(function* (
   db: DatabaseApi,
@@ -211,8 +213,10 @@ const drain = Effect.fn("audit_delivery.drain")(function* (
      LEFT JOIN audit_sink_positions p ON p.sink = ? AND p.org_id = o.id
      WHERE EXISTS (SELECT 1 FROM audit_events a
        WHERE a.org_id = o.id AND a.audit_seq > COALESCE(p.audit_seq, 0))
-     -- A host that stops after each request would get no further than the ones that hang.
-     ORDER BY p.leased_until NULLS FIRST`,
+     -- A host that stops after each request gets no further than the first ones that hang, so the
+     -- one that waits longest comes first.
+     ORDER BY COALESCE(p.leased_until, (SELECT created_at FROM audit_events
+       WHERE org_id = o.id ORDER BY audit_seq LIMIT 1))`,
     [sink.name],
     BehindSchema,
   );

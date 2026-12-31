@@ -70,7 +70,7 @@ const service = new MessageLayer(db, {
 });
 ```
 
-For another destination, write a sink. `write` gets up to 100 entries of one org, in the order of the log. Throw to get the same entries again. After two minutes, or when you throw a `TimeoutError`, they come again in smaller batches. The name identifies the stored position, so keep it.
+For another destination, write a sink. `write` gets up to 100 entries of one org, in the order of the log. Throw to get the same entries again. After two minutes, or when you throw a `TimeoutError`, they come again in smaller batches. The name identifies the stored position, so keep it. It can have letters, digits, `.`, `_` and `-`.
 
 ```ts
 import type { AuditSink } from "message-layer";
