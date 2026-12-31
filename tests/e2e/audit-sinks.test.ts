@@ -478,6 +478,40 @@ describe("delivery", () => {
     expect(events).toHaveLength((await harness.service.auditRows(orgId)).length);
   });
 
+  test("a sink that was down gets more entries at once again", async () => {
+    const { orgId, admin } = await bootstrapOrg(harness.service);
+    const channelId = await channelOf(admin);
+
+    for (let index = 0; index < 300; index += 1) {
+      await harness.service.updateCursor(admin, channelId, index, index);
+    }
+
+    const sizes: number[] = [];
+    let isDown = true;
+
+    const { sink, events } = memorySink(async (batch) => {
+      if (isDown) {
+        throw new DOMException("No answer", "TimeoutError");
+      }
+
+      sizes.push(batch.length);
+    });
+
+    const service = serviceWith([sink]);
+
+    for (let attempts = 0; attempts < 9; attempts += 1) {
+      await service.deliverAudit();
+    }
+
+    isDown = false;
+    await service.deliverAudit();
+    expect(sizes.slice(0, 51)).toEqual([
+      ...[1, 2, 4, 7, 13].flatMap((size) => Array.from({ length: 10 }, () => size)),
+      25,
+    ]);
+    expect(events).toHaveLength((await harness.service.auditRows(orgId)).length);
+  });
+
   test("a slow sink gets fewer entries at once from a host that stops after each attempt", async () => {
     const { orgId, admin } = await bootstrapOrg(harness.service);
 

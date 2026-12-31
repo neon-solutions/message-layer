@@ -32,6 +32,12 @@ class SinkBusy extends Schema.TaggedError<SinkBusy, { readonly brand: unique sym
 
 const BATCH = 100;
 
+/** With this many timeouts, a batch has one entry. */
+const MOST_TIMEOUTS = 8;
+
+/** A sink that takes this many batches in a row gets larger ones, as it does after an outage. */
+const WRITES_UNTIL_LARGER = 10;
+
 /** Longer than a write can take, so that only a server that stopped loses its lease. */
 const LEASE_MS = 3 * 60_000;
 
@@ -58,8 +64,8 @@ type Lease = {
   readonly orgId: string;
   /** The last entry that the sink has. */
   readonly position: number;
-  /** Writes in a row that took too long, with the one that comes now. */
-  readonly timeouts: number;
+  /** It halves the batch each time, and the write that comes now counts as one until its end. */
+  timeouts: number;
 };
 
 /**
@@ -77,10 +83,11 @@ const takeLease = Effect.fn("audit_delivery.take_lease")(function* (
     `INSERT INTO audit_sink_positions AS p (sink, org_id, audit_seq, lease, leased_until, timeouts)
      VALUES (?,?,0,?,?,1)
      ON CONFLICT (sink, org_id) DO UPDATE
-       SET lease = excluded.lease, leased_until = excluded.leased_until, timeouts = p.timeouts + 1
+       SET lease = excluded.lease, leased_until = excluded.leased_until,
+         timeouts = LEAST(p.timeouts + 1, ?::integer)
        WHERE p.lease IS NULL OR p.leased_until < ?
      RETURNING audit_seq::text AS seq, timeouts`,
-    [sink, orgId, id, yield* isoIn(LEASE_MS), yield* isoIn(0)],
+    [sink, orgId, id, yield* isoIn(LEASE_MS), MOST_TIMEOUTS, yield* isoIn(0)],
     LeaseSchema,
   );
 
@@ -150,7 +157,7 @@ const nextEntries = Effect.fn("audit_delivery.next_entries")(function* (
   const rows = yield* db.queryRows(
     `SELECT id,event_type,payload_json,prev_hash,event_hash,created_at,audit_seq::text AS seq
      FROM audit_events WHERE org_id=? AND audit_seq > ? AND audit_seq <= ? ORDER BY audit_seq LIMIT ?`,
-    [orgId, position, newest, Math.max(1, Math.ceil(BATCH / 2 ** (timeouts - 1)))],
+    [orgId, position, newest, Math.ceil(BATCH / 2 ** (timeouts - 1))],
     EntrySchema,
   );
 
@@ -169,7 +176,7 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
 ) {
   let { position } = lease;
 
-  for (;;) {
+  for (let writes = 1; ; writes += 1) {
     const events = yield* nextEntries(db, { ...lease, position }, newest);
     const last = events.at(-1);
 
@@ -199,6 +206,11 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
     }
 
     position = last.seq;
+
+    if (writes % WRITES_UNTIL_LARGER === 0) {
+      lease.timeouts = Math.max(1, lease.timeouts - 1);
+    }
+
     yield* savePosition(db, { ...lease, position });
   }
 });
