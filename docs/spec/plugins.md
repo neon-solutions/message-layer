@@ -214,7 +214,10 @@ Delivers domain events to registered subscriber URLs via outbound HTTP POST.
 
 **Delivery:** when a matching event fires, the plugin POSTs the event payload
 as JSON to the subscription's `endpoint`. Delivery is best-effort and
-fire-and-forget (no retry logic in the built-in implementation).
+fire-and-forget (no retry logic in the built-in implementation). An event of a
+stream is delivered when it [notifies](./events.md#notification-levels) the
+actor who created the subscription. `notificationLevel` replaces that actor's
+settings for one subscription.
 
 Subscription body:
 
@@ -237,7 +240,8 @@ This plugin defines an explicit one-chat Telegram projection for a single
 human + channel binding:
 
 - inbound Telegram messages append to message-layer as the bound human actor
-- outbound agent/app channel replies project to the same Telegram chat
+- outbound agent/app channel replies project to the same Telegram chat when they
+  [notify](./events.md#notification-levels) that human
 - message-layer remains canonical for permissions, privacy, and audit
 
 ```typescript
@@ -411,7 +415,9 @@ See [http-api.md](./http-api.md) for full request/response shapes.
 
 ### `websocket`
 
-Attaches a WebSocket server to the HTTP server after it is bound to a port.
+Attaches a WebSocket server to the HTTP server after it is bound to a port. A
+subscription gets the events that [notify](./events.md#notification-levels) its
+principal.
 
 | Option | Type | Default | Description |
 |---|---|---|---|
@@ -469,6 +475,15 @@ const pg = await createPostgresDatabase(process.env.DATABASE_URL!);
 ```
 
 ---
+
+## Delivering notifications
+
+`ctx.service.listNotifiedActors(event, { actorIds?, limit?, notificationLevel? })`
+returns the actors an event notifies: they can read its stream and their level
+lets it through. A plugin that delivers events to actors calls it for each event
+instead of keeping settings of its own. `actorIds` limits the answer to those
+actors, `limit: 1` tells whether anybody is notified, and `notificationLevel`
+replaces the settings. An event without a stream notifies nobody.
 
 ## Writing a plugin
 

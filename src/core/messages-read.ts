@@ -1,16 +1,18 @@
 import { Effect, Schema } from "effect";
 import type { RuntimeClockIdApi } from "./clock-id.js";
-import type { DatabaseApi } from "./db.js";
+import type { DatabaseApi, SqlReader } from "./db.js";
 import { ValidationFailedError } from "./errors.js";
 import type { EventBusApi, EventEmitterApi } from "./events.js";
 import type { GrantApi } from "./grants.js";
 import { PARTS_JSON_SQL, PartsJsonSchema, toRecordParts } from "./messages-parts-read.js";
+import { matchesLevel } from "./notifications-match.js";
+import { readEffectiveLevel } from "./notifications.js";
 import type { PermissionRequestApi } from "./permission-requests.js";
 import { decodeStreamType } from "./privacy.js";
-import type { PrivacyApi } from "./privacy.js";
-import { EventTypeSchema } from "./schemas.js";
-import type { Principal, StreamType } from "./schemas.js";
-import type { CursorRecord, DomainEvent, MessageRecord } from "./types.js";
+import type { PrivacyApi, ResolvedStreamChannel } from "./privacy.js";
+import { EventTypeSchema, REPLAY_PAGE_SIZE } from "./schemas.js";
+import type { NotificationLevel, Principal, StreamType } from "./schemas.js";
+import type { CursorRecord, DomainEvent, MessageRecord, NotifiedReplay } from "./types.js";
 import { parseJsonRecord, requireStorableInteger } from "./utils.js";
 
 export const DEFAULT_LIST_LIMIT = 50;
@@ -94,21 +96,37 @@ export const listMessagesOp = (deps: MessageDeps) =>
     );
   });
 
-export const subscribeOp = (deps: MessageDeps) =>
-  Effect.fn("messages.subscribe")(function* (
-    principal: Principal,
-    streamId: string,
-    options: {
-      readonly streamType?: StreamType;
-      readonly fromSeq?: number;
-      readonly limit?: number;
-    } = {},
-  ) {
-    const fromSeq = yield* requireStorableInteger("fromSeq", options.fromSeq ?? 0);
-    const limit = Math.min(Math.max(options.limit ?? 200, 1), MAX_LIST_LIMIT * 2);
+type ReplayOptions = {
+  readonly streamType?: StreamType;
+  readonly fromSeq?: number;
+  readonly limit?: number;
+};
 
-    // One snapshot, or the events could be newer than the access check.
-    const rows = yield* deps.db.snapshot((tx) =>
+export type ReplayNotifiedOptions = ReplayOptions & {
+  /** Replaces the principal's notification settings. */
+  readonly notificationLevel?: NotificationLevel;
+};
+
+type ReplayInput<A, E> = ReplayOptions & {
+  readonly principal: Principal;
+  readonly streamId: string;
+  /** Runs in the snapshot of the events, or they could be newer than the access check. */
+  readonly select: (
+    tx: SqlReader,
+    stream: ResolvedStreamChannel,
+    events: readonly DomainEvent[],
+  ) => Effect.Effect<A, E>;
+};
+
+const replayEvents = <A, E>(
+  deps: MessageDeps,
+  { principal, streamId, select, ...options }: ReplayInput<A, E>,
+) =>
+  Effect.gen(function* () {
+    const fromSeq = yield* requireStorableInteger("fromSeq", options.fromSeq ?? 0);
+    const limit = Math.min(Math.max(options.limit ?? REPLAY_PAGE_SIZE, 1), MAX_LIST_LIMIT * 2);
+
+    return yield* deps.db.snapshot((tx) =>
       Effect.gen(function* () {
         yield* deps.privacy.assertOrgActor(principal, tx);
 
@@ -117,10 +135,15 @@ export const subscribeOp = (deps: MessageDeps) =>
             ? yield* deps.privacy.inferStreamType(streamId, tx)
             : yield* decodeStreamType(options.streamType);
 
-        yield* deps.privacy.assertStreamReadable(principal, streamId, streamType, tx);
+        const stream = yield* deps.privacy.assertStreamReadable(
+          principal,
+          streamId,
+          streamType,
+          tx,
+        );
 
         // Events of one write share a position, so a page that ended between them would lose the rest.
-        return yield* tx.queryRows(
+        const rows = yield* tx.queryRows(
           `SELECT event_type,payload_json,stream_seq,created_at FROM events
            WHERE org_id=? AND stream_id=? AND stream_seq>?
              AND stream_seq <= (
@@ -134,17 +157,64 @@ export const subscribeOp = (deps: MessageDeps) =>
           [principal.orgId, streamId, fromSeq, principal.orgId, streamId, fromSeq, limit],
           SubscribedEventRowSchema,
         );
+
+        return yield* select(
+          tx,
+          stream,
+          rows.map((row): DomainEvent => ({
+            type: row.event_type,
+            payload: parseJsonRecord(row.payload_json),
+            orgId: principal.orgId,
+            streamId,
+            streamSeq: row.stream_seq,
+            createdAt: row.created_at,
+          })),
+        );
       }),
     );
+  });
 
-    return rows.map((row): DomainEvent => ({
-      type: row.event_type,
-      payload: parseJsonRecord(row.payload_json),
-      orgId: principal.orgId,
+export const subscribeOp = (deps: MessageDeps) =>
+  Effect.fn("messages.subscribe")(function* (
+    principal: Principal,
+    streamId: string,
+    options: ReplayOptions = {},
+  ) {
+    return yield* replayEvents(deps, {
+      ...options,
+      principal,
       streamId,
-      streamSeq: row.stream_seq,
-      createdAt: row.created_at,
-    }));
+      select: (_tx, _stream, events) => Effect.succeed([...events]),
+    });
+  });
+
+export const replayNotifiedOp = (deps: MessageDeps) =>
+  Effect.fn("messages.replay_notified")(function* (
+    principal: Principal,
+    streamId: string,
+    options: ReplayNotifiedOptions = {},
+  ) {
+    const { actorId } = principal;
+
+    return yield* replayEvents(deps, {
+      ...options,
+      principal,
+      streamId,
+      select: (tx, { channelId }, events) =>
+        Effect.gen(function* () {
+          const notificationLevel =
+            options.notificationLevel ??
+            (yield* readEffectiveLevel(tx, { actorId, streamId, channelId })).level;
+
+          return {
+            events: events.filter(({ payload }) =>
+              matchesLevel(notificationLevel, payload, actorId),
+            ),
+            lastSeq: events.at(-1)?.streamSeq ?? options.fromSeq ?? 0,
+            notificationLevel,
+          } satisfies NotifiedReplay;
+        }),
+    });
   });
 
 export const updateCursorOp = (deps: MessageDeps) =>

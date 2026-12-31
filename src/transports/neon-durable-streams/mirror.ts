@@ -57,6 +57,8 @@ type MirrorDependencies = {
   readonly server: Pick<DurableStreamsServer, "fetch">;
   readonly internalRequests: WeakMap<Request, string>;
   readonly basePath: string;
+  /** Whether anybody listens to the event. Nobody gets an event without one, so it isn't copied. */
+  readonly isWanted: (event: DomainEvent) => Promise<boolean>;
   readonly onFailure: (error: Error) => void;
   readonly maxRetries?: number;
   readonly retryBaseDelayMs?: number;
@@ -80,6 +82,8 @@ type MirrorRequestTarget = {
 type MirrorResponseSummary = {
   readonly status: number;
   readonly body: string;
+  /** Nobody is notified of the event, so nothing was sent. */
+  readonly skipped?: boolean;
 };
 
 type MirrorOperationInput = {
@@ -224,6 +228,7 @@ const runMirrorOperationEffect = (input: MirrorOperationInput): Effect.Effect<vo
 
       if (input.isSuccessStatus(response.status)) {
         input.onSuccess?.();
+        yield* Effect.annotateCurrentSpan({ skipped: response.skipped ?? false });
 
         return;
       }
@@ -347,6 +352,8 @@ const buildActionEffect = (
 
   const body = JSON.stringify(event);
   const producer = ctx.producers.get(queueKey);
+  /** Asked once, or a retry of an append that did arrive could answer no and lose count of it. */
+  let wanted: boolean | null = null;
 
   return runMirrorOperationEffect({
     deps: ctx.deps,
@@ -354,10 +361,19 @@ const buildActionEffect = (
     operation: "append",
     target,
     event,
-    execute: async (signal) => appendOnce({ deps: ctx.deps, target, body, producer, signal }),
+    execute: async (signal) => {
+      wanted ??= await ctx.deps.isWanted(event);
+
+      return wanted
+        ? appendOnce({ deps: ctx.deps, target, body, producer, signal })
+        : { status: 204, body: "", skipped: true };
+    },
     isSuccessStatus: (status) => status === 200 || status === 204,
     onSuccess: () => {
-      producer.cursor.seq += 1;
+      // An event that wasn't sent takes no place in the producer's sequence.
+      if (wanted === true) {
+        producer.cursor.seq += 1;
+      }
     },
     onFailure: () => {
       // Outcome of the failed/exhausted attempt is unknown; bump epoch so the next event cannot collide.

@@ -42,9 +42,9 @@ import type { DomainEvent, Principal } from "../../src/types.js";
 import {
   attachWebSocketServer,
   extractPrincipal,
-  rawDataToString,
   sendFrameSafe,
 } from "../../src/ws.js";
+import { rawDataToString } from "../../src/ws-frames.js";
 import { startLocalPostgresServer } from "../helpers/pg-wire-pglite.js";
 
 const cleanups: Array<() => Promise<void>> = [];

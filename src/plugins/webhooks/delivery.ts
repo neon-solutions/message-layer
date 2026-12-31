@@ -4,7 +4,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import type { LookupFunction } from "node:net";
 import { Predicate, Result } from "effect";
-import { isWebhookSupportedEventType } from "../../event-support.js";
+import { isWebhookEventDeliverable } from "../../event-support.js";
 import type { PluginRuntimeContext } from "../../plugins.js";
 import { PermissionError } from "../../types.js";
 import type { DomainEvent } from "../../types.js";
@@ -283,6 +283,28 @@ type DeliveryConfig = {
   readonly endpointCheckOptions: WebhookEndpointCheckOptions;
 };
 
+/** Rejects when the subscriber may not read the stream, whatever it is notified of. */
+const isNotified = async (
+  sub: WebhookSubscriptionRow,
+  event: DomainEvent,
+  streamId: string,
+  ctx: PluginRuntimeContext,
+): Promise<boolean> => {
+  const [notified] = await ctx.service.listNotifiedActors(event, {
+    actorIds: [sub.actor_id],
+    notificationLevel: sub.notification_level ?? undefined,
+  });
+
+  if (notified === undefined) {
+    await ctx.service.assertCanReadStream(
+      { actorId: sub.actor_id, orgId: sub.org_id, scopes: [], provider: "webhook" },
+      streamId,
+    );
+  }
+
+  return notified !== undefined;
+};
+
 const deliverToSubscription = async (
   sub: WebhookSubscriptionRow,
   event: DomainEvent,
@@ -296,10 +318,9 @@ const deliverToSubscription = async (
 
   if (streamId !== null && streamId.length > 0) {
     try {
-      await ctx.service.assertCanReadStream(
-        { actorId: sub.actor_id, orgId: sub.org_id, scopes: [], provider: "webhook" },
-        streamId,
-      );
+      if (!(await isNotified(sub, event, streamId, ctx))) {
+        return;
+      }
     } catch (error) {
       const reason = error instanceof PermissionError ? error.message : "access check failed";
 
@@ -354,12 +375,12 @@ export const deliverWebhookEvent = async (
   ctx: PluginRuntimeContext,
   config: DeliveryConfig,
 ): Promise<void> => {
-  if (!isWebhookSupportedEventType(event.type)) {
+  if (!isWebhookEventDeliverable(event)) {
     return;
   }
 
   const result = await ctx.db.query(
-    `SELECT id,org_id,actor_id,endpoint,event_types_json,stream_id,secret,enabled,created_at
+    `SELECT id,org_id,actor_id,endpoint,event_types_json,stream_id,notification_level,secret,enabled,created_at
      FROM webhook_subscriptions
      WHERE org_id=? AND enabled=1`,
     [event.orgId],

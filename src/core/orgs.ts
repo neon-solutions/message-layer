@@ -87,6 +87,7 @@ const ORG_SCOPED_DELETE_STATEMENTS = [
   "DELETE FROM channels WHERE org_id=?",
   "DELETE FROM memberships WHERE org_id=?",
   "DELETE FROM cursors WHERE org_id=?",
+  "DELETE FROM notification_settings WHERE org_id=?",
   "DELETE FROM grants WHERE org_id=?",
   "DELETE FROM permission_requests WHERE org_id=?",
   "DELETE FROM clients WHERE org_id=?",

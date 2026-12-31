@@ -152,6 +152,15 @@ Only [posting a message](/reference/messages-and-streams#post-a-message) takes a
 | [List the events of a stream](/reference/messages-and-streams#list-the-events-of-a-stream) | `GET /v1/streams/:streamId/subscribe` |
 | [Subscribe to a stream](/reference/websocket) | `GET /v1/ws` |
 
+### Notifications
+
+| Operation | Route |
+| --- | --- |
+| [Set your level](/reference/notifications#set-your-level) | `PUT /v1/notifications/settings` |
+| [Set a default](/reference/notifications#set-a-default) | `PUT /v1/notifications/defaults` |
+| [Read the level that applies](/reference/notifications#read-the-level-that-applies) | `GET /v1/streams/:streamId/notifications` |
+| [List settings and defaults](/reference/notifications#list-settings-and-defaults) | `GET /v1/notifications` |
+
 ### Permissions and slash commands
 
 | Operation | Route |

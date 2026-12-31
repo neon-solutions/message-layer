@@ -25,7 +25,8 @@ import { ErrorFrameSchema, EventFrameSchema, RefusalSchema } from "./schemas.js"
 import { buildConnection, buildTransport, requestHeaders } from "./transport.js";
 import type { Reply, RequestOptions, SdkConnection } from "./transport.js";
 import type { WebSocketEvent } from "./types.js";
-import { subscribeFrame, webSocketUrl } from "./websocket.js";
+import { subscribeAllFrame, subscribeFrame, webSocketUrl } from "./websocket.js";
+import type { StreamScope, SubscriptionScope } from "./websocket.js";
 
 export {
   PermissionDeniedError,
@@ -80,12 +81,17 @@ export type MessageLayerClientOptions = {
 
 export type MessageLayerClientOperations = Operations<MessageLayerClientError> & {
   /**
-   * The events of a stream after `fromSeq`, and then the new ones. It never ends by itself: when the
-   * connection closes, it fails with a `SocketError`. The server replays about 200 events.
+   * The events of a stream after `fromSeq` that you are notified of, and then the new ones. It never
+   * ends by itself: when the connection closes, it fails with a `SocketError`. The server replays
+   * about 200 events.
    */
   readonly subscribe: (
     streamId: string,
-    options?: { readonly streamType?: "channel" | "thread"; readonly fromSeq?: number },
+    options?: StreamScope,
+  ) => Stream.Stream<WebSocketEvent, SubscribeError, Socket.WebSocketConstructor>;
+  /** The new events you are notified of, from every stream you can read. It fails like `subscribe`. */
+  readonly subscribeAll: (
+    options?: SubscriptionScope,
   ) => Stream.Stream<WebSocketEvent, SubscribeError, Socket.WebSocketConstructor>;
 };
 
@@ -238,32 +244,44 @@ const withoutHandshake = (error: Socket.SocketError): Socket.SocketError => {
   });
 };
 
-const subscribeWith =
-  (connection: SdkConnection): MessageLayerClientOperations["subscribe"] =>
-  (streamId, options = {}) =>
-    Stream.unwrap(
-      Effect.gen(function* () {
-        const { apiKey, apiKeyHeader, baseUrl, principal } = connection;
+const openStream = (
+  connection: SdkConnection,
+  frame: string,
+): Stream.Stream<WebSocketEvent, SubscribeError, Socket.WebSocketConstructor> =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const { apiKey, apiKeyHeader, baseUrl, principal } = connection;
 
-        const socket = yield* Socket.makeWebSocket(webSocketUrl(baseUrl, principal), {
-          headers:
-            apiKey === undefined ? undefined : { [apiKeyHeader]: Redacted.value(apiKey) },
-        });
+      const socket = yield* Socket.makeWebSocket(webSocketUrl(baseUrl, principal), {
+        headers: apiKey === undefined ? undefined : { [apiKeyHeader]: Redacted.value(apiKey) },
+      });
 
-        const pull = yield* Socket.readerString(socket);
-        const writer = yield* socket.writer;
+      const pull = yield* Socket.readerString(socket);
+      const writer = yield* socket.writer;
 
-        yield* writer.write(subscribeFrame(streamId, options));
+      yield* writer.write(frame);
 
-        return Effect.succeed(pull).pipe(Stream.fromPull);
-      }),
-    ).pipe(
-      Stream.mapError(withoutHandshake),
-      Stream.mapEffect(readFrame),
-      Stream.filter(Option.isSome),
-      Stream.map((event) => event.value),
+      return Effect.succeed(pull).pipe(Stream.fromPull);
+    }),
+  ).pipe(
+    Stream.mapError(withoutHandshake),
+    Stream.mapEffect(readFrame),
+    Stream.filter(Option.isSome),
+    Stream.map((event) => event.value),
+  );
+
+const buildSubscriptions = (
+  connection: SdkConnection,
+): Pick<MessageLayerClientOperations, "subscribe" | "subscribeAll"> => ({
+  subscribe: (streamId, options = {}) =>
+    openStream(connection, subscribeFrame(streamId, options)).pipe(
       Stream.withSpan("message_layer.subscribe", { attributes: { streamId } }),
-    );
+    ),
+  subscribeAll: (options = {}) =>
+    openStream(connection, subscribeAllFrame(options)).pipe(
+      Stream.withSpan("message_layer.subscribe_all"),
+    ),
+});
 
 const makeClient = Effect.fn("message_layer.make_client")(function* (
   options: MessageLayerClientOptions,
@@ -285,7 +303,7 @@ const makeClient = Effect.fn("message_layer.make_client")(function* (
       }),
   });
 
-  return { ...buildOperations(transport), subscribe: subscribeWith(connection) };
+  return { ...buildOperations(transport), ...buildSubscriptions(connection) };
 });
 
 /** The client of one principal. `message-layer/sdk` has the same client with promises. */

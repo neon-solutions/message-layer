@@ -111,3 +111,36 @@ const allowed = await ctx.service.hasGrant({
   resourceId: principal.orgId,
 });
 ```
+
+### Notify actors from a plugin
+
+`listNotifiedActors(event)` returns the actors that an event [notifies](/concepts/notifications). They can read its channel or thread, and their level lets it through. Use it to deliver events in a way of your own:
+
+```ts
+import type { ServerPlugin } from "message-layer";
+
+export function pushPlugin(push: (actorId: string, text: string) => Promise<void>): ServerPlugin {
+  return {
+    name: "push",
+    async onEvent(event, ctx) {
+      if (event.type !== "message.appended") return;
+
+      const actorIds = await ctx.service.listNotifiedActors(event);
+
+      await Promise.all(
+        actorIds
+          .filter((actorId) => actorId !== event.payload.actorId)
+          .map((actorId) => push(actorId, "You have a new message")),
+      );
+    },
+  };
+}
+```
+
+| Option | Description |
+| --- | --- |
+| `actorIds` | Ask only about these actors |
+| `limit` | Return at most this many, such as `1` to learn whether anybody is notified |
+| `notificationLevel` | Use this level in place of the settings |
+
+The author of a message is in the list when its own level lets the message through. Events of the org return no actors.

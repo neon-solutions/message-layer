@@ -106,8 +106,8 @@ const handleCreateSubscription = async (
 
     await ctx.db.query(
       `INSERT INTO webhook_subscriptions(
-         id,org_id,actor_id,endpoint,event_types_json,stream_id,secret,enabled,created_at,updated_at
-       ) VALUES (?,?,?,?,?,?,?,?,?,?)`,
+         id,org_id,actor_id,endpoint,event_types_json,stream_id,notification_level,secret,enabled,created_at,updated_at
+       ) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
       [
         id,
         principal.orgId,
@@ -115,6 +115,7 @@ const handleCreateSubscription = async (
         body.endpoint,
         JSON.stringify(body.eventTypes),
         body.streamId ?? null,
+        body.notificationLevel ?? null,
         body.secret ?? cfg.defaultSecret,
         1,
         createdAt,
@@ -145,7 +146,7 @@ const handleListSubscriptions = async (
     const canReadAll = await hasOrgCapability(ctx, principal, "webhook:read");
     const params: SqlValue[] = [principal.orgId];
 
-    let sql = `SELECT id,org_id,actor_id,endpoint,event_types_json,stream_id,enabled,created_at
+    let sql = `SELECT id,org_id,actor_id,endpoint,event_types_json,stream_id,notification_level,enabled,created_at
                FROM webhook_subscriptions
                WHERE org_id=?`;
 
@@ -171,6 +172,7 @@ const handleListSubscriptions = async (
         endpoint: row.endpoint,
         eventTypes: parseEventTypes(row.event_types_json),
         streamId: row.stream_id,
+        notificationLevel: row.notification_level,
         enabled: row.enabled === 1,
         createdAt: row.created_at,
       })),

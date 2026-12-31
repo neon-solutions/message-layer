@@ -11,6 +11,7 @@ import {
 import {
   afterSeq,
   id,
+  levelOverride,
   limit,
   list,
   messageText,
@@ -59,6 +60,7 @@ const filters = {
       Flag.withDescription("After your cursor's last seen or last acknowledged message"),
     ),
   ),
+  notificationLevel: levelOverride,
   limit,
 };
 

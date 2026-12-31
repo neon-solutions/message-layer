@@ -25,6 +25,7 @@ export {
   EventEmitterService,
   GrantService,
   MessageService,
+  NotificationService,
   OrgService,
   PermissionRequestService,
   PrivacyService,

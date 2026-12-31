@@ -101,13 +101,13 @@ See [Channels and threads](/reference/channels-and-threads).
 
 | Method | What it does |
 | --- | --- |
-| `createChannel(name, visibility?)` | [Create a channel](/reference/channels-and-threads#create-a-channel) |
+| `createChannel(name, visibility?, notificationLevel?)` | [Create a channel](/reference/channels-and-threads#create-a-channel) |
 | `listChannels()` | [List the channels](/reference/channels-and-threads#list-channels) you can read |
 | `deleteChannel(channelId)` | [Delete a channel](/reference/channels-and-threads#delete-a-channel) |
 | `addChannelMember(channelId, actorId, role?)` | [Add a member](/reference/channels-and-threads#add-a-member) |
 | `removeChannelMember(channelId, actorId)` | [Remove a member](/reference/channels-and-threads#remove-a-member) |
 | `listChannelMembers(channelId)` | [List the members](/reference/channels-and-threads#list-members) |
-| `createThread(channelId, parentMessageId, visibility?)` | [Start a thread](/reference/channels-and-threads#start-a-thread) on a message |
+| `createThread(channelId, parentMessageId, visibility?, notificationLevel?)` | [Start a thread](/reference/channels-and-threads#start-a-thread) on a message |
 | `listThreads(channelId)` | [List the threads](/reference/channels-and-threads#list-threads) of a channel |
 
 ### Messages and cursors
@@ -125,7 +125,20 @@ See [Messages, streams and cursors](/reference/messages-and-streams).
 | `updateCursor(streamId, lastSeenSeq, lastAckSeq?)` | Move your cursor. `lastAckSeq` defaults to `lastSeenSeq` |
 | `getCursor(streamId)` | Read your cursor, or `null` |
 | `listStreamEvents(streamId, { fromSeq? })` | [Replay the events](/sdk/realtime#replay-missed-events) of a channel or thread |
+| `listNotifiedEvents(streamId, { fromSeq?, notificationLevel? })` | [Replay the events that notify you](/reference/messages-and-streams#list-the-events-that-notify-you) |
 | `subscribe(streamId, options)` | [Follow the events](/sdk/realtime#subscribe-to-a-channel) over WebSocket |
+| `subscribeAll(options)` | [Follow every channel and thread](/sdk/realtime#subscribe-to-everything) over WebSocket |
+
+### Notifications
+
+See [Notifications](/reference/notifications).
+
+| Method | What it does |
+| --- | --- |
+| `setNotificationLevel(level, { streamId? })` | Choose what you are notified of. `null` removes the setting |
+| `setDefaultNotificationLevel(level, { streamId?, actorType? })` | Choose what actors without a setting are notified of |
+| `getNotificationLevel(streamId)` | Read the level that applies to you, and where it comes from |
+| `listNotificationSettings()` | List your settings and the defaults |
 
 ### Permissions and commands
 

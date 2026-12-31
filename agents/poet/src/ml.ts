@@ -52,6 +52,17 @@ export type MlAppendResult =
 
 type PermissionDecision = "open" | "approved" | "denied";
 
+export type NotifiedEvents = {
+  events: Array<{
+    id: string;
+    type: string;
+    streamSeq: number | null;
+    createdAt: string;
+    payload: Record<string, unknown>;
+  }>;
+  lastSeq: number;
+};
+
 export class MessageLayerClient {
   constructor(
     private readonly baseUrl: string,
@@ -564,29 +575,16 @@ export class MessageLayerClient {
     return (body as { messages: MlMessage[] }).messages;
   }
 
-  async listStreamEvents(
-    streamId: string,
-    fromSeq = 0,
-  ): Promise<
-    Array<{
-      id: string;
-      type: string;
-      streamSeq: number | null;
-      createdAt: string;
-      payload: Record<string, unknown>;
-    }>
-  > {
-    const { status, body } = await this.call<{
-      events: Array<{
-        id: string;
-        type: string;
-        streamSeq: number | null;
-        createdAt: string;
-        payload: Record<string, unknown>;
-      }>;
-    }>("GET", `/v1/streams/${streamId}/subscribe?fromSeq=${fromSeq}`);
-    if (status !== 200) throw new Error(`listStreamEvents failed ${status}: ${JSON.stringify(body)}`);
-    return (body as { events: Array<any> }).events;
+  /** The events that notify this agent, and the sequence the next call continues from. */
+  async listNotifiedEvents(streamId: string, fromSeq = 0): Promise<NotifiedEvents> {
+    const { status, body } = await this.call<NotifiedEvents>(
+      "GET",
+      `/v1/streams/${streamId}/subscribe?fromSeq=${fromSeq}&notified=true`,
+    );
+    if (status !== 200) {
+      throw new Error(`listNotifiedEvents failed ${status}: ${JSON.stringify(body)}`);
+    }
+    return body as NotifiedEvents;
   }
 
   async listThreads(

@@ -5,10 +5,10 @@ import { spendGrantInTx } from "./grants-spend.js";
 import { assertMentionable, decodeMessageParts, parseMessageTargets } from "./messages-parts.js";
 import type { MentionPartInput } from "./messages-parts.js";
 import type { MessageDeps } from "./messages-read.js";
+import { insertMessageTargetsInTx, targetActorsInTx } from "./messages-targets.js";
 import {
   emitMentionsInTx,
   insertMessagePartsInTx,
-  insertMessageTargetsInTx,
   nextSeqTx,
   runGuard,
 } from "./messages-write.js";
@@ -33,8 +33,6 @@ const CurrentPartRowSchema = Schema.Struct({
   part_type: MessagePartTypeSchema,
   payload_json: Schema.String,
 });
-
-const MentionedRowSchema = Schema.Struct({ target_actor_id: Schema.NullOr(Schema.String) });
 
 const loadEditable = (tx: SqlTransaction, principal: Principal, messageId: string) =>
   Effect.gen(function* () {
@@ -93,16 +91,6 @@ const needsEdit = (tx: SqlTransaction, messageId: string, parts: readonly Messag
     return !isUnchanged(current, parts);
   });
 
-const mentionedActors = (tx: SqlTransaction, messageId: string) =>
-  Effect.map(
-    tx.queryRows(
-      "SELECT target_actor_id FROM message_targets WHERE message_id=? AND target_kind='mention'",
-      [messageId],
-      MentionedRowSchema,
-    ),
-    (rows) => new Set(rows.map((row) => row.target_actor_id)),
-  );
-
 type Edit = {
   readonly principal: Principal;
   readonly message: typeof EditedRowSchema.Type;
@@ -116,7 +104,7 @@ const writeEditInTx = (deps: MessageDeps, tx: SqlTransaction, edit: Edit) =>
     const { principal, message, parts, mentions } = edit;
     const { id: messageId, stream_id: streamId, stream_type: streamType } = message;
     const { orgId } = principal;
-    const known = yield* mentionedActors(tx, messageId);
+    const known = yield* targetActorsInTx(tx, messageId);
     const eventSeq = yield* nextSeqTx(tx, streamId);
     const editedAt = yield* deps.clockId.nowIso;
 
@@ -150,6 +138,8 @@ const writeEditInTx = (deps: MessageDeps, tx: SqlTransaction, edit: Edit) =>
         streamSeq: message.stream_seq,
         actorId: principal.actorId,
         partCount: parts.length,
+        // The actors it no longer mentions too, since they were notified of the message.
+        targetActorIds: [...new Set([...known, ...mentions.map(({ actorId }) => actorId)])],
         createdAt: message.created_at,
         editedAt,
       },

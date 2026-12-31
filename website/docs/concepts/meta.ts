@@ -6,6 +6,7 @@ export default defineMeta({
   pages: [
     "architecture",
     "streams-and-messages",
+    "notifications",
     "permissions-and-privacy",
     "events-and-audit",
   ],

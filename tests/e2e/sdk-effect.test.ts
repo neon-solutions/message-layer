@@ -497,6 +497,40 @@ describe("subscriptions of the Effect client", () => {
     ]);
   });
 
+  test("one subscription follows every stream, with what notifies the actor", async () => {
+    const program = Effect.gen(function* () {
+      const client = yield* MessageLayerClient;
+      const { channelId: log } = yield* client.createChannel("log", "public", "none");
+      const { channelId: open } = yield* client.createChannel("open");
+
+      const followed = (options?: { readonly notificationLevel: "all" }) =>
+        client.subscribeAll(options).pipe(
+          Stream.filter(({ type }) => type === "message.appended"),
+          Stream.map(({ streamId }) => (streamId === log ? "log" : "open")),
+        );
+
+      // Posted again until the subscription has started, since it has no replay.
+      const posting = Effect.forEach([log, open], (streamId) =>
+        append(streamId, `${streamId} ${counter++}`),
+      ).pipe(Effect.delay("50 millis"), Effect.forever);
+
+      const collected = (options?: { readonly notificationLevel: "all" }) =>
+        followed(options).pipe(Stream.take(4), Stream.runCollect, Effect.raceFirst(posting));
+
+      const own = yield* collected();
+      const all = yield* collected({ notificationLevel: "all" });
+
+      return { own: new Set(own), all: new Set(all) };
+    });
+
+    let counter = 0;
+
+    expect(await Effect.runPromise(program.pipe(Effect.provide(clientLayer())))).toEqual({
+      own: new Set(["open"]),
+      all: new Set(["log", "open"]),
+    });
+  });
+
   test("they fail with the reason when access is refused or taken away", async () => {
     const errors = await Effect.runPromise(
       Effect.gen(function* () {

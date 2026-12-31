@@ -4,6 +4,7 @@ import {
   EventTypeSchema,
   JsonRecordSchema,
   MessagePartTypeSchema,
+  NotificationLevelSchema,
   StreamTypeSchema,
   UnreadWatermarkSchema,
   VisibilitySchema,
@@ -14,6 +15,8 @@ const NullableFinite = Schema.NullOr(Schema.Finite);
 const NullableActorType = Schema.NullOr(ActorTypeSchema);
 const NullableStreamType = Schema.NullOr(StreamTypeSchema);
 const NullableVisibility = Schema.NullOr(VisibilitySchema);
+
+const NullableLevel = Schema.NullOr(NotificationLevelSchema);
 
 export const ActorSchema = Schema.Struct({
   actorId: Schema.String,
@@ -33,6 +36,7 @@ export const ChannelSchema = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   visibility: VisibilitySchema,
+  notificationLevel: NullableLevel,
 });
 
 export const ChannelMemberSchema = Schema.Struct({
@@ -45,6 +49,7 @@ export const ThreadSchema = Schema.Struct({
   id: Schema.String,
   parentMessageId: Schema.String,
   visibility: VisibilitySchema,
+  notificationLevel: NullableLevel,
 });
 
 export const GrantRecordSchema = Schema.Struct({
@@ -173,6 +178,40 @@ export const StreamEventSchema = Schema.Struct({
   payload: JsonRecordSchema,
 });
 
+export const NotifiedEventsSchema = Schema.Struct({
+  events: Schema.Array(StreamEventSchema),
+  lastSeq: Schema.Finite,
+  notificationLevel: NotificationLevelSchema,
+});
+
+const NotificationSettingSchema = Schema.Struct({
+  streamId: NullableString,
+  level: NotificationLevelSchema,
+  updatedAt: Schema.String,
+});
+
+export const NotificationSettingsSchema = Schema.Struct({
+  settings: Schema.Array(NotificationSettingSchema),
+  defaults: Schema.Array(
+    Schema.Struct({
+      ...NotificationSettingSchema.fields,
+      actorType: NullableActorType,
+      updatedByActorId: Schema.String,
+    }),
+  ),
+});
+
+export const EffectiveNotificationLevelSchema = Schema.Struct({
+  level: NotificationLevelSchema,
+  source: Schema.NullOr(
+    Schema.Struct({
+      type: Schema.Literals(["setting", "default"]),
+      streamId: NullableString,
+      actorType: NullableActorType,
+    }),
+  ),
+});
+
 export const CursorSchema = Schema.Struct({
   lastSeenSeq: Schema.Finite,
   lastAckSeq: Schema.Finite,
@@ -259,6 +298,7 @@ export const WebhookSubscriptionSchema = Schema.Struct({
   endpoint: Schema.String,
   eventTypes: Schema.Array(Schema.String),
   streamId: NullableString,
+  notificationLevel: NullableLevel,
   enabled: Schema.Boolean,
   createdAt: Schema.String,
 });

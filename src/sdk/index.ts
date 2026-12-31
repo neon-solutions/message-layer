@@ -3,8 +3,8 @@ import type { Operations } from "./operations.js";
 import { buildPromiseOperations } from "./promise.js";
 import type { Rejection } from "./promise.js";
 import { buildConnection } from "./transport.js";
-import { openSubscription, webSocketUrl } from "./websocket.js";
-import type { SubscribeOptions } from "./websocket.js";
+import { openSubscription, subscribeAllFrame, subscribeFrame, webSocketUrl } from "./websocket.js";
+import type { SubscribeAllOptions, SubscribeOptions } from "./websocket.js";
 import type {
   Actor,
   AppendMessageInput,
@@ -15,16 +15,22 @@ import type {
   ChannelMember,
   CreateGrantInput,
   CreatePermissionRequestInput,
+  EffectiveNotificationLevel,
   GrantRecord,
+  ListNotifiedEventsOptions,
   MemoryHit,
   MemoryUnit,
   MessageLayerClientOptions,
   MessageRecord,
   MessageVersion,
+  NotificationDefaultScope,
+  NotificationLevel,
+  NotificationScope,
+  NotificationSettings,
+  NotifiedEvents,
   OrgMember,
   PermissionRequest,
   PermissionRequestRecord,
-  Principal,
   QueryMessagesOptions,
   QueryMessagesResult,
   RegisterArtifactInput,
@@ -45,56 +51,7 @@ import type {
   WebhookSubscriptionInput,
 } from "./types.js";
 
-export type {
-  Actor,
-  AppendMessageInput,
-  AppendMessageResult,
-  ArtifactRecord,
-  AuditRow,
-  Channel,
-  ChannelMember,
-  CreateGrantInput,
-  CreatePermissionRequestInput,
-  DomainEvent,
-  GrantRecord,
-  JsonObject,
-  MemoryHit,
-  MemoryUnit,
-  MessageLayerClientOptions,
-  MessagePart,
-  MessageQueryFilter,
-  MessageQueryScope,
-  MessageRecord,
-  MessageVersion,
-  OrgMember,
-  PermissionRequest,
-  PermissionRequestRecord,
-  Principal,
-  QueriedMessageRecord,
-  QueryMessagesOptions,
-  QueryMessagesOrder,
-  QueryMessagesResult,
-  RegisterArtifactInput,
-  RegisterCommandInput,
-  RegisteredCommand,
-  ResolveOptions,
-  ResolvePermissionRequestResult,
-  SearchEntityType,
-  SearchHit,
-  SearchSuggestion,
-  StreamEvent,
-  Thread,
-  UnreadStreamSummary,
-  UnreadSummaryOptions,
-  UnreadSummaryResult,
-  UnreadWatermark,
-  WaitForPermissionResolutionOptions,
-  WebSocketEvent,
-  WebSocketHandle,
-  WebhookDeliveryEnvelope,
-  WebhookSubscription,
-  WebhookSubscriptionInput,
-} from "./types.js";
+export type * from "./types.js";
 
 export { MessageLayerHttpError } from "./promise.js";
 
@@ -102,11 +59,7 @@ export { parseWebhookDeliveryEnvelope, verifyWebhookSignature } from "./webhooks
 
 export class MessageLayerClient {
   private readonly operations: Operations<Rejection>;
-  private readonly socket: {
-    readonly baseUrl: string;
-    readonly principal: Principal | undefined;
-    readonly params: Readonly<Record<string, string>>;
-  };
+  private readonly socketUrl: () => string;
 
   constructor(options: MessageLayerClientOptions) {
     const connection = buildConnection({
@@ -118,14 +71,14 @@ export class MessageLayerClient {
 
     this.operations = buildPromiseOperations(connection, options.fetch ?? globalThis.fetch);
 
-    this.socket = {
-      baseUrl: connection.baseUrl,
-      principal: connection.principal,
-      params:
-        connection.apiKey === undefined
-          ? {}
-          : { [connection.apiKeyHeader]: Redacted.value(connection.apiKey) },
-    };
+    const { baseUrl, principal, apiKey, apiKeyHeader } = connection;
+
+    this.socketUrl = () =>
+      webSocketUrl(
+        baseUrl,
+        principal,
+        apiKey === undefined ? {} : { [apiKeyHeader]: Redacted.value(apiKey) },
+      );
   }
 
   private async run<A>(
@@ -187,8 +140,9 @@ export class MessageLayerClient {
   async createChannel(
     name: string,
     visibility: "public" | "private" = "public",
+    notificationLevel?: NotificationLevel,
   ): Promise<{ channelId: string }> {
-    return this.run((sdk) => sdk.createChannel(name, visibility));
+    return this.run((sdk) => sdk.createChannel(name, visibility, notificationLevel));
   }
 
   async deleteChannel(channelId: string): Promise<void> {
@@ -215,8 +169,11 @@ export class MessageLayerClient {
     channelId: string,
     parentMessageId: string,
     visibility: "public" | "private" = "public",
+    notificationLevel?: NotificationLevel,
   ): Promise<{ threadId: string }> {
-    return this.run((sdk) => sdk.createThread(channelId, parentMessageId, visibility));
+    return this.run((sdk) =>
+      sdk.createThread(channelId, parentMessageId, visibility, notificationLevel),
+    );
   }
 
   async appendMessage(input: AppendMessageInput): Promise<AppendMessageResult> {
@@ -243,6 +200,43 @@ export class MessageLayerClient {
     options?: { readonly fromSeq?: number },
   ): Promise<StreamEvent[]> {
     return this.run((sdk) => sdk.listStreamEvents(streamId, options));
+  }
+
+  /** The events of a stream that you are notified of. */
+  async listNotifiedEvents(
+    streamId: string,
+    options?: ListNotifiedEventsOptions,
+  ): Promise<NotifiedEvents> {
+    return this.run((sdk) => sdk.listNotifiedEvents(streamId, options));
+  }
+
+  /** What you are notified of. `null` removes the setting. */
+  async setNotificationLevel(
+    level: NotificationLevel | null,
+    scope?: NotificationScope,
+  ): Promise<void> {
+    await this.run((sdk) => sdk.setNotificationLevel(level, scope));
+  }
+
+  /**
+   * What everybody without a setting of their own is notified of. A channel or thread takes its
+   * creator, `channel:admin` or `notification:admin`, the org `notification:admin`.
+   */
+  async setDefaultNotificationLevel(
+    level: NotificationLevel | null,
+    scope?: NotificationDefaultScope,
+  ): Promise<void> {
+    await this.run((sdk) => sdk.setDefaultNotificationLevel(level, scope));
+  }
+
+  /** The level that applies to you in a stream, and which setting it comes from. */
+  async getNotificationLevel(streamId: string): Promise<EffectiveNotificationLevel> {
+    return this.run((sdk) => sdk.getNotificationLevel(streamId));
+  }
+
+  /** Your settings, and the defaults of the org and the streams you can read. */
+  async listNotificationSettings(): Promise<NotificationSettings> {
+    return this.run((sdk) => sdk.listNotificationSettings());
   }
 
   async editMessage(messageId: string, parts: AppendMessageInput["parts"]): Promise<void> {
@@ -420,9 +414,13 @@ export class MessageLayerClient {
     await this.run((sdk) => sdk.setWebhookSubscriptionEnabled(subscriptionId, enabled));
   }
 
+  /** The events of a stream after `fromSeq` that you are notified of, and then the new ones. */
   subscribe(streamId: string, options: SubscribeOptions): WebSocketHandle {
-    const { baseUrl, principal, params } = this.socket;
+    return openSubscription(this.socketUrl(), subscribeFrame(streamId, options), options);
+  }
 
-    return openSubscription(webSocketUrl(baseUrl, principal, params), streamId, options);
+  /** The new events you are notified of, from every stream you can read. */
+  subscribeAll(options: SubscribeAllOptions): WebSocketHandle {
+    return openSubscription(this.socketUrl(), subscribeAllFrame(options), options);
   }
 }

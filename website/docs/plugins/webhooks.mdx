@@ -61,13 +61,14 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/webhooks/subscriptions" \
 | `endpoint` | `string` | yes | The URL that receives the events |
 | `eventTypes` | `string[]` | yes | The [events](/concepts/events-and-audit) to send, at least one |
 | `streamId` | `string` | no | Only events of this channel or thread. By default, events of the whole org |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | no | Replaces your [notification settings](/concepts/notifications) for this subscription |
 | `secret` | `string` | no | Signs the deliveries, 8 to 256 characters |
 
 ```json Response
 { "subscriptionId": "sub_01" }
 ```
 
-You get the events of a channel or thread only while you can read it. The server checks that before each delivery.
+You get the events of a channel or thread only while you can read it, and only those that [notify you](/concepts/notifications). The server checks both before each delivery. Events of the org, such as `grant.created`, are always sent, except for changes of [notification settings](/reference/notifications), which only the audit log has.
 
 ## List subscriptions
 
@@ -106,6 +107,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/webhooks/subscriptions?includeDisabled=true" \
       "endpoint": "https://hooks.example.com/message-layer",
       "eventTypes": ["message.appended"],
       "streamId": "chn_01",
+      "notificationLevel": null,
       "enabled": true,
       "createdAt": "2026-06-15T18:01:00.000Z"
     }
@@ -168,6 +170,7 @@ A delivery is a `POST` with this body:
       "messageId": "msg_01",
       "actorId": "act_02",
       "partCount": 1,
+      "targetActorIds": [],
       "createdAt": "2026-06-15T18:06:00.000Z"
     },
     "createdAt": "2026-06-15T18:06:00.000Z"

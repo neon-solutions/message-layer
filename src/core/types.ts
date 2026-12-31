@@ -8,6 +8,7 @@ import type {
   MessagePart,
   MessagePartType,
   MessageQueryScope,
+  NotificationLevel,
   PermissionRequestStatus,
   QueryMessagesOrder,
   RegisteredCommandStatus,
@@ -65,6 +66,8 @@ export type MessageQueryFilter = {
   readonly since?: string;
   readonly until?: string;
   readonly includeRedacted?: boolean;
+  /** Replaces the actor's notification settings. Without it, they decide what counts as unread. */
+  readonly notificationLevel?: NotificationLevel;
 };
 
 export type QueryMessagesOptions = MessageQueryFilter & {
@@ -223,6 +226,8 @@ export type ChannelSummary = {
   id: string;
   name: string;
   visibility: Visibility;
+  /** The default that is set for every actor of the channel, or null without one. */
+  notificationLevel: NotificationLevel | null;
   createdByActorId: string;
   createdAt: string;
 };
@@ -231,6 +236,8 @@ export type ThreadSummary = {
   id: string;
   parentMessageId: string;
   visibility: Visibility;
+  /** The default that is set for every actor of the thread, or null without one. */
+  notificationLevel: NotificationLevel | null;
   createdByActorId: string;
   createdAt: string;
 };
@@ -304,4 +311,45 @@ export type AuditVerificationResult = {
   valid: boolean;
   firstBadIndex: number | null;
   total: number;
+};
+
+/** The row that decides an actor's level in a stream. */
+export type NotificationSource = {
+  /** Set by the actor for itself, or a default for others. */
+  readonly type: "setting" | "default";
+  /** Null for the whole org. */
+  readonly streamId: string | null;
+  /** The type of actor a default is for, or null for every actor. */
+  readonly actorType: ActorType | null;
+};
+
+export type EffectiveNotificationLevel = {
+  readonly level: NotificationLevel;
+  /** Null when nothing is set, which notifies the actor of everything. */
+  readonly source: NotificationSource | null;
+};
+
+export type NotificationSetting = {
+  readonly streamId: string | null;
+  readonly level: NotificationLevel;
+  readonly updatedAt: string;
+};
+
+export type NotificationDefault = NotificationSetting & {
+  readonly actorType: ActorType | null;
+  readonly updatedByActorId: string;
+};
+
+export type NotificationSettings = {
+  readonly settings: readonly NotificationSetting[];
+  readonly defaults: readonly NotificationDefault[];
+};
+
+export type { NotifiedActorsOptions } from "./notifications-input.js";
+
+export type NotifiedReplay = {
+  readonly events: readonly DomainEvent[];
+  /** The position the page reached, the events it left out included. The next one starts here. */
+  readonly lastSeq: number;
+  readonly notificationLevel: NotificationLevel;
 };

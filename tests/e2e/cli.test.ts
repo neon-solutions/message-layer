@@ -506,6 +506,72 @@ describe("commands", () => {
     ).resolves.toEqual({ channelId: expect.any(String) });
   });
 
+  test("notification settings", async () => {
+    const as = { ...alice, scopes: [...alice.scopes, "notification:admin"] };
+    const admin = async (...args: string[]) => {
+      const result = await run(args, { as });
+
+      expect(result, args.join(" ")).toMatchObject({ ok: true, err: "" });
+
+      return result.json;
+    };
+
+    const { channelId } = await cli(
+      ...["channels", "create", "deploys", "--visibility", "public"],
+      ...["--notification-level", "none"],
+    );
+    const { messageId } = await cli("messages", "post", channelId, "Deployed");
+    const { threadId } = await cli(
+      ...["threads", "create", channelId, messageId, "--notification-level", "mentions"],
+    );
+
+    await expect(cli("notifications", "show", channelId)).resolves.toStrictEqual({
+      level: "none",
+      source: { type: "default", streamId: channelId, actorType: null },
+    });
+    await expect(cli("notifications", "show", threadId)).resolves.toMatchObject({
+      level: "mentions",
+    });
+    await expect(
+      cli("messages", "query", "--channel-id", channelId, "--unread", "seen"),
+    ).resolves.toMatchObject({ messages: [] });
+    await expect(
+      cli("messages", "unread", "--channel-id", channelId, "--notification-level", "all"),
+    ).resolves.toMatchObject({ totalUnread: 1 });
+    await expect(cli("events", "list", channelId, "--notified")).resolves.toStrictEqual({
+      events: [],
+      lastSeq: 1,
+      notificationLevel: "none",
+    });
+
+    await cli("notifications", "set", "all", "--stream-id", channelId);
+    await expect(cli("messages", "unread", "--channel-id", channelId)).resolves.toMatchObject({
+      totalUnread: 1,
+    });
+    await cli("notifications", "unset", "--stream-id", channelId);
+    await cli("notifications", "set", "mentions");
+    await admin("notifications", "set-default", "mentions", "--actor-type", "agent");
+    await expect(cli("notifications", "list")).resolves.toMatchObject({
+      settings: [{ streamId: null, level: "mentions" }],
+      defaults: expect.arrayContaining([
+        expect.objectContaining({ streamId: null, actorType: "agent", level: "mentions" }),
+        expect.objectContaining({ streamId: channelId, actorType: null, level: "none" }),
+      ]),
+    });
+
+    await admin("notifications", "unset-default", "--actor-type", "agent");
+    await admin("notifications", "unset-default", "--stream-id", channelId);
+    await cli("notifications", "unset");
+    await expect(cli("notifications", "show", channelId)).resolves.toStrictEqual({
+      level: "all",
+      source: null,
+    });
+    await expect(run(["notifications", "set-default", "none"])).resolves.toMatchObject({
+      ok: false,
+      err: expect.stringContaining("notification:admin"),
+    });
+  });
+
   test("a broken audit log fails", async () => {
     const { json: org } = await run(["orgs", "create", "Broken"], { as: null });
     const { json: actor } = await run(
@@ -559,6 +625,10 @@ describe("commands", () => {
       ["messages", "redact", "x"],
       ["messages", "versions", "x"],
       ["events", "list", "x"],
+      ["notifications", "list"],
+      ["notifications", "show", "x"],
+      ["notifications", "set", "all"],
+      ["notifications", "set-default", "all"],
       ["cursors", "get", "x"],
       ["cursors", "update", "x", "1"],
       ["permission-requests", "list"],
@@ -784,6 +854,21 @@ describe("errors", () => {
     expect(visited).toStrictEqual([]);
   });
 
+  test("a position to continue from, without a stream", async () => {
+    await expect(failure(["events", "watch", "--from-seq", "3"])).resolves.toMatchObject({
+      err: expect.stringContaining("--from-seq needs a stream-id."),
+    });
+  });
+
+  test("watching every stream as an actor the org doesn't have", async () => {
+    const stranger = { actorId: "act_missing", orgId: "org_missing", scopes: [], provider: "cli" };
+
+    await expect(failure(["events", "watch"], { as: stranger })).resolves.toMatchObject({
+      out: "",
+      err: "\nERROR\n  actor is not in org\n",
+    });
+  });
+
   test("watching a stream that does not exist", async () => {
     await expect(failure(["events", "watch", "missing"])).resolves.toMatchObject({
       err: expect.stringContaining("not found: missing"),
@@ -854,6 +939,38 @@ describe("the executable", () => {
     expect(code).toBe(130);
   });
 
+  test("watches a thread by its id", async () => {
+    const { channelId } = await cli("channels", "create", "with-thread");
+    const { messageId: parent } = await cli("messages", "post", channelId, "Topic");
+    const { threadId } = await cli("threads", "create", channelId, parent);
+
+    const { messageId } = await cli(
+      ...["messages", "post", threadId, "Reply", "--stream-type", "thread"],
+    );
+
+    const listening = server.bus.listenerCount();
+    const watch = start("events", "watch", threadId, "--from-seq", "0");
+    const lines = createInterface({ input: watch.stdout })[Symbol.asyncIterator]();
+    const line = await lines.next();
+
+    expect(JSON.parse(line.value)).toMatchObject({ streamId: threadId, payload: { messageId } });
+
+    // The first reply can come over HTTP, and the second only through the subscription.
+    await expect.poll(() => server.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(listening);
+
+    const live = await cli(
+      ...["messages", "post", threadId, "Another", "--stream-type", "thread"],
+    );
+    const second = await lines.next();
+
+    expect(JSON.parse(second.value)).toMatchObject({ payload: { messageId: live.messageId } });
+
+    const exited = once(watch, "exit");
+
+    watch.kill("SIGINT");
+    await exited;
+  });
+
   test("a slow reader gets the whole answer of a command that fails", async () => {
     const context = { log: "x".repeat(700_000) };
     const { requestId } = await cli(
@@ -878,7 +995,7 @@ describe("the executable", () => {
 
   test("ends quietly when its reader leaves", async () => {
     const { channelId } = await cli("channels", "create", "piped");
-    const watch = start("events", "watch", channelId);
+    const watch = start("events", "watch", channelId, "--from-seq", "0");
     const errors: string[] = [];
 
     watch.stderr.on("data", (chunk) => errors.push(String(chunk)));
@@ -899,7 +1016,7 @@ describe("the executable", () => {
 });
 
 describe("a watched stream", () => {
-  test("says where to continue when the server goes away", async () => {
+  const startWatchedServer = async () => {
     const other = await startServer({
       port: 0,
       config: {
@@ -909,6 +1026,53 @@ describe("a watched stream", () => {
         plugins: [websocketPlugin()],
       },
     });
+    let closing: Promise<void> | undefined;
+
+    const close = async () => {
+      closing ??= other.close();
+      await closing;
+    };
+
+    onTestFinished(close);
+
+    return { ...other, close };
+  };
+
+  test("every stream, until the server goes away", async () => {
+    const other = await startWatchedServer();
+    const orgId = await other.service.createOrg("Acme");
+    const ann = {
+      actorId: await other.service.createActor(orgId, "human", "Ann"),
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "cli",
+    };
+    const options = { as: ann, env: { MESSAGE_LAYER_BASE_URL: other.address } };
+    const log = await other.service.createChannel(ann, "log", "public", "none");
+    const open = await other.service.createChannel(ann, "open", "public");
+
+    const watching = run(["events", "watch"], options);
+
+    await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
+    await run(["messages", "post", log, "Unheard"], options);
+    await run(["messages", "post", open, "Heard"], options);
+    await new Promise((done) => setTimeout(done, 200));
+    await other.close();
+
+    const { ok, out, err } = await watching;
+
+    expect(ok).toBe(false);
+    expect(
+      out
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).streamId),
+    ).toStrictEqual([open]);
+    expect(err).toContain("Find what you missed with: message-layer messages unread");
+  });
+
+  test("says where to continue when the server goes away", async () => {
+    const other = await startWatchedServer();
     const env = { MESSAGE_LAYER_BASE_URL: other.address };
     const { json: org } = await run(["orgs", "create", "Acme"], { as: null, env });
     const { json: actor } = await run(
@@ -923,12 +1087,17 @@ describe("a watched stream", () => {
     };
     const { json: channel } = await run(["channels", "create", "general"], { as: ann, env });
 
-    await run(["messages", "post", channel.channelId, "One"], { as: ann, env });
+    const { json: one } = await run(["messages", "post", channel.channelId, "One"], { as: ann, env });
+
+    // The position is after the edit, which has no message of its own.
+    await run(["messages", "edit", one.messageId, "One, edited"], { as: ann, env });
 
     const watching = run(["events", "watch", channel.channelId], { as: ann, env });
 
     await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
     await run(["cursors", "update", channel.channelId, "1"], { as: ann, env });
+    await run(["messages", "post", channel.channelId, "Two"], { as: ann, env });
+    await run(["messages", "post", channel.channelId, "Three"], { as: ann, env });
     await new Promise((done) => setTimeout(done, 200));
     await other.close();
 
@@ -942,9 +1111,105 @@ describe("a watched stream", () => {
         .map((line) => JSON.parse(line))
         .map(({ type, streamSeq }) => ({ type, streamSeq })),
     ).toStrictEqual([
-      { type: "message.appended", streamSeq: 1 },
       { type: "cursor.updated", streamSeq: null },
+      { type: "message.appended", streamSeq: 3 },
+      { type: "message.appended", streamSeq: 4 },
     ]);
-    expect(err).toContain("Continue with: --from-seq 0");
+    expect(err).toContain("Continue with: --from-seq 3");
+  });
+
+  test("a mention after more events that don't notify than a subscription replays", async () => {
+    const other = await startWatchedServer();
+    const orgId = await other.service.createOrg("Acme");
+    const [ann, bot] = [
+      await other.service.createActor(orgId, "human", "Ann"),
+      await other.service.createActor(orgId, "agent", "Bot"),
+    ].map((actorId) => ({
+      actorId,
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "cli",
+    }));
+
+    if (ann === undefined || bot === undefined) {
+      throw new Error("no actors");
+    }
+
+    const log = await other.service.createChannel(ann, "log", "public", "mentions");
+
+    const post = async (key: number, mentions: readonly string[]) => {
+      await other.service.appendMessage(ann, {
+        streamId: log,
+        streamType: "channel",
+        parts: [
+          { type: "text", payload: { text: "Hi" } },
+          ...mentions.map((actorId) => ({ type: "mention" as const, payload: { actorId } })),
+        ],
+        idempotencyKey: String(key),
+      });
+    };
+
+    for (let key = 1; key <= 210; key += 1) {
+      await post(key, []);
+    }
+
+    await post(211, [bot.actorId]);
+    await post(212, []);
+
+    const watching = run(["events", "watch", log, "--from-seq", "0"], {
+      as: bot,
+      env: { MESSAGE_LAYER_BASE_URL: other.address },
+    });
+
+    await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
+    await other.close();
+
+    const { out, err } = await watching;
+
+    expect(
+      out
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line))
+        .map(({ type, streamId, streamSeq }) => ({ type, streamId, streamSeq })),
+    ).toStrictEqual([
+      { type: "message.appended", streamId: log, streamSeq: 211 },
+      { type: "mention.recorded", streamId: log, streamSeq: 211 },
+    ]);
+    expect(err).toContain("Continue with: --from-seq 212");
+  });
+
+  test("nothing from before, after more edits than a page has", async () => {
+    const other = await startWatchedServer();
+    const orgId = await other.service.createOrg("Acme");
+    const ann = {
+      actorId: await other.service.createActor(orgId, "human", "Ann"),
+      orgId,
+      scopes: ["channel:create", "message:append"],
+      provider: "cli",
+    };
+    const channelId = await other.service.createChannel(ann, "log", "public");
+    const options = { as: ann, env: { MESSAGE_LAYER_BASE_URL: other.address } };
+    const { json: old } = await run(["messages", "post", channelId, "Old"], options);
+
+    for (let edit = 1; edit <= 201; edit += 1) {
+      await other.service.editMessage(ann, old.messageId, [
+        { type: "text", payload: { text: String(edit) } },
+      ]);
+    }
+
+    await other.service.redactMessage(ann, old.messageId);
+
+    const watching = run(["events", "watch", channelId], options);
+
+    await expect.poll(() => other.bus.listenerCount(), { timeout: 5000 }).toBeGreaterThan(0);
+    await run(["messages", "post", channelId, "New"], options);
+    await new Promise((done) => setTimeout(done, 200));
+    await other.close();
+
+    const { out, err } = await watching;
+
+    expect(JSON.parse(out)).toMatchObject({ type: "message.appended", streamSeq: 204 });
+    expect(err).toContain("Continue with: --from-seq 203");
   });
 });

@@ -208,6 +208,8 @@ neonDurableStreamsPlugin();
 
 Read the events of a channel at `/v1/stream/streams/<streamId>?offset=-1`, and add `&live=sse` to follow them. The copy is written after the event is stored, so replay from [the API](/reference/messages-and-streams) when you need every event.
 
+An event is copied when it [notifies](/concepts/notifications) at least one actor. The events of a fire-and-forget channel stay out, and its stream returns `404`, until somebody listens to it. The copy is the same for all its readers, so a client that listens only for mentions picks the events with its actor in `payload.targetActorIds`.
+
 Call `plugin.getTransport()?.maintain()` on a schedule to move older chunks to object storage and remove expired ones.
 
 ## `connect`
@@ -257,7 +259,7 @@ The [Connect reference](https://github.com/neon-solutions/message-layer/blob/mai
 
 ## `telegram-bridge`
 
-Connects one private Telegram chat to one channel. What the person writes in Telegram is posted to the channel as their actor, and what others post in the channel goes to Telegram.
+Connects one private Telegram chat to one channel. What the person writes in Telegram is posted to the channel as their actor, and what others post in the channel goes to Telegram when it [notifies](/concepts/notifications) that person.
 
 ```ts
 import { telegramBridgePlugin } from "message-layer/plugins/telegram-bridge";

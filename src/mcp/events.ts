@@ -12,7 +12,12 @@ import type { EventFeedApi } from "../core/event-feed.js";
 import { EventBusService } from "../core/events.js";
 import type { EventBusApi } from "../core/events.js";
 import type { MessageLayer } from "../core/facade.js";
-import { PositiveIntSchema, PrincipalSchema, StreamTypeSchema } from "../core/schemas.js";
+import {
+  NotificationLevelSchema,
+  PositiveIntSchema,
+  PrincipalSchema,
+  StreamTypeSchema,
+} from "../core/schemas.js";
 import type { EventType, Principal } from "../core/schemas.js";
 import { logDefects, logInternalError } from "./principal.js";
 
@@ -41,6 +46,10 @@ const MessageArgumentsSchema = Schema.Struct({
   streamId: Schema.NonEmptyString.annotate({
     description:
       "A channel, with all of its threads, or one thread. Defaults to every stream the subscriber can read.",
+  }).pipe(Schema.optionalKey),
+  notificationLevel: NotificationLevelSchema.annotate({
+    description:
+      "Replaces the subscriber's notification settings: all messages, only those that mention it or call its commands, or none.",
   }).pipe(Schema.optionalKey),
   includeOwn,
 });
@@ -273,8 +282,11 @@ const registerEvents = (deps: EventsDeps, events: EventsExtension): void => {
       ...schemas.message,
       check: makeCheck(deps, {
         eventType: name,
-        read: (feed, position, { streamId }: typeof MessageArgumentsSchema.Type) =>
-          feed.readMessages({ ...position, eventType: name, streamId }),
+        read: (
+          feed,
+          position,
+          { streamId, notificationLevel }: typeof MessageArgumentsSchema.Type,
+        ) => feed.readMessages({ ...position, eventType: name, streamId, notificationLevel }),
       }),
     });
   }

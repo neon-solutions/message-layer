@@ -218,6 +218,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_registered_commands_active_unique
   ON registered_commands(org_id, COALESCE(channel_id, ''), owner_actor_id, name)
   WHERE status IN ('pending', 'active');
 
+-- An empty stream_id, actor_id or actor_type stands for all of them. The most specific row decides.
+CREATE TABLE IF NOT EXISTS notification_settings (
+  org_id TEXT NOT NULL,
+  stream_id TEXT NOT NULL DEFAULT '',
+  actor_id TEXT NOT NULL DEFAULT '',
+  actor_type TEXT NOT NULL DEFAULT '' CHECK (actor_type IN ('', 'human', 'agent', 'app')),
+  level TEXT NOT NULL CHECK (level IN ('all', 'mentions', 'none')),
+  updated_by_actor_id TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (org_id, stream_id, actor_id, actor_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_notification_settings_actor ON notification_settings(org_id, actor_id, stream_id);
+CREATE INDEX IF NOT EXISTS idx_actors_org ON actors(org_id);
 CREATE INDEX IF NOT EXISTS idx_messages_stream ON messages(stream_id, stream_seq);
 CREATE INDEX IF NOT EXISTS idx_messages_changed ON messages(stream_id, changed_seq) WHERE changed_seq IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_messages_org_created ON messages(org_id, created_at, stream_id, stream_seq);

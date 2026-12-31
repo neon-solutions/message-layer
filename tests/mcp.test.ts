@@ -382,7 +382,7 @@ describe("message-layer/mcp", () => {
     const { tools: listedTools } = decode(McpSchema.ListToolsResult)(listToolsPayload.result);
     const resolveTool = listedTools.find((tool) => tool.name === "resolve_permission_request");
 
-    expect(listedTools).toHaveLength(14);
+    expect(listedTools).toHaveLength(17);
     expect(new Set(listedTools.map((tool) => tool.name))).toStrictEqual(new Set(Object.keys(tools)));
     expect(resolveTool?.annotations?.destructiveHint).toBe(true);
     await expect(callOwner(3, tools.whoami)).resolves.toStrictEqual(owner);
@@ -462,6 +462,50 @@ describe("message-layer/mcp", () => {
     expect(threads).toContainEqual(
       expect.objectContaining({ id: defaultThread.threadId, visibility: "private" }),
     );
+
+    const quiet = await callOwner(104, tools.create_channel, {
+      name: "deploys",
+      notificationLevel: "none",
+    });
+
+    await callOwner(105, tools.set_default_notification_level, {
+      level: "mentions",
+      streamId: threadId,
+      actorType: "agent",
+    });
+    await callOwner(106, tools.set_notification_level, { level: "all", streamId: quiet.channelId });
+
+    const settings = await callOwner(107, tools.get_notification_settings, {});
+
+    expect(settings.settings).toMatchObject([{ streamId: quiet.channelId, level: "all" }]);
+    expect(settings.defaults).toHaveLength(2);
+    expect(settings.defaults).toContainEqual(
+      expect.objectContaining({ streamId: quiet.channelId, actorType: null, level: "none" }),
+    );
+    expect(settings.defaults).toContainEqual(
+      expect.objectContaining({ streamId: threadId, actorType: "agent", level: "mentions" }),
+    );
+
+    // Without the check, a misspelled argument changes the whole organization.
+    for (const [index, name] of (
+      ["set_notification_level", "set_default_notification_level"] as const
+    ).entries()) {
+      const refused = await callTool(mcp, ownerHeaders, 120 + index, {
+        name,
+        args: { level: "none", stream_id: quiet.channelId },
+      });
+
+      expect(refused.isError).toBe(true);
+      expect(textContent(refused)).toContain("stream_id");
+    }
+
+    await expect(callOwner(122, tools.get_notification_settings, {})).resolves.toStrictEqual(
+      settings,
+    );
+    await callOwner(108, tools.set_notification_level, { level: null, streamId: quiet.channelId });
+    await expect(callOwner(109, tools.get_notification_settings, {})).resolves.toMatchObject({
+      settings: [],
+    });
 
     const cursor = { lastSeenSeq: 2, lastAckSeq: 2 };
 

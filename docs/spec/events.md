@@ -55,6 +55,22 @@ driving external runtimes.
 `streamSeq` of the append or edit that caused them. All other events carry
 `streamSeq: null` and are not replayed.
 
+### Targets
+
+`message.appended`, `message.edited` and `message.redacted` carry
+`payload.targetActorIds`: the actors the message mentions and the owners of the
+registered commands it invokes. For an edit, it has the targets of the previous
+and the new version. For a redaction, it has those of the redacted version.
+
+### Settings changes
+
+A change to a notification setting or default is an `audit.logged` event with
+`payload.kind: "notification_settings.updated"` and `streamId`, `actorId`,
+`actorType`, `level` and `updatedByActorId`. `actorId` is `null` for a default,
+and `level` is `null` when it was removed. Setting the level it already has
+emits nothing. Webhooks don't deliver these events, since an actor's settings
+are its own business.
+
 ### Edits and redactions
 
 ```json
@@ -71,6 +87,7 @@ driving external runtimes.
     "streamSeq": 42,
     "actorId": "act_01",
     "partCount": 1,
+    "targetActorIds": [],
     "createdAt": "2026-06-15T18:30:00.000Z",
     "editedAt": "2026-06-15T18:31:00.000Z"
   }
@@ -93,15 +110,44 @@ transports may additionally annotate message part payloads with transport
 metadata (for Telegram: `payload.transport = "telegram"` plus
 `payload.telegram`). See [telegram-bridge.md](./telegram-bridge.md).
 
+## Notification levels
+
+Each event of a stream notifies the actors that can read the stream and whose
+level lets it through:
+
+| Level      | Lets through |
+|------------|--------------|
+| `all`      | Every event of the stream. |
+| `mentions` | `message.*` events with the actor in `targetActorIds`, `mention.recorded` for the actor, and `command.invoked` for its commands. |
+| `none`     | Nothing. |
+
+The first that exists decides:
+
+1. The actor's own setting for the thread, its channel, or the org.
+2. The default of the thread, its channel, or the org. At each of them, a
+   default for the actor's type goes before one for every type.
+3. `all`.
+
+The level is read once for each event, so a change applies to the events after it.
+One that is already on its way can follow the old level or the new one. The level
+never limits reads: message
+lists and event replay return everything the actor can read, unless the request
+asks for notified events only. Core stores the settings and decides who an event
+notifies. Transports and plugins deliver it.
+
 ## Subscription semantics
 
 Two transports expose the same event stream:
 
 1. **HTTP replay** — `GET /v1/streams/:streamId/subscribe?fromSeq=N` returns
-   events with `streamSeq > N` in `streamSeq` ascending order.
+   events with `streamSeq > N` in `streamSeq` ascending order. With
+   `notified=true`, it leaves out those that do not notify the principal.
 2. **WebSocket** — `GET /v1/ws` upgrades to a push channel that first
    replays events with `streamSeq > fromSeq` from the DB and then forwards
-   live events from the in-process event bus as they are emitted.
+   live events from the in-process event bus as they are emitted. It sends only
+   events that notify the principal. `streamId: null` subscribes to the live
+   events of every stream the principal can read, and `notificationLevel`
+   replaces the principal's settings for one subscription.
 
 Important transport note:
 
@@ -120,9 +166,11 @@ error frame (WebSocket).
   causally consistent state.
 - Replayability: events are durable. Calling subscribe with the same
   `fromSeq` always returns the same prefix of events, up to events created
-  after the call.
+  after the call. With `notified=true` and over the WebSocket, that holds as long
+  as the level stays the same.
 - Gaps: the `streamSeq` values of a stream's events are gap-free. If a client
-  that follows events sees a gap, it MUST treat that as a bug and resynchronize.
+  that follows events at level `all` sees a gap, it MUST treat that as a bug and
+  resynchronize. At another level, a gap is an event that did not notify it.
   A replay page never ends between two events of the same position.
   Message lists have gaps where a message was edited or redacted.
 - At-least-once vs exactly-once: replay is exactly-once from the server side

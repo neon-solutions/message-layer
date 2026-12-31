@@ -15,10 +15,12 @@ Needs `channel:create`.
 
 ```bash CLI
 npx message-layer channels create releases --visibility public
+npx message-layer channels create deploys --visibility public --notification-level none
 ```
 
 ```ts SDK
 const { channelId } = await client.createChannel("releases", "public");
+const deploys = await client.createChannel("deploys", "public", "none");
 ```
 
 ```bash HTTP
@@ -34,6 +36,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
 | --- | --- | --- | --- |
 | `name` | `string` | yes | Channel name |
 | `visibility` | `"private" \| "public"` | no | Who can read it. The API and the CLI default to `"private"`, the SDK to `"public"` |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | no | What its readers are [notified of](/concepts/notifications) when they have no setting of their own |
 
 ```json Response
 { "channelId": "chn_01" }
@@ -70,11 +73,14 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/channels" \
       "name": "releases",
       "visibility": "public",
       "createdByActorId": "act_01",
-      "createdAt": "2026-06-15T18:01:00.000Z"
+      "createdAt": "2026-06-15T18:01:00.000Z",
+      "notificationLevel": null
     }
   ]
 }
 ```
+
+`notificationLevel` is the [default](/reference/notifications#set-a-default) of the channel for every type of actor, or `null` without one.
 
 ## Delete a channel
 
@@ -225,6 +231,7 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/threads" \
 | `channelId` | `string` | yes | The channel |
 | `parentMessageId` | `string` | yes | The message in that channel the thread belongs to |
 | `visibility` | `"private" \| "public"` | no | The API and the CLI default to `"private"`, the SDK to `"public"`. A public thread in a private channel returns `400` |
+| `notificationLevel` | `"all" \| "mentions" \| "none"` | no | What its readers are [notified of](/concepts/notifications) when they have no setting of their own. By default, the level of the channel |
 
 ```json Response
 { "threadId": "thr_01" }
@@ -261,7 +268,8 @@ curl "$MESSAGE_LAYER_BASE_URL/v1/channels/chn_01/threads" \
       "parentMessageId": "msg_01",
       "visibility": "private",
       "createdByActorId": "act_01",
-      "createdAt": "2026-06-15T18:04:00.000Z"
+      "createdAt": "2026-06-15T18:04:00.000Z",
+      "notificationLevel": "mentions"
     }
   ]
 }

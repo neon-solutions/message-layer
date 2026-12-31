@@ -290,3 +290,38 @@ test("a stream works again after the bus refused a listener", async () => {
 
   expect(received).toEqual(["welcome", "internal error", "subscribed"]);
 });
+
+test("a client that hangs up while its access is checked leaves no listener", async () => {
+  const { db, bus, admin } = await createWorld("ws-hang-up");
+  const { promise: held, resolve: release } = Promise.withResolvers<void>();
+  const { promise: checking, resolve: reached } = Promise.withResolvers<void>();
+
+  const slow: SqlDatabase = {
+    adapter: db.adapter,
+    tx: async (fn) => db.tx(fn),
+    acquireTxClient: async () => db.acquireTxClient(),
+    query: async (sql, params) => {
+      reached();
+      await held;
+
+      return db.query(sql, params);
+    },
+  };
+
+  await converse(
+    { db: slow, bus, principal: admin },
+    [{ type: "subscribe", streamId: null }],
+    async (_, done) => {
+      await checking;
+      done();
+    },
+  );
+
+  release();
+  // Two trips to the database, so the check that was held is over.
+  await db.query("SELECT 1");
+  await db.query("SELECT 1");
+
+  expect(bus.listenerCount()).toBe(0);
+  await db.close?.();
+});

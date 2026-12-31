@@ -73,7 +73,8 @@ Each request gets one answer. For anything other than a post, the agent [opens t
 | Permission | Applies to | Lets an actor |
 | --- | --- | --- |
 | `channel:create` | org | Create channels |
-| `channel:admin` | channel | Manage members, delete the channel or its commands |
+| `channel:admin` | channel | Manage members, change the [default notification level](/reference/notifications#set-a-default), delete the channel or its commands |
+| `notification:admin` | org | Set the default notification levels of the org, its channels and threads |
 | `thread:create` | channel | Start threads |
 | `message:append` | channel, thread | Post messages, edit its own and upload files |
 | `message:redact` | channel, thread | Redact messages of others |

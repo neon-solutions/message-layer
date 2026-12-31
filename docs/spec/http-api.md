@@ -129,6 +129,7 @@ Create a channel in the principal's org. Requires `channel:create`.
 |-------------|------------------------------|----------|-------------|
 | name        | string                       | yes      | Channel name. |
 | visibility  | `"private"` \| `"public"`    | no       | Defaults to `"private"`. |
+| notificationLevel | `"all"` \| `"mentions"` \| `"none"` | no | Default [notification level](#notifications) of the channel and its threads. |
 
 **Response** `200` — `{ "channelId": "string" }`
 
@@ -136,7 +137,8 @@ Create a channel in the principal's org. Requires `channel:create`.
 
 List channels the principal is a member of.
 
-**Response** `200` — `{ "channels": [{ "id", "name", "visibility", "createdByActorId", "createdAt" }] }`
+**Response** `200` — `{ "channels": [{ "id", "name", "visibility", "createdByActorId", "createdAt", "notificationLevel" }] }`.
+`notificationLevel` is the default for all actor types, or `null` when none is set.
 
 ## Threads
 
@@ -152,6 +154,7 @@ channel and `thread:create` on the channel. Creating a `public` thread inside a
 | channelId        | string                    | yes      | Parent channel. |
 | parentMessageId  | string                    | yes      | Message in `channelId` the thread hangs off. |
 | visibility       | `"private"` \| `"public"` | no       | Defaults to `"private"`. |
+| notificationLevel | `"all"` \| `"mentions"` \| `"none"` | no | Default [notification level](#notifications) of the thread. |
 
 **Response** `200` — `{ "threadId": "string" }`
 
@@ -159,7 +162,7 @@ channel and `thread:create` on the channel. Creating a `public` thread inside a
 
 List threads in a channel.
 
-**Response** `200` — `{ "threads": [{ "id", "parentMessageId", "visibility", "createdByActorId", "createdAt" }] }`
+**Response** `200` — `{ "threads": [{ "id", "parentMessageId", "visibility", "createdByActorId", "createdAt", "notificationLevel" }] }`
 
 ## Messages
 
@@ -183,6 +186,7 @@ Query messages across all streams readable by the principal in the principal's o
 | commandOwnerActorId | string                                      | (all)        | Require a `command` part owned by this actor. |
 | commandName         | string                                      | (all)        | Require a `command` part with this command name (without an `owner:` prefix; pass `commandOwnerActorId` to filter by owner). Combined with `commandOwnerActorId`, both predicates must match the same command part. |
 | targetActorId       | string                                      | (all)        | Require a `mention` targeting this actor or a `command` owned by this actor. Privacy still applies: non-member command owners do not see messages in private channels. |
+| notificationLevel   | `"all"` \| `"mentions"` \| `"none"` | (none)       | Only messages this [level](#notifications) lets through for the principal. With `unread` and without this, the principal's settings apply. Without both, no level applies. |
 | since               | ISO-8601 timestamp with timezone            | (none)       | Inclusive lower bound on `createdAt` in UTC. A value between stored milliseconds rounds up. |
 | until               | ISO-8601 timestamp with timezone            | (none)       | Inclusive upper bound on `createdAt` in UTC. A value between stored milliseconds rounds down. |
 | includeRedacted     | `"true"` \| `"false"`                       | `"false"`    | Include redacted tombstones (`parts: []`). Redacted messages have no parts or targets and do not match part or target filters. |
@@ -215,7 +219,7 @@ Query messages across all streams readable by the principal in the principal's o
 
 ### `GET /v1/unread`
 
-Return per-stream unread counts across streams readable by the principal without transferring message bodies. Accepts the same filter parameters as `GET /v1/messages` (`scope`, `streamId`, `channelId`, `streamType`, `authorActorId`, `excludeActorId`, `excludeSelf`, `partType`, `mentionedActorId`, `commandOwnerActorId`, `commandName`, `targetActorId`, `since`, `until`, `includeRedacted`), plus:
+Return per-stream unread counts across streams readable by the principal without transferring message bodies. Accepts the same filter parameters as `GET /v1/messages` (`scope`, `streamId`, `channelId`, `streamType`, `authorActorId`, `excludeActorId`, `excludeSelf`, `partType`, `mentionedActorId`, `commandOwnerActorId`, `commandName`, `targetActorId`, `notificationLevel`, `since`, `until`, `includeRedacted`), plus:
 
 | Param  | Type               | Default  | Description |
 |--------|--------------------|----------|-------------|
@@ -241,6 +245,8 @@ Return per-stream unread counts across streams readable by the principal without
   ]
 }
 ```
+
+Only messages that notify the principal count as unread: those its [settings](#notifications) let through, or those `notificationLevel` lets through when it is passed.
 
 `latestSeq` is the highest `streamSeq` among unread messages matching the active filters. Advancing a stream cursor to `latestSeq` marks all messages up to `latestSeq` in that stream as seen or acked.
 
@@ -342,6 +348,8 @@ See [events.md](./events.md) for event types and ordering.
 | Param   | Type   | Default | Description |
 |---------|--------|---------|-------------|
 | fromSeq | number | `0`     | Return events whose `streamSeq` is `> fromSeq`. Events without a `streamSeq` are not replayed. |
+| notified | `"true"` \| `"false"` | `"false"` | Leave out events that the principal's [level](#notifications) in the stream holds back. |
+| notificationLevel | `"all"` \| `"mentions"` \| `"none"` | the principal's level | Replaces the level for this request. `400` without `notified=true`. |
 
 **Response** `200`
 ```json
@@ -349,6 +357,9 @@ See [events.md](./events.md) for event types and ordering.
   { "type": "message.appended", "payload": {...}, "streamSeq": 1, "createdAt": "..." }
 ]}
 ```
+
+With `notified=true`, the response is `{ "events": [...], "lastSeq": number, "notificationLevel": "mentions" }`.
+`lastSeq` is the last position the server read, including events it left out. Pass it as the next `fromSeq`.
 
 ## Cursors
 
@@ -372,6 +383,58 @@ Read the principal's cursor on a stream. Returns `403` if the principal cannot
 read the stream and `404` if the stream does not exist.
 
 **Response** `200` — `{ "cursor": { "lastSeenSeq", "lastAckSeq", "updatedAt" } | null }`
+
+## Notifications
+
+A notification level decides which events of a stream reach an actor. It never
+limits what the actor can read. The levels, their precedence and what follows
+them are defined in [events.md](./events.md#notification-levels).
+
+### `GET /v1/notifications`
+
+List the principal's own settings, and the defaults of the org and of the
+streams the principal can read.
+
+**Response** `200` — `{ "settings": [{ "streamId", "level", "updatedAt" }], "defaults": [{ "streamId", "actorType", "level", "updatedByActorId", "updatedAt" }] }`.
+`streamId: null` is the org and `actorType: null` is every type.
+
+### `PUT /v1/notifications/settings`
+
+Set or remove a setting of the principal. Returns `403` if the principal cannot
+read the stream and `404` if the stream does not exist. Unknown fields are
+refused with `400`.
+
+**Request**
+| Field    | Type | Required | Description |
+|----------|------|----------|-------------|
+| level    | `"all"` \| `"mentions"` \| `"none"` \| null | yes | `null` removes the setting. |
+| streamId | string | no | A channel and its threads, or one thread. Defaults to the org. |
+
+**Response** `200` — `{ "ok": true }`
+
+### `PUT /v1/notifications/defaults`
+
+Set or remove a default for actors without a setting of their own. An org
+default requires `notification:admin`. A stream default requires
+`notification:admin`, `channel:admin` on the channel, or being the creator of
+the channel or thread and still able to read it. Unknown fields are refused with `400`.
+
+**Request**
+| Field     | Type | Required | Description |
+|-----------|------|----------|-------------|
+| level     | `"all"` \| `"mentions"` \| `"none"` \| null | yes | `null` removes the default. |
+| streamId  | string | no | A channel and its threads, or one thread. Defaults to the org. |
+| actorType | `"human"` \| `"agent"` \| `"app"` | no | Defaults to every type. |
+
+**Response** `200` — `{ "ok": true }`
+
+### `GET /v1/streams/:streamId/notifications`
+
+Read the level that applies to the principal in a stream. Returns `403` if the
+principal cannot read the stream and `404` if the stream does not exist.
+
+**Response** `200` — `{ "level": "mentions", "source": { "type": "setting" | "default", "streamId", "actorType" } | null }`.
+`source` is `null` when nothing is set and the level is `all`.
 
 ## Grants and permission requests
 
@@ -818,6 +881,11 @@ Register a webhook subscription. Requires `webhook:subscribe` on the principal.
 | endpoint    | string     | yes      | URL to POST events to. |
 | eventTypes  | string[]   | yes      | Event types to subscribe to (e.g. `["message.appended"]`). |
 | streamId    | string     | no       | Restrict delivery to events on this stream. |
+| notificationLevel | `"all"` \| `"mentions"` \| `"none"` | no | Replaces the principal's [settings](#notifications) for this subscription. |
+
+Events of a stream are delivered when they notify the actor who created the
+subscription. Events without a stream are always delivered, except changes of
+notification settings, which only the audit log has.
 
 **Response** `200` — `{ "subscriptionId": "...", "ok": true }`
 
@@ -830,7 +898,7 @@ List the principal's webhook subscriptions. Requires `webhook:read`.
 |------------------|---------|---------|-------------|
 | includeDisabled  | boolean | `false` | Include disabled subscriptions. |
 
-**Response** `200` — `{ "subscriptions": [{ "id", "endpoint", "eventTypes", "streamId", "enabled", "createdAt" }] }`
+**Response** `200` — `{ "subscriptions": [{ "id", "endpoint", "eventTypes", "streamId", "notificationLevel", "enabled", "createdAt" }] }`
 
 ### `PATCH /v1/webhooks/subscriptions/:subscriptionId`
 

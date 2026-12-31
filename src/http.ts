@@ -3,6 +3,7 @@ import { MessageLayerHttpApp } from "./http/app.js";
 import { registerChannelRoutes } from "./http/routes-channels.js";
 import { registerGrantRoutes } from "./http/routes-grants.js";
 import { registerMessageRoutes } from "./http/routes-messages.js";
+import { registerNotificationRoutes } from "./http/routes-notifications.js";
 import { registerOrgRoutes } from "./http/routes-orgs.js";
 import { registerResourceRoutes } from "./http/routes-resources.js";
 
@@ -26,6 +27,7 @@ export const createApp = (service: MessageLayerService): MessageLayerHttpApp => 
   registerOrgRoutes(app);
   registerChannelRoutes(app);
   registerMessageRoutes(app);
+  registerNotificationRoutes(app);
   registerGrantRoutes(app);
   registerResourceRoutes(app);
 

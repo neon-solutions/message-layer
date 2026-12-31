@@ -33,6 +33,14 @@ export const StreamTypeSchema = Schema.Literals(["channel", "thread"]);
 
 export type StreamType = typeof StreamTypeSchema.Type;
 
+/** The events a replay reads at a time. A shorter page is the last one. */
+export const REPLAY_PAGE_SIZE = 200;
+
+/** What an actor is notified of: every event, the events that address it, or none. */
+export const NotificationLevelSchema = Schema.Literals(["all", "mentions", "none"]);
+
+export type NotificationLevel = typeof NotificationLevelSchema.Type;
+
 export const UnreadWatermarkSchema = Schema.Literals(["seen", "ack"]);
 
 export type UnreadWatermark = typeof UnreadWatermarkSchema.Type;

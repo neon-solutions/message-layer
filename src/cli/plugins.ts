@@ -2,7 +2,7 @@ import { Config, Effect, Option, Redacted } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
 import { ActorTypeSchema } from "../core/schemas.js";
 import { SEARCH_ENTITY_VALUES } from "../plugins/search/schemas.js";
-import { anyJson, id, limit, list, optional, switchFlag, text } from "./params.js";
+import { anyJson, id, levelOverride, limit, list, optional, switchFlag, text } from "./params.js";
 import { path, requestAndPrint, userError } from "./request.js";
 
 const query = Argument.String("query");
@@ -81,6 +81,7 @@ const createWebhook = Command.make(
       Flag.atLeast(1),
     ),
     streamId: text("stream-id", "Only this stream"),
+    notificationLevel: levelOverride,
   },
   Effect.fnUntraced(function* (input) {
     // No flag: other users of the machine can read the arguments of a process.

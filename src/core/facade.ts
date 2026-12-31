@@ -1,10 +1,4 @@
-import { Cause, Effect, Exit, ManagedRuntime, Option } from "effect";
-import type { Layer } from "effect";
-import type { SqlDatabase } from "../db.js";
-import { InProcessEventBus } from "../event-bus.js";
-import type { EventBus } from "../event-bus.js";
-import { DEFAULT_ARTIFACT_MAX_BYTES, InMemoryStorageAdapter } from "../storage.js";
-import type { StorageAdapter } from "../storage.js";
+import { Effect } from "effect";
 import { ArtifactService } from "./artifacts.js";
 import type { RegisterArtifactOptions } from "./artifacts.js";
 import { AuditService } from "./audit.js";
@@ -12,25 +6,26 @@ import { ChannelService } from "./channels.js";
 import { ClientService } from "./clients.js";
 import type { RecordMemoryPromotionInput } from "./clients.js";
 import { CommandService } from "./commands.js";
-import { toBoundaryError } from "./errors.js";
-import type { MessageLayerDomainError } from "./errors.js";
 import type { GrantLookupInput } from "./grants-ops.js";
+import { MessageLayerRuntime } from "./facade-runtime.js";
 import { GrantService } from "./grants.js";
-import { buildMessageLayerLive } from "./layer.js";
-import type { MessageLayerServices } from "./layer.js";
 import type { MessageVersionsOptions } from "./messages-versions.js";
+import type { ReplayNotifiedOptions } from "./messages-read.js";
 import type { WriteOptions } from "./messages-write.js";
 import { MessageService } from "./messages.js";
+import { NotificationService } from "./notifications.js";
+import type { SetDefaultNotificationLevelInput, SetNotificationLevelInput } from "./notifications-input.js";
 import { OrgService } from "./orgs.js";
 import { PermissionRequestService } from "./permission-requests.js";
 import { PrivacyService } from "./privacy.js";
-import type { ActorType, JsonObject, Principal, StreamType, Visibility } from "./schemas.js";
+import type { ActorType, JsonObject, NotificationLevel, Principal, StreamType, Visibility } from "./schemas.js";
 import type {
   AppendMessageInput,
   AppendMessageResult,
   AppendMessageSuccess,
   ApprovalOptions,
-  MessageLayerOptions,
+  DomainEvent,
+  NotifiedActorsOptions,
   PermissionRequestContext,
   QueryMessagesOptions,
   RegisterArtifactInput,
@@ -39,56 +34,9 @@ import type {
 
 type MessageParts = AppendMessageInput["parts"];
 
-export class MessageLayer {
-  public readonly db: SqlDatabase;
-
-  public readonly bus: EventBus;
-
-  public readonly storage: StorageAdapter;
-
-  public readonly maxArtifactBytes: number;
-
-  public readonly layer: Layer.Layer<MessageLayerServices>;
-
-  public readonly runtime: ManagedRuntime.ManagedRuntime<MessageLayerServices, never>;
-
-  constructor(db: SqlDatabase, options: MessageLayerOptions = {}) {
-    this.db = db;
-    this.bus = options.bus ?? new InProcessEventBus();
-    this.storage = options.storage ?? new InMemoryStorageAdapter();
-    this.maxArtifactBytes = options.maxArtifactBytes ?? DEFAULT_ARTIFACT_MAX_BYTES;
-    this.layer = buildMessageLayerLive(db, {
-      bus: this.bus,
-      storage: this.storage,
-      maxArtifactBytes: this.maxArtifactBytes,
-      now: options.now,
-      id: options.id,
-    });
-    this.runtime = ManagedRuntime.make(this.layer);
-  }
-
-  public async dispose(): Promise<void> {
-    await this.runtime.dispose();
-  }
-
-  public async runEffect<A>(
-    effect: Effect.Effect<A, MessageLayerDomainError, MessageLayerServices>,
-  ): Promise<A> {
-    const exit = await this.runtime.runPromiseExit(effect);
-
-    if (Exit.isSuccess(exit)) {
-      return exit.value;
-    }
-
-    const typed = Cause.findErrorOption(exit.cause);
-
-    if (Option.isSome(typed)) {
-      throw toBoundaryError(typed.value);
-    }
-
-    const defect = Cause.squash(exit.cause);
-
-    throw defect instanceof Error ? defect : new Error(String(defect));
+export class MessageLayer extends MessageLayerRuntime {
+  public async assertOrgActor(principal: Principal): Promise<void> {
+    await this.runEffect(Effect.flatMap(PrivacyService, (svc) => svc.assertOrgActor(principal)));
   }
 
   public async assertCanReadStream(
@@ -135,9 +83,12 @@ export class MessageLayer {
     principal: Principal,
     name: string,
     visibility: Visibility = "private",
+    notificationLevel: NotificationLevel | null = null,
   ) {
     return this.runEffect(
-      Effect.flatMap(ChannelService, (svc) => svc.createChannel(principal, name, visibility)),
+      Effect.flatMap(ChannelService, (svc) =>
+        svc.createChannel(principal, name, visibility, notificationLevel),
+      ),
     );
   }
 
@@ -179,10 +130,11 @@ export class MessageLayer {
     channelId: string,
     parentMessageId: string,
     visibility: Visibility = "private",
+    notificationLevel: NotificationLevel | null = null,
   ) {
     return this.runEffect(
       Effect.flatMap(ChannelService, (svc) =>
-        svc.createThread(principal, channelId, parentMessageId, visibility),
+        svc.createThread(principal, channelId, parentMessageId, visibility, notificationLevel),
       ),
     );
   }
@@ -238,6 +190,56 @@ export class MessageLayer {
   ) {
     return this.runEffect(
       Effect.flatMap(MessageService, (svc) => svc.subscribe(principal, streamId, options)),
+    );
+  }
+
+  /** The events of a stream that the principal is notified of, and how far the page reached. */
+  public async replayNotified(
+    principal: Principal,
+    streamId: string,
+    options?: ReplayNotifiedOptions,
+  ) {
+    return this.runEffect(
+      Effect.flatMap(MessageService, (svc) => svc.replayNotified(principal, streamId, options)),
+    );
+  }
+
+  public async setNotificationLevel(principal: Principal, input: SetNotificationLevelInput) {
+    return this.runEffect(
+      Effect.flatMap(NotificationService, (svc) => svc.setNotificationLevel(principal, input)),
+    );
+  }
+
+  public async setDefaultNotificationLevel(
+    principal: Principal,
+    input: SetDefaultNotificationLevelInput,
+  ) {
+    return this.runEffect(
+      Effect.flatMap(NotificationService, (svc) =>
+        svc.setDefaultNotificationLevel(principal, input),
+      ),
+    );
+  }
+
+  public async listNotificationSettings(principal: Principal) {
+    return this.runEffect(
+      Effect.flatMap(NotificationService, (svc) => svc.listNotificationSettings(principal)),
+    );
+  }
+
+  public async getNotificationLevel(principal: Principal, streamId: string) {
+    return this.runEffect(
+      Effect.flatMap(NotificationService, (svc) => svc.getNotificationLevel(principal, streamId)),
+    );
+  }
+
+  /**
+   * The actors to notify of an event: those that can read its stream and whose level lets it
+   * through, its author included. None for an event without a stream.
+   */
+  public async listNotifiedActors(event: DomainEvent, options?: NotifiedActorsOptions) {
+    return this.runEffect(
+      Effect.flatMap(NotificationService, (svc) => svc.listNotifiedActors(event, options)),
     );
   }
 

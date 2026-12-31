@@ -27,6 +27,7 @@ const ACTOR_ATTRIBUTION_FIELDS = [
   "addedByActorId",
   "removedByActorId",
   "indexedByActorId",
+  "updatedByActorId",
 ] as const;
 
 const actorAppearsIn = (row: AuditRow, target: string): boolean => {

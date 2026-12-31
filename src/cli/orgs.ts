@@ -1,7 +1,7 @@
 import { Argument, Command, Flag } from "effect/cli";
 import { Effect } from "effect";
 import { readConnection, requirePrincipal } from "./connection.js";
-import { actorTypes, id, reason, visibility } from "./params.js";
+import { actorTypes, defaultLevel, id, reason, visibility } from "./params.js";
 import { path, printJson, requestAndPrint } from "./request.js";
 
 export const whoami = Command.make("whoami", {}, () =>
@@ -67,8 +67,10 @@ export const channels = Command.make("channels").pipe(
     Command.make("list", {}, () => requestAndPrint({ path: "/v1/channels" })).pipe(
       Command.withDescription("List the channels you can read"),
     ),
-    Command.make("create", { name: Argument.String("name"), visibility }, (body) =>
-      requestAndPrint({ method: "POST", path: "/v1/channels", body }),
+    Command.make(
+      "create",
+      { name: Argument.String("name"), visibility, notificationLevel: defaultLevel },
+      (body) => requestAndPrint({ method: "POST", path: "/v1/channels", body }),
     ).pipe(Command.withDescription("Create a channel")),
     Command.make("delete", { channelId: id("channel-id") }, ({ channelId }) =>
       requestAndPrint({ method: "DELETE", path: path`/v1/channels/${channelId}` }),
@@ -110,6 +112,7 @@ export const threads = Command.make("threads").pipe(
         channelId: id("channel-id"),
         parentMessageId: Argument.String("parent-message-id"),
         visibility,
+        notificationLevel: defaultLevel,
       },
       (body) => requestAndPrint({ method: "POST", path: "/v1/threads", body }),
     ).pipe(Command.withDescription("Start a thread on a message")),

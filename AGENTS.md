@@ -37,6 +37,7 @@ Core owns:
 - permissions
 - privacy
 - audit
+- notification settings (who an event notifies)
 
 Everything else:
 
@@ -44,7 +45,7 @@ Everything else:
 - search
 - analytics
 - file storage
-- notifications
+- notification delivery
 
 → must be plugins
 

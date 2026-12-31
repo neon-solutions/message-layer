@@ -29,6 +29,8 @@ Channels and threads are both streams. Where the API takes a `streamId`, pass a 
 Without a `visibility`, the API and the CLI create a private channel or thread, and the SDK creates a public one. Pass it explicitly.
 :::
 
+A channel or thread can also have a [notification level](/concepts/notifications), so that posting there wakes nobody, or only whom the message mentions.
+
 ## Order
 
 Every message has a `streamSeq`, its position in the stream. Positions start at 1 and only go up. Ask for everything after the last position you handled, and you miss nothing:

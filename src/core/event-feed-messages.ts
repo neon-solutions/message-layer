@@ -2,10 +2,12 @@ import { Effect, Predicate, Schema } from "effect";
 import type { SqlReader } from "./db.js";
 import { readPage } from "./event-feed-page.js";
 import type { FeedDeps, FeedEvent, FeedPosition } from "./event-feed-page.js";
-import { buildReadableStreamsCte } from "./messages-query-sql.js";
-import type { SqlQuery } from "./messages-query-sql.js";
-import { StreamTypeSchema } from "./schemas.js";
-import type { StreamType } from "./schemas.js";
+import { buildReadableStreamsCte } from "./readable-streams-sql.js";
+import type { SqlQuery } from "./readable-streams-sql.js";
+import { matchesLevel } from "./notifications-match.js";
+import { levelOrOverrideSql, READER_IN_STREAM } from "./notifications-sql.js";
+import { NotificationLevelSchema, StreamTypeSchema } from "./schemas.js";
+import type { NotificationLevel, StreamType } from "./schemas.js";
 import { parseJsonRecord } from "./utils.js";
 
 export const FEED_PREVIEW_LENGTH = 280;
@@ -20,6 +22,8 @@ export type MessageFeedInput = FeedPosition & {
   readonly eventType: MessageFeedType;
   /** A channel with all of its threads, or one thread. Left out, every stream the principal can read. */
   readonly streamId: string | undefined;
+  /** Goes before the principal's notification settings. */
+  readonly notificationLevel: NotificationLevel | undefined;
 };
 
 export type MessageFeedData = {
@@ -33,11 +37,18 @@ export type MessageFeedData = {
   readonly preview: string | null;
 };
 
+const targetActorIds = Schema.String.pipe(Schema.Array, Schema.optional);
+
 const PayloadSchema = Schema.Union([
-  Schema.Struct({ messageId: Schema.String, redactedByActorId: Schema.String }),
+  Schema.Struct({
+    messageId: Schema.String,
+    redactedByActorId: Schema.String,
+    targetActorIds,
+  }),
   Schema.Struct({
     messageId: Schema.String,
     actorId: Schema.String,
+    targetActorIds,
     mentionedActorId: Schema.optional(Schema.String),
   }),
 ]);
@@ -68,16 +79,26 @@ const ReadableMessageRowSchema = Schema.Struct({
   stream_seq: Schema.Finite,
   channel_id: Schema.String,
   parent_message_id: Schema.NullOr(Schema.String),
+  level: NotificationLevelSchema,
 });
 
 const placeholders = (values: readonly string[]): string => values.map(() => "?").join(",");
 
 const readableMessagesQuery = (
-  { principal, streamId }: MessageFeedInput,
+  { principal, streamId, notificationLevel }: MessageFeedInput,
   messageIds: readonly string[],
 ): SqlQuery => {
   const readable = buildReadableStreamsCte(principal, "readable");
-  const params = [...readable.params, principal.orgId, ...messageIds];
+  const level = levelOrOverrideSql(READER_IN_STREAM, notificationLevel);
+
+  const params = [
+    ...readable.params,
+    ...level.params,
+    principal.actorId,
+    principal.orgId,
+    ...messageIds,
+  ];
+
   let inStream = "";
 
   if (streamId !== undefined) {
@@ -87,9 +108,10 @@ const readableMessagesQuery = (
 
   return {
     sql: `WITH ${readable.sql}
-      SELECT m.id,m.stream_id,m.stream_type,m.stream_seq,rs.channel_id,t.parent_message_id
+      SELECT m.id,m.stream_id,m.stream_type,m.stream_seq,rs.channel_id,t.parent_message_id,${level.sql} AS level
       FROM messages m
       INNER JOIN readable_streams rs ON rs.stream_id=m.stream_id
+      INNER JOIN actors me ON me.id=?
       LEFT JOIN threads t ON t.id=m.stream_id
       WHERE m.org_id=? AND m.id IN (${placeholders(messageIds)}) ${inStream}`,
     params,
@@ -133,7 +155,10 @@ const selectReadable = (tx: SqlReader, input: MessageFeedInput) =>
     return candidates.flatMap(({ id, createdAt, data }): FeedEvent<MessageLocation>[] => {
       const message = messages.get(data.messageId);
 
-      if (message === undefined) {
+      if (
+        message === undefined ||
+        !matchesLevel(message.level, data, input.principal.actorId)
+      ) {
         return [];
       }
 

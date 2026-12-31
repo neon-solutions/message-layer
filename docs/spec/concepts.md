@@ -110,6 +110,13 @@ A request by an actor to perform an action it lacks a grant for. See
 Per-actor, per-stream read position. Tracks `lastSeenSeq` (delivered) and
 `lastAckSeq` (acknowledged / processed).
 
+### Notification setting
+
+Decides which events reach an actor: `all`, `mentions` or `none`. An actor sets
+its own for the org, a channel or a thread. Admins and creators set defaults for
+actors without one, for every actor type or one of them. See
+[events.md](./events.md#notification-levels).
+
 ### Client
 
 A registered client endpoint owned by an actor. Used by external processes
