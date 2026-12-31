@@ -70,16 +70,22 @@ const withoutJsonEscapes = (json: string): string =>
   );
 
 /** Removes the credentials from an answer that repeats them. */
-const withoutCredentials = (answer: string, headers: Readonly<Record<string, string>>): string =>
-  Object.values(headers)
+const withoutCredentials = (answer: string, headers: Readonly<Record<string, string>>): string => {
+  const secrets = Object.values(headers)
     // The endpoint can repeat the token without the word `Bearer`.
     .flatMap((value) => value.split(/\s+/u))
     // In plain text, a credential loses its own backslashes together with the escapes.
     .flatMap((part) => [part, withoutJsonEscapes(part)])
     .filter((part) => part.length > 0)
     // One can be a part of another.
-    .toSorted((a, b) => b.length - a.length)
-    .reduce((shown, part) => shown.replaceAll(part, "***"), withoutJsonEscapes(answer));
+    .toSorted((a, b) => b.length - a.length);
+
+  const mask = (json: string): string =>
+    secrets.reduce((shown, secret) => shown.replaceAll(secret, "***"), withoutJsonEscapes(json));
+
+  // Twice, because a gateway can put the JSON of another server into its own.
+  return mask(mask(answer));
+};
 
 /**
  * An endpoint can take a request and still refuse some of its entries. It answers with an empty body
