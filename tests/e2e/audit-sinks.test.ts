@@ -66,6 +66,37 @@ const memorySink = (
   return { sink, events };
 };
 
+/** Ends the server as soon as `count` writes hang, or when it is done. */
+const deliverUntilHanging = async (
+  name: string,
+  count: number,
+  before: (events: readonly AuditEvent[]) => boolean,
+) => {
+  const isStuck = Promise.withResolvers<void>();
+  let hanging = 0;
+
+  const { sink, events } = memorySink(async (batch) => {
+    if (before(batch)) {
+      hanging += 1;
+
+      if (hanging === count) {
+        isStuck.resolve();
+      }
+
+      await new Promise(() => undefined);
+    }
+  }, name);
+
+  const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
+  const stopped = service.deliverAudit().catch(() => undefined);
+
+  await Promise.race([stopped, isStuck.promise]);
+  await service.dispose();
+  await stopped;
+
+  return events;
+};
+
 const event = (seq: number): AuditEvent => ({
   id: `aud_${seq}`,
   orgId: "org_1",
@@ -227,6 +258,38 @@ describe("delivery", () => {
     expect(events).toHaveLength(length);
   });
 
+  test("goes on after an answer that is broken, and after one that is null", async () => {
+    const { orgId } = await bootstrapOrg(harness.service);
+    const batches: (readonly AuditEvent[])[] = [];
+
+    const sink: AuditSink = {
+      name: "broken",
+      write: async (events) => {
+        batches.push(events);
+
+        if (batches.length > 1) {
+          return JSON.parse("null");
+        }
+
+        return {
+          rejected: 1,
+          get reason(): string {
+            throw new Error("It has no reason");
+          },
+        };
+      },
+    };
+
+    const service = serviceWith([sink]);
+    // The first call starts the server.
+    const rows = await service.auditRows(orgId);
+    await vi.waitFor(() => expect(batches).toHaveLength(2), 10_000);
+    expect(batches[1]).toEqual(batches[0]);
+    expect(batches[1]).toHaveLength(rows.length);
+    await service.deliverAudit();
+    expect(batches).toHaveLength(2);
+  });
+
   test("leaves an org to another server until its lease ends", async () => {
     const { orgId } = await bootstrapOrg(harness.service);
     const { sink, events } = memorySink();
@@ -364,19 +427,13 @@ describe("delivery", () => {
     // The database decides about the order, so each one is the only one that does not hang.
     await Promise.all(
       orgs.map(async (healthy) => {
-        const { sink, events } = memorySink(async ([first]) => {
-          if (first?.orgId !== healthy) {
-            await new Promise(() => undefined);
-          }
-        }, healthy);
+        const events: AuditEvent[] = [];
 
         for (let attempts = 0; attempts < 2; attempts += 1) {
-          const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
-          const stopped = service.deliverAudit().catch(() => undefined);
-
-          await setTimeout(1000);
-          await service.dispose();
-          await stopped;
+          // It sends for four orgs at once.
+          events.push(
+            ...(await deliverUntilHanging(healthy, 4, ([first]) => first?.orgId !== healthy)),
+          );
         }
 
         expect(new Set(events.map(({ orgId }) => orgId))).toEqual(new Set([healthy]));
@@ -388,24 +445,22 @@ describe("delivery", () => {
     const { orgId } = await bootstrapOrg(harness.service, "Waits");
     const known = new Set<string>();
 
-    const { sink, events } = memorySink(async ([first]) => {
-      if (first !== undefined && !known.has(first.orgId)) {
-        known.add(first.orgId);
-        await new Promise(() => undefined);
-      }
-    });
+    const events: AuditEvent[] = [];
 
     for (let attempts = 0; attempts < 4; attempts += 1) {
       for (const name of ["A", "B", "C", "D"]) {
         await bootstrapOrg(harness.service, name);
       }
 
-      const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
-      const stopped = service.deliverAudit().catch(() => undefined);
+      events.push(
+        ...(await deliverUntilHanging("memory", 4, ([first]) => {
+          const isNew = first !== undefined && !known.has(first.orgId);
 
-      await setTimeout(500);
-      await service.dispose();
-      await stopped;
+          known.add(first?.orgId ?? "");
+
+          return isNew;
+        })),
+      );
     }
 
     expect(events.map((entry) => entry.orgId)).toContain(orgId);
@@ -430,19 +485,10 @@ describe("delivery", () => {
       await harness.service.updateCursor(admin, await channelOf(admin), index, index);
     }
 
-    const { sink, events } = memorySink(async (batch) => {
-      if (batch.length > 9) {
-        await new Promise(() => undefined);
-      }
-    });
+    const events: AuditEvent[] = [];
 
     for (let attempts = 0; attempts < 5; attempts += 1) {
-      const service = new MessageLayer(harness.db, { audit: { sinks: [sink] } });
-      const stopped = service.deliverAudit().catch(() => undefined);
-
-      await Promise.race([stopped, setTimeout(200)]);
-      await service.dispose();
-      await stopped;
+      events.push(...(await deliverUntilHanging("memory", 1, (batch) => batch.length > 9)));
     }
 
     const rows = await harness.service.auditRows(orgId);
@@ -667,7 +713,9 @@ describe("otlp()", () => {
         .replaceAll("+", "\\u002B"),
     }));
 
-    const sink = otlp({ url, headers: { authorization: String.raw`Basic a/b+c"d\e==` } });
+    // Masking the tenant alone would break up `\u002B` in the token.
+    const headers = { "x-tenant": "2", authorization: String.raw`Basic a/b+c"d\e==` };
+    const sink = otlp({ url, headers });
 
     await expect(sink.write([event(1)], { signal })).rejects.toThrow(
       'answered 401: {"message":"Invalid: *** ***"}',

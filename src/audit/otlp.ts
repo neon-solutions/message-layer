@@ -63,11 +63,12 @@ const PartialSuccessSchema = Schema.fromJsonString(
 
 const decodePartialSuccess = Schema.decodeUnknownOption(PartialSuccessSchema);
 
-/** JSON can write a character of a credential as `\/` or `\u002B`. */
-const withoutJsonEscapes = (json: string): string =>
-  json.replaceAll(/\\(?:u[\da-f]{4}|["\\/])/giu, (escape) =>
-    escape.length > 2 ? String.fromCodePoint(Number.parseInt(escape.slice(2), 16)) : escape.slice(1),
-  );
+/** Finds a character of a credential as it is, and as JSON can write it: `\/` or `\u002B`. */
+const characterPattern = (character: string): string => {
+  const code = Number(character.codePointAt(0)).toString(16).padStart(4, "0");
+
+  return String.raw`(?:\\?\u${code}|\\u${code})`;
+};
 
 /** Removes the credentials from an answer that repeats them. */
 const withoutCredentials = (answer: string, headers: Readonly<Record<string, string>>): string => {
@@ -78,10 +79,13 @@ const withoutCredentials = (answer: string, headers: Readonly<Record<string, str
     // One can be a part of another.
     .toSorted((a, b) => b.length - a.length);
 
-  const mask = (content: string): string =>
-    secrets.reduce((shown, secret) => shown.replaceAll(secret, "***"), content);
+  if (secrets.length === 0) {
+    return answer;
+  }
 
-  return mask(withoutJsonEscapes(mask(answer)));
+  const pattern = secrets.map((secret) => secret.replaceAll(/./gu, (one) => characterPattern(one))).join("|");
+
+  return answer.replaceAll(new RegExp(pattern, "giu"), "***");
 };
 
 /**

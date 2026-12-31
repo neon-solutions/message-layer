@@ -191,7 +191,8 @@ const catchUp = Effect.fn("audit_delivery.catch_up")(function* (
       }),
     );
 
-    if (rejection !== undefined) {
+    // A sink in JavaScript can return `null` too.
+    if (rejection) {
       yield* Effect.logError(
         `The audit sink ${sink.name} refused ${rejection.rejected} of the entries after ${position} up to ${last.seq} of ${lease.orgId}: ${rejection.reason}`,
       );
@@ -260,7 +261,7 @@ export class AuditDeliveryService extends Context.Service<
     Effect.gen(function* () {
       const db = yield* DatabaseService;
 
-      const startWorker = Effect.fn("audit_delivery.start_worker")(function* (sink: AuditSink) {
+      const startWorker = Effect.fnUntraced(function* (sink: AuditSink) {
         // Open, because an earlier server can have stopped before it sent everything.
         const hasEntries = yield* Latch.make(true);
         const turn = yield* Semaphore.make(1);
@@ -268,6 +269,10 @@ export class AuditDeliveryService extends Context.Service<
         const inTurn = drain(db, sink).pipe(
           Effect.catch((error) =>
             Effect.as(Effect.logError("Reading the audit log for a sink failed", error), false),
+          ),
+          // It would end the worker, and nothing would show that.
+          Effect.catchDefect((defect) =>
+            Effect.as(Effect.logError("Sending the audit log to a sink broke", defect), false),
           ),
           Semaphore.withPermit(turn),
         );
