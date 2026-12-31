@@ -54,6 +54,36 @@ const db = await createPostgresDatabase(process.env.DATABASE_URL!);
 | `storage` | `StorageAdapter` | in memory | Where [artifacts](/reference/artifacts-and-audit) are stored: `S3StorageAdapter`, `LocalFileSystemStorageAdapter` or `InMemoryStorageAdapter` |
 | `maxArtifactBytes` | `number` | 10 MB | The largest artifact |
 | `bus` | `EventBus` | `InProcessEventBus` | Receives each event after it is committed |
+| `audit` | `{ sinks: AuditSink[] }` | no sinks | Get a copy of the [audit log](/concepts/events-and-audit#audit-log) |
+
+## Audit sinks
+
+`otlp()` sends the audit log to an OpenTelemetry endpoint. `startServer` takes the same option as `config.audit`.
+
+```ts
+import { MessageLayer, otlp } from "message-layer";
+
+const service = new MessageLayer(db, {
+  audit: {
+    sinks: [otlp({ url: "https://collector.example.com/v1/logs", headers: { authorization } })],
+  },
+});
+```
+
+For another destination, write a sink. `write` gets up to 100 entries of one org, in the order of the log. Throw to get the same entries again. After two minutes, or when you throw a `TimeoutError`, they come again in smaller batches. The name identifies the stored position, so keep it. It can have letters, digits, `.`, `_` and `-`.
+
+```ts
+import type { AuditSink } from "message-layer";
+
+const sink: AuditSink = {
+  name: "archive",
+  write: async (events, { signal }) => {
+    await archive.append(events, { signal });
+  },
+};
+```
+
+The service sends entries in the background. A host that stops between requests, such as a serverless function, can stop it before it is done, so call `await service.deliverAudit()` every few minutes there. It doesn't throw when a sink fails, and the failure is only in the server log.
 
 ## Serve it over HTTP
 

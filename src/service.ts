@@ -1,5 +1,7 @@
 export { ArtifactService } from "./core/artifacts.js";
 
+export { AuditDeliveryService } from "./core/audit-delivery.js";
+
 export { AuditService } from "./core/audit.js";
 
 export { ChannelService } from "./core/channels.js";

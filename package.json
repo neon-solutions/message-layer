@@ -1,6 +1,6 @@
 {
   "name": "message-layer",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "license": "MIT",
   "type": "module",
   "description": "Headless messaging and coordination layer for humans, agents, and apps",

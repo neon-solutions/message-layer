@@ -1,6 +1,7 @@
 import { Layer } from "effect";
 import type { SqlDatabase } from "../db.js";
 import { ArtifactService } from "./artifacts.js";
+import { AuditDeliveryService } from "./audit-delivery.js";
 import { AuditService } from "./audit.js";
 import { ChannelService } from "./channels.js";
 import { ClientService } from "./clients.js";
@@ -26,6 +27,7 @@ export type MessageLayerServices =
   | BlobStorageService
   | PrivacyService
   | AuditService
+  | AuditDeliveryService
   | GrantService
   | PermissionRequestService
   | OrgService
@@ -55,6 +57,7 @@ export const buildMessageLayerLive = (
     EventEmitterService.layer,
     PrivacyService.layer,
     AuditService.layer,
+    AuditDeliveryService.layer(options.audit),
   ).pipe(Layer.provideMerge(tier0));
 
   const tier2 = GrantService.layer.pipe(Layer.provideMerge(tier1));

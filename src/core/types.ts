@@ -1,3 +1,4 @@
+import type { AuditOptions } from "../audit/sinks.js";
 import type { DbClient } from "../db.js";
 import type { EventBus } from "../event-bus.js";
 import type { StorageAdapter } from "../storage.js";
@@ -150,6 +151,8 @@ export type MessageLayerOptions = {
   id?: () => string;
   storage?: StorageAdapter;
   maxArtifactBytes?: number;
+  /** The audit log is in the database. Each sink also gets a copy, for example `otlp({ url })`. */
+  audit?: AuditOptions;
 };
 
 export type RegisterArtifactInput = {

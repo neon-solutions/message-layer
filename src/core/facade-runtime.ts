@@ -1,10 +1,11 @@
-import { Cause, Exit, ManagedRuntime, Option } from "effect";
-import type { Effect, Layer } from "effect";
+import { Cause, Effect, Exit, ManagedRuntime, Option } from "effect";
+import type { Layer } from "effect";
 import type { SqlDatabase } from "../db.js";
 import { InProcessEventBus } from "../event-bus.js";
 import type { EventBus } from "../event-bus.js";
 import { DEFAULT_ARTIFACT_MAX_BYTES, InMemoryStorageAdapter } from "../storage.js";
 import type { StorageAdapter } from "../storage.js";
+import { AuditDeliveryService } from "./audit-delivery.js";
 import { toBoundaryError } from "./errors.js";
 import type { MessageLayerDomainError } from "./errors.js";
 import { buildMessageLayerLive } from "./layer.js";
@@ -36,8 +37,17 @@ export class MessageLayerRuntime {
       maxArtifactBytes: this.maxArtifactBytes,
       now: options.now,
       id: options.id,
+      audit: options.audit,
     });
     this.runtime = ManagedRuntime.make(this.layer);
+  }
+
+  /**
+   * Sends the entries that the audit sinks don't have yet. A running server does it on its own. Hosts
+   * that stop between requests call it on a schedule.
+   */
+  public async deliverAudit(): Promise<void> {
+    await this.runEffect(Effect.flatMap(AuditDeliveryService, (svc) => svc.deliver));
   }
 
   public async dispose(): Promise<void> {

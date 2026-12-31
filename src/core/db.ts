@@ -197,13 +197,6 @@ const lockOrg = (tx: SqlTransaction, orgId: string) =>
     ),
   );
 
-const runOrgTransaction = <A, E>(
-  db: SqlDatabase,
-  orgId: string,
-  fn: (tx: SqlTransaction) => Effect.Effect<A, E>,
-): Effect.Effect<A, E | QueryError | PermissionDeniedError> =>
-  runTransaction(db, WRITE, (tx) => lockOrg(tx, orgId).pipe(Effect.andThen(fn(tx))));
-
 /**
  * Lets one write per org past at a time. A write that waits for the org's row holds a connection,
  * so without this a few writes to one org could take the whole pool from every other org.
@@ -235,6 +228,11 @@ const makeOrgQueue = () => {
 
 export type DatabaseApi = {
   readonly raw: SqlDatabase;
+  /**
+   * Calls `listener` after every transaction that can write, also when the caller was interrupted
+   * during its commit and nobody knows whether it was saved. Returns how to stop that.
+   */
+  readonly onWrite: (listener: () => void) => () => void;
   readonly query: (
     sql: string,
     params?: readonly SqlValue[],
@@ -288,19 +286,40 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
       const base = wrapDbClient(db);
       const inOrgQueue = makeOrgQueue();
       const inPreparedQueue = makeOrgQueue();
+      const listeners = new Set<() => void>();
+
+      const write = <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
+        runTransaction(db, WRITE, fn).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              for (const listener of listeners) {
+                listener();
+              }
+            }),
+          ),
+        );
 
       return {
         raw: db,
+        onWrite: (listener: () => void) => {
+          listeners.add(listener);
+
+          return () => {
+            listeners.delete(listener);
+          };
+        },
         query: base.query,
         queryOne: base.queryOne,
         queryRows: base.queryRows,
         queryRowOne: base.queryRowOne,
-        tx: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
-          runTransaction(db, WRITE, fn),
+        tx: write,
         snapshot: <A, E>(fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
           runTransaction(db, READ_SNAPSHOT, fn),
         orgTx: <A, E>(orgId: string, fn: (tx: SqlTransaction) => Effect.Effect<A, E>) =>
-          inOrgQueue(orgId, runOrgTransaction(db, orgId, fn)).pipe(Effect.withSpan("db.org_tx")),
+          inOrgQueue(
+            orgId,
+            write((tx) => lockOrg(tx, orgId).pipe(Effect.andThen(fn(tx)))),
+          ).pipe(Effect.withSpan("db.org_tx")),
         // These have a connection while they wait for the org, so in the queue of the other writes
         // they could keep the first of those from getting one.
         preparedOrgTx: <P, A, E1, E2>(
@@ -310,7 +329,7 @@ export class DatabaseService extends Context.Service<DatabaseService, DatabaseAp
         ) =>
           inPreparedQueue(
             orgId,
-            runTransaction(db, WRITE, (tx) =>
+            write((tx) =>
               prepare(tx).pipe(
                 Effect.tap(() => lockOrg(tx, orgId)),
                 Effect.flatMap((prepared) => fn(tx, prepared)),

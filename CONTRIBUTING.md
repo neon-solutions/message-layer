@@ -84,6 +84,7 @@ src/
   db.ts                 SqlDatabase interface + PGlite/Postgres adapters
   db-schema.ts          Core SQL schema DDL
   event-bus.ts          In-process event fan-out
+  audit/                Audit sinks: their contract and otlp()
   core/                 Effect v4 Context.Service domain modules + buildMessageLayerLive
   service.ts            Public barrel exporting MessageLayer facade and Effect services
   http/                 Effect HTTP router, route modules, helpers, and schemas

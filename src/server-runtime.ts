@@ -47,6 +47,7 @@ const CONFIG_KEYS = {
   storage: true,
   artifacts: true,
   plugins: true,
+  audit: true,
 } satisfies Record<keyof ServerConfig, true>;
 
 const STORAGE_KEYS = { adapter: true, path: true } satisfies Record<
@@ -306,7 +307,13 @@ const acquireServer = Effect.fn("server.start")(function* (options: StartServerO
 
   const service = yield* Effect.acquireRelease(
     Effect.sync(
-      () => new MessageLayer(db, { bus, storage, maxArtifactBytes: config.artifacts.maxBytes }),
+      () =>
+        new MessageLayer(db, {
+          bus,
+          storage,
+          maxArtifactBytes: config.artifacts.maxBytes,
+          audit: config.audit,
+        }),
     ),
     (layer) => layer.runtime.disposeEffect,
   );

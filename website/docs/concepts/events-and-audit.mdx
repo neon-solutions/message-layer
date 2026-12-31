@@ -87,6 +87,34 @@ Both need the `audit:read` scope. `firstBadIndex` is the first entry that doesn'
 
 The log records who edited or redacted a message and when. Earlier versions of a message are stored outside the log, so a redaction can delete them. An auditor reads them with [`messages versions`](/reference/artifacts-and-audit). Message previews in permission requests and labels of mentions stay in the log after a redaction.
 
+### Send a copy to another system
+
+Whoever can write to the database can also rewrite the whole chain. A copy in another system protects against that. Set the address of an OpenTelemetry endpoint, such as Grafana Loki or an OpenTelemetry Collector:
+
+```bash
+AUDIT_OTLP_URL=https://collector.example.com/v1/logs
+AUDIT_OTLP_HEADERS=authorization=Bearer%20<token>
+```
+
+[From code](/sdk/embedding-core#audit-sinks), pass `otlp({ url, headers })` as an audit sink. Each entry becomes one log record with these attributes:
+
+| Attribute | Value |
+| --- | --- |
+| `audit.organization.id` | The org. Each one has a log of its own |
+| `audit.seq` | The position. It rises within an org, with gaps |
+| `audit.id` | The `id` of the entry in `audit rows` |
+| `audit.action` | The type of the event |
+| `audit.detail` | The payload as JSON |
+| `audit.hash`, `audit.previous_hash` | The hash of this entry and of the one before |
+
+A gap in the copy shows as an `audit.previous_hash` that no entry has.
+
+An endpoint gets each entry that it doesn't refuse at least once, in order within an org, and a write never waits for it. The server stores how far each sink is, under its name. When the endpoint fails or the server stops, the same entries come again, so an entry can arrive twice. After a stop, they come with the next write or when a server starts. A sink with a new name first gets the whole log. `AUDIT_OTLP_URL` always has the name `otlp`, so a new URL gets only the entries that the old one didn't have yet. When the endpoint refuses a single entry with a `413`, or with a `400` that isn't a web page, the server logs an error and never sends that entry again. A proxy with a low size limit can also answer `413`.
+
+While the endpoint fails, the server logs `The audit sink otlp did not take the entries of 3 orgs. The server tries it again.` with the answer, such as `The OTLP endpoint answered 401`. A wrong address or token shows up there.
+
+Deleting an org deletes its audit log, including entries that an endpoint didn't have yet. The deletion itself isn't in the copy.
+
 ## All events
 
 Replay includes only events with a `streamSeq`.

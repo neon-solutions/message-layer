@@ -162,7 +162,7 @@ describe("startServer() with options that it does not know", () => {
     const config = Object.assign(defaultServerConfig({}), { plugin: [], websocket: true });
 
     await expect(startServer({ port: 0, config })).rejects.toThrow(
-      'startServer got the unknown options "config.plugin", "config.websocket". config takes port, storage, artifacts, plugins.',
+      'startServer got the unknown options "config.plugin", "config.websocket". config takes port, storage, artifacts, plugins, audit.',
     );
   });
 
