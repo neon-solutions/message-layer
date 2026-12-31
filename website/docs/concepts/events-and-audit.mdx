@@ -109,7 +109,7 @@ AUDIT_OTLP_HEADERS=authorization=Bearer%20<token>
 
 A gap in the copy shows as an `audit.previous_hash` that no entry has.
 
-An endpoint gets each entry at least once, in order within an org, and a write never waits for it. The server stores how far each endpoint is. When the endpoint fails or the server stops, the same entries come again, so an entry can arrive twice. A new endpoint first gets the whole log. When it refuses an entry for its content, the server logs an error and goes on with the next one.
+An endpoint gets each entry at least once, in order within an org, and a write never waits for it. The server stores how far each endpoint is. When the endpoint fails or the server stops, the same entries come again, so an entry can arrive twice. After a stop, they come with the next write or when a server starts. A new endpoint first gets the whole log. When it refuses an entry for its content, the server logs an error and goes on with the next one.
 
 Deleting an org deletes its audit log, including entries that an endpoint didn't have yet. The deletion itself isn't in the copy.
 

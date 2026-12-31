@@ -63,11 +63,26 @@ const PartialSuccessSchema = Schema.fromJsonString(
 
 const decodePartialSuccess = Schema.decodeUnknownOption(PartialSuccessSchema);
 
+/** Removes the credentials from an answer that repeats them. */
+const withoutCredentials = (answer: string, headers: Readonly<Record<string, string>>): string => {
+  // The endpoint can repeat the token without the word `Bearer`.
+  const secrets = Object.values(headers)
+    .flatMap((value) => value.split(/\s+/u))
+    .filter((part) => part.length > 0)
+    // One can be a part of another.
+    .toSorted((a, b) => b.length - a.length);
+
+  return secrets.reduce((shown, secret) => shown.replaceAll(secret, "***"), answer);
+};
+
 /**
  * An endpoint can take a request and still refuse some of its entries. It answers with an empty body
  * or with another text when it took all of them.
  */
-const partialRejection = (answer: string): AuditRejection | undefined => {
+const partialRejection = (
+  answer: string,
+  credentials: Readonly<Record<string, string>>,
+): AuditRejection | undefined => {
   const { partialSuccess } = decodePartialSuccess(answer).pipe(
     Option.getOrElse(() => ({
       partialSuccess: { rejectedLogRecords: 0, errorMessage: undefined },
@@ -80,7 +95,10 @@ const partialRejection = (answer: string): AuditRejection | undefined => {
 
   return {
     rejected: partialSuccess.rejectedLogRecords,
-    reason: (partialSuccess.errorMessage ?? "The endpoint gave no reason").slice(0, 500),
+    reason: withoutCredentials(
+      partialSuccess.errorMessage ?? "The endpoint gave no reason",
+      credentials,
+    ).slice(0, 500),
   };
 };
 
@@ -115,20 +133,10 @@ const checkedHeaders = (headers: Readonly<Record<string, string>>): Headers => {
   return checked;
 };
 
-/** Removes the credentials from an answer that repeats them. */
-const withoutCredentials = (answer: string, headers: Readonly<Record<string, string>>): string => {
-  // The endpoint can repeat the token without the word `Bearer`.
-  const secrets = Object.values(headers)
-    .flatMap((value) => value.split(/\s+/u))
-    .filter((part) => part.length >= 6);
-
-  return secrets.reduce((shown, secret) => shown.replaceAll(secret, "***"), answer);
-};
-
 /** Sends the audit log to an OpenTelemetry endpoint, with OTLP as JSON over HTTP. */
 export const otlp = (options: OtlpOptions): AuditSink => {
   const url = checkedUrl(options.url);
-  const credentials = options.headers ?? {};
+  const credentials = { ...options.headers };
   const headers = checkedHeaders(credentials);
 
   const send = async (
@@ -144,18 +152,19 @@ export const otlp = (options: OtlpOptions): AuditSink => {
       signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
     });
 
-    const answer = withoutCredentials(await response.text(), credentials);
+    const answer = await response.text();
     // A page for people means that the address is wrong, whatever its status says.
     const isPage = /text\/html/iu.test(response.headers.get("content-type") ?? "");
 
     if (response.ok && !isPage) {
-      return partialRejection(answer);
+      return partialRejection(answer, credentials);
     }
 
-    const reason = `The OTLP endpoint answered ${response.status}: ${answer.slice(0, 500)}`;
+    const reason = `The OTLP endpoint answered ${response.status}: ${withoutCredentials(answer, credentials).slice(0, 500)}`;
+    // Another attempt with the same content gets the same answer. Proxies send a 413 as a page.
+    const isRefused = response.status === 413 || (response.status === 400 && !isPage);
 
-    // Another attempt with the same content gets the same answer.
-    if (response.status !== 400 && response.status !== 413) {
+    if (!isRefused) {
       throw new Error(reason);
     }
 

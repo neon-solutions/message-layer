@@ -438,7 +438,8 @@ describe("otlp()", () => {
     // Together they were too large, and each one alone is not.
     const small = await collect(async (records) => {
       if (records.length > 1) {
-        return { status: 413 };
+        // As nginx answers.
+        return { status: 413, headers: { "content-type": "text/html" } };
       }
 
       // The first entries take the longest.
@@ -485,6 +486,10 @@ describe("otlp()", () => {
       [{ status: 401, body: "Who are you?" }, "answered 401: Who are you?"],
       [{ status: 429, body: "Slow down" }, "answered 429"],
       [{ headers: { "content-type": "Text/HTML" }, body: "<h1>Sign in" }, "answered 200: <h1>"],
+      [
+        { status: 400, headers: { "content-type": "text/html" }, body: "<h1>Wrong" },
+        "answered 400: <h1>",
+      ],
       [{ status: 307, headers: { location: elsewhere.url } }, "fetch failed"],
     ] as const) {
       const { url } = await collect(() => answer);
@@ -502,11 +507,16 @@ describe("otlp()", () => {
       body: `Invalid: ${authorization}, ${authorization?.split(" ").at(-1)}`,
     }));
 
-    const sink = otlp({ url, headers: { authorization: "Bearer s3cret-token" } });
-    const failure = await sink.write([event(1)], { signal }).then(String, String);
+    for (const token of ["s3cret-token", "k3y"]) {
+      const headers = { "x-part": token.slice(0, 2), authorization: `Bearer ${token}` };
+      const sink = otlp({ url, headers });
 
-    expect(failure).toContain("Invalid: ***");
-    expect(failure).not.toContain("s3cret-token");
+      headers.authorization = "Bearer changed";
+      const failure = await sink.write([event(1)], { signal }).then(String, String);
+
+      expect(failure).toContain("Invalid: *** ***, ***");
+      expect(failure).not.toContain(token);
+    }
   });
 
   test("refuses options that cannot work, without repeating a credential", () => {
